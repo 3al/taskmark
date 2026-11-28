@@ -73,7 +73,7 @@ function projectDir(tasksDir) {
 export default function Header({
   projects, projectsLoaded, active, canCreate, hasLogs, hasCustomOrder,
   onSwitchProject, onNewTask, onShowLogs, onRefresh, onResetColumns, onOpenSettings,
-  onOpenHelp, onOpenUpdate, updateAvailable = false,
+  onOpenHelp, onOpenAbout, onOpenUpdate, updateAvailable = false,
   query, onQuery, matches, stalledOnly, onStalledOnly, stalledCount = 0,
   sizes = [], onSizes,
 }) {
@@ -271,6 +271,7 @@ export default function Header({
         )}
         {hasLogs && <button className={btn} onClick={onShowLogs}>Логи</button>}
         <button className={btn} onClick={() => onOpenHelp()} title="Помощь: как работать с доской">?</button>
+        <button className={btn} onClick={onOpenAbout} title="О проекте" aria-label="О проекте">ⓘ</button>
         {/* Точка показывается только когда есть что ставить: постоянного
             значка «обновись» в рабочем инструменте быть не должно */}
         <button
