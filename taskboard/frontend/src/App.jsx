@@ -16,6 +16,7 @@ import AgenticStaleModal from './components/AgenticStaleModal'
 import BoardRepairModal from './components/BoardRepairModal'
 import ReasonPrompt from './components/ReasonPrompt'
 import HelpModal from './components/HelpModal'
+import AboutModal from './components/AboutModal'
 import UpdateModal from './components/UpdateModal'
 import ContextMenu from './components/ContextMenu'
 import Notices from './components/Notices'
@@ -130,6 +131,7 @@ export default function App() {
   const [showAgentic, setShowAgentic] = useState(false)
   const [showRepair, setShowRepair] = useState(false)
   const [showUpdate, setShowUpdate] = useState(false)
+  const [showAbout, setShowAbout] = useState(false)
   // Точка у кнопки обновления. Читается из кэша сервера — сеть тут не задета
   const [updateAvailable, setUpdateAvailable] = useState(false)
   // Уведомления службы: живут только в открытой вкладке и только пока видны.
@@ -1042,6 +1044,7 @@ export default function App() {
         onResetColumns={() => saveColumnOrder(null)}
         onOpenSettings={() => openSettings()}
         onOpenHelp={openHelp}
+        onOpenAbout={() => setShowAbout(true)}
         onOpenUpdate={() => setShowUpdate(true)}
         updateAvailable={updateAvailable}
         query={query}
@@ -1537,6 +1540,13 @@ export default function App() {
       )}
       {helpSection && (
         <HelpModal section={helpSection} onClose={() => setHelpSection(null)} />
+      )}
+      {showAbout && (
+        <AboutModal
+          version={health?.version}
+          logo={document.querySelector('link[rel="icon"]')?.getAttribute('href')}
+          onClose={() => setShowAbout(false)}
+        />
       )}
       {showUpdate && (
         <UpdateModal
