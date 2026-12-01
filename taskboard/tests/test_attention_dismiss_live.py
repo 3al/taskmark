@@ -43,6 +43,7 @@ class _Board:
 
     def __init__(self) -> None:
         self.live: dict[str, list[str]] = {}
+        self.sent: list[str] = []
         self.lock = threading.Lock()
         board = self
 
@@ -52,6 +53,7 @@ class _Board:
                     int(self.headers["Content-Length"])).decode("utf-8"))
                 with board.lock:
                     if self.path == "/api/notify":
+                        board.sent.append(body["text"])
                         board.live.setdefault(body["key"], []).append(body["text"])
                     elif self.path == "/api/notify/dismiss":
                         board.live.pop(body["key"], None)
@@ -76,6 +78,10 @@ class _Board:
     def texts(self) -> list[str]:
         with self.lock:
             return [text for texts in self.live.values() for text in texts]
+
+    def sent_texts(self) -> list[str]:
+        with self.lock:
+            return self.sent.copy()
 
 
 class _Live(unittest.TestCase):
@@ -103,6 +109,7 @@ class _Live(unittest.TestCase):
     def env(self, **sessions: str) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in SESSION_VARS}
         env.update(HOME=str(self.home), USERPROFILE=str(self.home),
+                   CODEX_HOME=str(self.home / ".codex"),
                    TEMP=str(self.temp), TMP=str(self.temp), TMPDIR=str(self.temp),
                    PYTHONIOENCODING="utf-8", **sessions)
         return env
@@ -155,12 +162,12 @@ class CodexDismissTest(_Live):
 
     def test_reply_in_other_session_keeps_the_card(self) -> None:
         self.agent_says("работа готова", **self.shell("сессия-2"))
-        self.codex("PermissionRequest", "сессия-2", tool_name="Bash")
+        self.codex("PreToolUse", "сессия-2", tool_name="request_user_input")
 
         self.codex("UserPromptSubmit")
 
         self.assertShown("работа готова")
-        self.assertShown("разрешения")
+        self.assertShown("ответа")
 
     def test_answered_question_goes_agent_message_stays(self) -> None:
         self.agent_says("работа готова", **self.shell())
@@ -172,25 +179,16 @@ class CodexDismissTest(_Live):
         self.assertGone("ответа")
         self.assertShown("работа готова")
 
-    def test_allowed_action_dismisses_on_its_completion(self) -> None:
-        self.codex("PreToolUse", tool_name="Bash", tool_use_id="exec-1")
-        self.codex("PermissionRequest", tool_name="Bash")
-        self.assertShown("разрешения")
-
-        self.codex("PostToolUse", tool_name="Bash", tool_use_id="exec-1")
-
-        self.assertGone("разрешения")
-
-    def test_denied_permission_dismisses_on_interrupt(self) -> None:
-        self.codex("PermissionRequest", tool_name="Bash")
-
-        self.codex("Interrupt")
-
-        self.assertGone("разрешения")
+    def test_permission_hook_alone_never_sends_warning(self) -> None:
+        for outcome in ("PostToolUse", "Interrupt"):
+            with self.subTest(outcome=outcome):
+                self.codex("PermissionRequest", tool_name="Bash", turn_id=outcome)
+                self.codex(outcome, tool_name="Bash", tool_use_id="exec-1")
+                self.assertEqual([], self.board.sent_texts())
 
     def test_without_session_dismissal_is_per_project(self) -> None:
         self.agent_says("работа готова")
-        self.hook("PermissionRequest", tool_name="Bash")
+        self.hook("PreToolUse", tool_name="request_user_input")
 
         self.hook("UserPromptSubmit")
 
