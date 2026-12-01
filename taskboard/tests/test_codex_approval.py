@@ -1,12 +1,12 @@
-"""Решение Codex снимает карточку до завершения разрешённой команды."""
+"""Карточка разрешения следует за состоянием диалога в Codex App Server."""
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
-from pathlib import Path
 import socket
 import unittest
+from unittest.mock import patch
 
 from tests.test_attention_dismiss_live import _Live, CODEX_HOOK
 
@@ -21,7 +21,7 @@ def load_module():
 
 
 class _Channel:
-    """Внешний канал Codex: ход продолжается после решения."""
+    """Внешний канал Codex с паузами и действиями между событиями."""
 
     def __init__(self, events):
         self.events = iter(events)
@@ -31,69 +31,87 @@ class _Channel:
         self.sent.append(data)
 
     def receive(self):
-        return next(self.events)
+        for event in self.events:
+            if isinstance(event, Exception):
+                raise event
+            if callable(event):
+                event()
+            else:
+                return event
+        raise EOFError
 
 
 class ApprovalResolutionTest(_Live):
     HOOK = CODEX_HOOK
+    SESSION = "сессия-1"
+    ACTIVE = {"type": "active", "activeFlags": []}
+    WAITING = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+    IDLE = {"type": "idle"}
 
-    def check_decision(self, decision):
-        module = load_module()
-        session = "сессия-1"
-        self.hook("PermissionRequest", session_id=session, tool_name="Bash")
-        self.hook("PermissionRequest", session_id="сессия-2", tool_name="Bash")
-        self.assertEqual(2, len(self.board.texts()))
-        marker = self.temp / "pending"
-        marker.write_text("generation", encoding="utf-8")
-        ready = self.temp / "ready"
+    def status(self, status, session=SESSION):
+        return {"method": "thread/status/changed", "params": {
+            "threadId": session, "status": status}}
+
+    def observe(self, events, initial=ACTIVE, during_read=()):
         channel = _Channel([
-            {"id": 1, "result": {}},
-            {"id": 2, "result": {"data": [session]}},
-            {"id": 3, "result": {"thread": {"id": session}}},
-            {"method": "serverRequest/resolved", "params": {
-                "threadId": "сессия-2", "requestId": 10}},
-            {"method": "serverRequest/resolved", "params": {
-                "threadId": session, "requestId": 11}},
+            {"id": 1, "result": {}}, *during_read,
+            {"id": 2, "result": {"thread": {"id": self.SESSION, "status": initial}}},
+            *events, self.status(self.IDLE),
         ])
-        # Подменено только окружение внешнего процесса и внешний канал.
-        import unittest.mock
-        with unittest.mock.patch.dict(os.environ, self.env(CODEX_SESSION_ID=session), clear=True):
-            module.observe(channel, self.root, session, marker, "generation", ready)
-        self.assertEqual(1, len(self.board.texts()), decision)
-        self.assertEqual({"env:CODEX_SESSION_ID:сессия-2"}, set(self.board.live))
-        self.assertTrue(ready.exists())
-        self.assertFalse(marker.exists())
-        self.assertEqual(["initialize", "initialized", "thread/loaded/list", "thread/resume"],
+        with patch.dict(os.environ, self.env(CODEX_SESSION_ID=self.SESSION), clear=True):
+            load_module().observe(channel, self.root, self.SESSION, "ход-1")
+        self.assertEqual(["initialize", "initialized", "thread/read"],
                          [msg["method"] for msg in channel.sent])
-        self.assertTrue(all("result" not in msg for msg in channel.sent),
-                        "наблюдатель не отвечает на запросы Codex")
 
-    def test_accept_dismisses_before_command_completion(self):
-        self.check_decision("accept")
+    def test_long_auto_review_never_warns(self):
+        for decision in ("approved", "denied"):
+            with self.subTest(decision=decision):
+                self.observe([
+                    {"method": "item/autoApprovalReview/started", "params": {"threadId": self.SESSION}},
+                    *(socket.timeout() for _ in range(10)),
+                    {"method": "item/autoApprovalReview/completed", "params": {
+                        "threadId": self.SESSION, "review": {"status": decision}}},
+                ])
+                self.assertEqual([], self.board.sent_texts())
 
-    def test_decline_dismisses_without_waiting_for_interrupt(self):
-        self.check_decision("decline")
-
-    def test_old_observer_keeps_new_permission(self):
-        module = load_module()
-        marker = self.temp / "pending"
-        marker.write_text("new", encoding="utf-8")
-        channel = _Channel([])
-        module.observe(channel, self.root, "session", marker, "old", self.temp / "ready")
-        self.assertEqual("new", marker.read_text(encoding="utf-8"))
-        self.assertEqual([], channel.sent)
-
-    def test_unloaded_session_is_not_resumed(self):
-        module = load_module()
-        marker = self.temp / "pending"
-        marker.write_text("generation", encoding="utf-8")
-        channel = _Channel([
-            {"id": 1, "result": {}},
-            {"id": 2, "result": {"data": ["other"]}},
+    def test_accept_dismisses_while_command_is_running(self):
+        self.observe([
+            self.status(self.WAITING), self.status(self.WAITING),
+            lambda: self.assertShown("разрешения"),
+            self.status(self.ACTIVE),
+            lambda: self.assertGone("разрешения"),
         ])
-        module.observe(channel, self.root, "session", marker, "generation", self.temp / "ready")
-        self.assertEqual("generation", marker.read_text(encoding="utf-8"))
-        self.assertNotIn("thread/resume", [msg["method"] for msg in channel.sent])
+        self.assertEqual(1, len(self.board.sent_texts()))
+
+    def test_decline_dismisses_an_open_dialog_seen_in_snapshot(self):
+        self.observe([lambda: self.assertShown("разрешения"), self.status(self.IDLE)],
+                     initial=self.WAITING)
+        self.assertGone("разрешения")
+
+    def test_unrelated_completion_keeps_open_permission(self):
+        self.observe([
+            self.status(self.WAITING),
+            {"method": "item/completed", "params": {"threadId": self.SESSION}},
+            {"method": "serverRequest/resolved", "params": {
+                "threadId": self.SESSION, "requestId": 11}},
+            self.status(self.IDLE, session="сессия-2"),
+            lambda: self.hook("PostToolUse", session_id=self.SESSION, tool_name="Bash",
+                              tool_use_id="соседняя-команда"),
+            lambda: self.hook("PostToolUse", session_id=self.SESSION, tool_name="request_user_input"),
+            lambda: self.assertShown("разрешения"),
+            self.status(self.ACTIVE),
+        ])
+        self.assertEqual(1, len(self.board.sent_texts()))
+        self.assertGone("разрешения")
+
+    def test_other_session_waiting_is_silent(self):
+        self.observe([self.status(self.WAITING, session="сессия-2")])
+        self.assertEqual([], self.board.sent_texts())
+
+    def test_broadcast_received_during_initial_read_is_handled(self):
+        self.observe([lambda: self.assertShown("разрешения")],
+                     during_read=[self.status(self.WAITING)])
+        self.assertGone("разрешения")
 
 
 class WebSocketTest(unittest.TestCase):

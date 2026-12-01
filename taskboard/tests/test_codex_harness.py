@@ -306,31 +306,16 @@ class PermissionNotifyHookTest(_Project):
             [sys.executable, str(self.hook())], input=json.dumps(event),
             capture_output=True, text=True, encoding="utf-8", timeout=10)
 
-    def test_permission_request_notifies_without_leaking_command(self) -> None:
-        self.tasks.mkdir(parents=True)
-        called = self.tasks / "called.json"
-        (self.tasks / "notify.py").write_text(
-            "import json, sys\n"
-            "from pathlib import Path\n"
-            "Path(__file__).with_name('called.json').write_text("
-            "json.dumps(sys.argv[1:], ensure_ascii=False), encoding='utf-8')\n",
-            encoding="utf-8")
-        secret = "команда-с-секретом"
-
+    def test_permission_request_without_session_is_silent(self) -> None:
+        called = self.fake_notify()
         done = self.call({
             "hook_event_name": "PermissionRequest",
             "cwd": str(self.root),
             "tool_name": "Bash",
-            "tool_input": {"command": secret, "description": "нужно разрешение"},
         })
 
         self.assertEqual(0, done.returncode, done.stderr)
-        args = json.loads(called.read_text(encoding="utf-8"))
-        self.assertIn("--agent", args)
-        self.assertIn("Codex", args)
-        self.assertIn("--level", args)
-        self.assertIn("warning", args)
-        self.assertNotIn(secret, json.dumps(args, ensure_ascii=False))
+        self.assertFalse(called.exists())
         self.assertEqual("", done.stdout)
 
     def fake_notify(self) -> Path:

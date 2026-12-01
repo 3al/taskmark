@@ -1,15 +1,17 @@
-"""Отзыв уведомления по решению Codex, пока разрешённая команда ещё работает.
+"""Показ и отзыв предупреждения по состоянию ожидания в Codex App Server.
 
-Подключается к уже запущенному app-server через его локальный сокет. Не
-запускает Codex, не создаёт ходы и никогда не отвечает на запросы разрешения.
-На старом Codex или без сокета остаются обычные PostToolUse/Interrupt.
-Протокол: https://learn.chatgpt.com/docs/app-server (serverRequest/resolved).
+Сервер рассылает thread/status/changed всем клиентам. waitingOnApproval
+появляется на запросе к клиенту, а автоматическая проверка идёт отдельно.
+thread/read возвращает текущее состояние, если диалог уже открыт. Наблюдателю
+достаточно чтения: он не присоединяется к сессии и не участвует в разрешениях.
+https://learn.chatgpt.com/docs/app-server#track-thread-status-changes
 Скрипт автономен: для поставки достаточно стандартной библиотеки Python 3.10.
 """
 from __future__ import annotations
 
 import base64
 import hashlib
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -18,11 +20,14 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 
 MAX_MESSAGE = 8 * 1024 * 1024
 MAX_WAIT = 30 * 60
+APPROVAL_MESSAGE = ("Codex ждёт разрешения: подтвердите или отклоните запрос "
+                    "в диалоге")
 
 
 class Channel:
@@ -136,97 +141,103 @@ def connect(path: Path) -> Channel:
         raise
 
 
-def _current(marker: Path, generation: str) -> bool:
-    try:
-        return marker.read_text(encoding="utf-8") == generation
-    except OSError:
-        return False
-
-
-def observe(channel: Channel, root: Path, session: str, marker: Path,
-            generation: str, ready: Path) -> None:
-    """Подписаться только на загруженную сессию и дождаться её решения."""
-    if not _current(marker, generation):
-        return
+def observe(channel: Channel, root: Path, session: str, turn: str) -> None:
+    """Держать одну карточку, пока в ходе открыт хотя бы один диалог."""
+    tasks = root / "tasks"
+    spec = spec_from_file_location("taskboard_notify", tasks / "notify.py")
+    notify = module_from_spec(spec)
+    spec.loader.exec_module(notify)
+    # У вопроса своя метка env. Старый наблюдатель также не должен отзывать
+    # предупреждение нового хода, пока тот уже ждёт разрешения.
+    scope = f"env-approval:{turn}"
     channel.send({"id": 1, "method": "initialize", "params": {
         "clientInfo": {"name": "taskmark_notices", "version": "1"}}})
     deadline = time.monotonic() + MAX_WAIT
-    subscribed = False
-    while time.monotonic() < deadline and _current(marker, generation):
-        try:
-            event = channel.receive()
-        except socket.timeout:
-            continue
-        if "error" in event:
-            return
-        if event.get("id") == 1 and "result" in event:
-            channel.send({"method": "initialized"})
-            channel.send({"id": 2, "method": "thread/loaded/list", "params": {}})
-        elif event.get("id") == 2 and "result" in event:
-            if session not in event["result"].get("data", []):
-                return  # Не загружать чужую/завершённую сессию ради уведомления.
-            channel.send({"id": 3, "method": "thread/resume", "params": {
-                "threadId": session, "excludeTurns": True}})
-        elif event.get("id") == 3 and "result" in event:
-            subscribed = True
-            ready.touch()
-        elif subscribed and event.get("method") == "serverRequest/resolved":
-            if event.get("params", {}).get("threadId") != session:
+    loaded = False
+    waiting = False
+    status = None
+    try:
+        while waiting or time.monotonic() < deadline:
+            try:
+                event = channel.receive()
+            except socket.timeout:
                 continue
-            if not _current(marker, generation):
+            if event.get("id") == 1 and "result" in event:
+                channel.send({"method": "initialized"})
+                channel.send({"id": 2, "method": "thread/read", "params": {"threadId": session}})
+                continue
+            if event.get("id") in (1, 2) and "error" in event:
                 return
-            env = os.environ.copy()
-            env["CODEX_SESSION_ID"] = session
-            subprocess.run([sys.executable, str(root / "tasks/notify.py"),
-                            "--dismiss", "env"], cwd=root, env=env,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=3, check=False)
-            if _current(marker, generation):
-                marker.unlink(missing_ok=True)
-            return
+            if event.get("id") == 2 and "result" in event:
+                thread = event["result"]["thread"]
+                if thread.get("id") != session:
+                    return
+                loaded = True
+                status = status or thread.get("status")
+            elif event.get("method") == "thread/status/changed":
+                params = event["params"]
+                if params.get("threadId") != session:
+                    continue
+                status = params.get("status")
+            else:
+                continue
+            if not loaded:
+                continue
+            if not status or status.get("type") != "active":
+                return
+            pending = "waitingOnApproval" in status.get("activeFlags", [])
+            if pending and not waiting:
+                notify.notify(tasks, APPROVAL_MESSAGE, agent="Codex", level="warning", scope=scope)
+            elif waiting and not pending:
+                notify.dismiss(tasks, (scope,))
+            waiting = pending
+    finally:
+        if waiting:
+            notify.dismiss(tasks, (scope,))
 
 
-def start_watch(root: Path, session: str, marker: Path, generation: str) -> None:
-    """Дождаться готовности наблюдателя до показа диалога разрешения."""
-    if not session:
+def start_watch(root: Path, session: str, turn: str) -> None:
+    """Запустить одного наблюдателя на ход и сразу вернуть управление Codex."""
+    state = Path(tempfile.gettempdir()) / "taskboard-codex"
+    state.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(f"{session}\0{turn}".encode("utf-8")).hexdigest()
+    marker = state / f"{name}.watch"
+    try:
+        marker.touch(exist_ok=False)
+    except FileExistsError:
         return
-    ready = marker.with_name(f"{marker.name}.{generation}.ready")
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
              if os.name == "nt" else 0)
     executable = Path(sys.executable)
     if os.name == "nt" and executable.with_name("pythonw.exe").is_file():
         executable = executable.with_name("pythonw.exe")
-    child = subprocess.Popen(
-        [str(executable), str(Path(__file__).resolve()), str(root), session,
-         str(marker), generation, str(ready)], cwd=root,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
-    deadline = time.monotonic() + 1.2
     try:
-        while time.monotonic() < deadline:
-            if ready.exists() or child.poll() is not None:
-                return
-            time.sleep(0.02)
-        child.terminate()  # Нет подписки — остаётся обычный отзыв хуками.
-        child.wait(timeout=1)
-    finally:
-        ready.unlink(missing_ok=True)
+        subprocess.Popen(
+            [str(executable), str(Path(__file__).resolve()), str(root), session,
+             turn, str(marker)], cwd=root,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
+    except (OSError, subprocess.SubprocessError):
+        marker.unlink(missing_ok=True)
+        raise
 
 
 def main() -> int:
-    if len(sys.argv) != 6:
+    if len(sys.argv) != 5:
         return 0
-    root, session, marker, generation, ready = sys.argv[1:]
+    root, session, turn, marker = sys.argv[1:]
+    os.environ["CODEX_SESSION_ID"] = session
     channel = None
     try:
         codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         channel = connect(codex_home / "app-server-control/app-server-control.sock")
-        observe(channel, Path(root), session, Path(marker), generation, Path(ready))
-    except (OSError, ValueError, EOFError, subprocess.SubprocessError):
-        pass  # Отзыв не влияет на работу Codex.
+        observe(channel, Path(root), session, turn)
+    except (OSError, ValueError, EOFError, ImportError):
+        pass  # Уведомления не влияют на работу Codex.
     finally:
         if channel is not None:
             channel.stream.close()
+        Path(marker).unlink(missing_ok=True)
     return 0
 
 
