@@ -271,7 +271,14 @@ export default function Header({
         )}
         {hasLogs && <button className={btn} onClick={onShowLogs}>Логи</button>}
         <button className={btn} onClick={() => onOpenHelp()} title="Помощь: как работать с доской">?</button>
-        <button className={btn} onClick={onOpenAbout} title="О проекте" aria-label="О проекте">ⓘ</button>
+        <button className={btn} onClick={onOpenAbout} title="О проекте" aria-label="О проекте">
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="inline-block h-4 w-4 align-middle"
+            fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+            <circle cx="8" cy="8" r="6.5" />
+            <path d="M8 7.5v3.5" />
+            <circle cx="8" cy="5" r="0.75" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
         {/* Точка показывается только когда есть что ставить: постоянного
             значка «обновись» в рабочем инструменте быть не должно */}
         <button
