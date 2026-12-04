@@ -14,7 +14,9 @@ const jsonResponse = (data) => ({ ok: true, json: async () => data })
 function mockNetwork({
   active = null, pendingProjects = null, boardResponse = jsonResponse({ columns: [] }), version,
 } = {}) {
+  let connection
   vi.stubGlobal('EventSource', class {
+    constructor() { connection = this }
     close() {}
   })
   vi.stubGlobal('fetch', vi.fn(async (url) => {
@@ -47,6 +49,7 @@ function mockNetwork({
         throw new Error(`Неожиданный запрос в тесте: ${url}`)
     }
   }))
+  return () => connection.onmessage({ data: 'changed' })
 }
 
 afterEach(() => {
@@ -121,6 +124,57 @@ test('при ошибке загрузки доска сообщает, что �
 
   expect(boardArea().getByText(boardUnavailable)).toBeTruthy()
   expect(boardArea().queryByText(boardLoading)).toBeNull()
+})
+
+test('открытый вопрос появляется на превью и исчезает после обновления доски', async () => {
+  let questionOpen = false
+  const changed = mockNetwork({
+    active: project,
+    boardResponse: {
+      ok: true,
+      json: async () => ({
+        config: { autonomy_enabled: true },
+        columns: [{ title: 'В работе', status: 'development', groups: [{
+          tasks: [{ id: 'TASK-042', title: 'Пример', dispatch_question: questionOpen }],
+        }] }],
+      }),
+    },
+  })
+  await act(async () => { render(<App />) })
+  expect(boardArea().getByText('Пример')).toBeTruthy()
+  expect(boardArea().queryByText('Есть вопрос')).toBeNull()
+  questionOpen = true
+  await act(async () => changed())
+  expect(boardArea().getByText('Есть вопрос')).toBeTruthy()
+  questionOpen = false
+  await act(async () => changed())
+  expect(boardArea().queryByText('Есть вопрос')).toBeNull()
+})
+
+test('готовность появляется на превью без перезагрузки и исчезает после проверки', async () => {
+  let ready = false
+  let status = 'testing'
+  const changed = mockNetwork({
+    active: project,
+    boardResponse: {
+      ok: true,
+      json: async () => ({
+        config: { autonomy_enabled: true },
+        columns: [{ title: 'На проверке', status, groups: [{
+          tasks: [{ id: 'TASK-042', title: 'Пример', dispatch_ready: ready }],
+        }] }],
+      }),
+    },
+  })
+  await act(async () => { render(<App />) })
+  expect(boardArea().queryByText('Готово к проверке')).toBeNull()
+  ready = true
+  await act(async () => changed())
+  expect(boardArea().getByText('Готово к проверке')).toBeTruthy()
+  ready = false
+  status = 'done'
+  await act(async () => changed())
+  expect(boardArea().queryByText('Готово к проверке')).toBeNull()
 })
 
 test('из шапки открываются сведения о Taskmark, Escape закрывает окно', async () => {

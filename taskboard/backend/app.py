@@ -8,6 +8,9 @@ import inspect
 import mimetypes
 import os
 from pathlib import Path
+import re
+import sqlite3
+from typing import Literal
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, HTTPException, Request
@@ -16,10 +19,10 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend import (autostart, baseline, brainstorm, changelog, console, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -81,7 +84,7 @@ CAPABILITIES = {"move_after_task_id": True, "server_lifecycle": True,
                 "board_sections": True, "agentic_remove": True,
                 "telegram": True, "autostart": True, "notify": True,
                 "task_slice": True, "help_search": True,
-                "log_search": True, "task_reveal": True,
+                "log_search": True, "task_reveal": True, "dispatch": True,
                 # Запрос называет проект сам (`?project=`): без этого вкладка
                 # нового фронта у старого сервера пишет в активный (TASK-071)
                 "tab_project": True}
@@ -100,7 +103,7 @@ API_GROUPS = [
     ("Настройки", "Конфиг инструмента и проекта, жизненный цикл статусов",
      ("config", "pipeline", "requires")),
     ("Агентское окружение", "Развёртывание и обновление скиллов, правил и волта",
-     ("agentic", "scaffold", "brainstorm")),
+     ("agentic", "scaffold", "brainstorm", "dispatch")),
     ("Уведомления", "Сообщения агентов человеку на доске",
      ("notify",)),
     ("Обновления", "Проверка и установка новой версии, список изменений",
@@ -201,6 +204,7 @@ class _ProjectScope:
 
 app.add_middleware(_ProjectScope)
 watcher = TasksWatcher()
+dispatch.process.on_change = lambda: watcher.send("changed")
 # Служба уведомлений едет тем же каналом, что и правки файлов задач: второй
 # путь до браузера означал бы второе переподключение и вторую точку отказа
 notices.bind(watcher.send, watcher.listeners)
@@ -395,6 +399,13 @@ def _watch_projects() -> None:
         watcher.stop()
 
 
+def _sync_dispatcher() -> None:
+    try:
+        dispatch.process.reconcile()
+    except (OSError, sqlite3.Error) as exc:
+        console.log(f"диспетчер Codex не запущен — {exc}")
+
+
 def _validate_or_400() -> tuple[Path, dict, dict]:
     tasks_dir, cfg = _ctx()
     report = validate_project(tasks_dir, cfg)
@@ -441,6 +452,8 @@ def api_register(body: ProjectIn) -> dict:
     # Несуществующая папка допустима: структуру можно развернуть из UI (scaffold)
     proj = registry.register_project(tasks_dir, name=body.name, activate=body.activate)
     _watch_projects()
+    if dispatch.enabled(tasks_dir):
+        _sync_dispatcher()
     return {"ok": True, "project": proj,
             "structure": "present" if tasks_dir.is_dir() else "missing"}
 
@@ -545,6 +558,7 @@ def api_get_config() -> dict:
     proj = _current_project()
     if not proj:
         cfg = load_global_config()
+        cfg.pop(dispatch.SETTING, None)
         return {**cfg, "card_limits": CARD_LIMITS, "predicates": PREDICATES,
                 "notice_kinds": notices.sources_state(cfg),
                 "notice_seconds_range": list(notices.SECONDS_RANGE),
@@ -552,6 +566,7 @@ def api_get_config() -> dict:
                 "notice_idle_minutes_range": list(notices.IDLE_MINUTES_RANGE)}
     tasks_dir = Path(proj["tasks_dir"])
     cfg = load_project_config(tasks_dir)
+    cfg[dispatch.SETTING] = dispatch.enabled(tasks_dir)
     cfg["card_limits"] = CARD_LIMITS
     # Список источников уведомлений — из реестра службы, а не из перечня в JS:
     # вид, добавленный в реестр, появляется в настройках сам
@@ -624,6 +639,11 @@ def api_save_config(body: ConfigIn) -> dict:
 
     proj = _current_project()
     tasks_dir = Path(proj["tasks_dir"]) if proj else None
+    if dispatch.SETTING in updates:
+        if not tasks_dir:
+            updates.pop(dispatch.SETTING)
+        elif type(updates[dispatch.SETTING]) is not bool:
+            raise HTTPException(400, "Автономный режим Codex включается галочкой.")
     old_cfg = load_project_config(tasks_dir) if tasks_dir else load_global_config()
 
     # Плоское состояние старых версий принадлежит прежнему боту. Привязываем
@@ -649,6 +669,9 @@ def api_save_config(body: ConfigIn) -> dict:
     # после перезапуска сервера: поллер стартует с конфигом, снятым при старте
     if updates.keys() & TELEGRAM_KEYS:
         restart_telegram_poller()
+    if dispatch.SETTING in updates:
+        _sync_dispatcher()
+        watcher.send("changed")
 
     # Переименования мигрируют данные активного проекта вслед за конфигом
     migrations: list[str] = []
@@ -890,6 +913,9 @@ def api_board() -> dict:
     # Свежесть — та же величина в другом масштабе: «правят прямо сейчас»
     # меряется минутами, а не днями, и живёт своим полем
     annotate_fresh(tasks_dir, board, cfg, pipeline)
+    autonomy_enabled = dispatch.enabled(tasks_dir)
+    if autonomy_enabled:
+        dispatch.annotate_board(tasks_dir, board, pipeline)
     board["report"] = report
     board["config"] = {
         # Фронт рисует колонки, порядок, цвета и правила DnD по пайплайну;
@@ -899,6 +925,7 @@ def api_board() -> dict:
         "queue_section": pipeline.section_of(pipeline.action("pick") or "") or "Queue",
         "queued_status": pipeline.action("pick"),
         "dnd_full_board": cfg.get("dnd_full_board", True),
+        dispatch.SETTING: autonomy_enabled,
         # Размеры превью — доска рисует карточки по ним
         "card_style": card_style(cfg),
         # Сколько висит всплывашка: считает не она сама, а настройка
@@ -1056,7 +1083,59 @@ def api_task(task_id: str) -> dict:
     # Списанные требования: в открытой задаче показываем всегда, в том числе у
     # закрытой — там смотрят историю решений, а не работают
     task["waived"] = task_waivers(tasks_dir, task_id, cfg, pipeline)
+    task["dispatch_enabled"] = dispatch.enabled(tasks_dir)
+    task["dispatch"] = (dispatch.visible_state(tasks_dir, task_id, task_status=task["meta"].get("status", ""),
+                                               pipeline=pipeline) if task["dispatch_enabled"] else None)
     return task
+
+
+class DispatchIn(BaseModel):
+    tasks_dir: str
+    session_id: str = Field(default="", max_length=128)
+    operation: Literal["start", "status", "question", "resolve", "checked"] = "start"
+    text: str = Field(default="", max_length=4000)
+    question_id: str = Field(default="", max_length=128)
+    question_version: int | None = Field(default=None, gt=0)
+    request_id: str = Field(default="", max_length=128)
+    local: bool = False
+    context: str = Field(default="", max_length=4000)
+    constraints: str = Field(default="", max_length=4000)
+    allowed_task_id: str = Field(default="", max_length=32)
+
+
+@app.get("/api/dispatch/{task_id}")
+def api_dispatch_state(task_id: str) -> dict:
+    """Текущее состояние поручения и открытый вопрос в карточке."""
+    tasks_dir, _ = _ctx()
+    return {"dispatch": dispatch.visible_state(tasks_dir, task_id) if dispatch.enabled(tasks_dir) else None}
+
+
+@app.post("/api/dispatch/{task_id}")
+def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> dict:
+    """Принять явное поручение Codex или обновление от сессии-исполнителя."""
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    if (not request.client or request.client.host not in loopback
+            or request.url.hostname not in loopback or request.headers.get("X-Taskmark-Dispatch") != "local"):
+        raise HTTPException(403, "Поручение принимается от локального скрипта задач.")
+    if not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
+        raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
+    tasks_dir = Path(body.tasks_dir).resolve()
+    if not registry.find_project(tasks_dir):
+        raise HTTPException(404, "Папка задач не зарегистрирована в Taskmark.")
+    try:
+        if body.operation == "start":
+            return dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
+                                   local=body.local, context=body.context, constraints=body.constraints,
+                                   allowed_task_id=body.allowed_task_id)
+        if body.operation == "status":
+            return dispatch.status(tasks_dir, task_id)
+        result = dispatch.agent_update(tasks_dir, task_id, body.session_id, body.operation,
+                                       body.text, body.question_id, body.question_version, body.request_id)
+        if body.operation in {"question", "resolve"} and dispatch.enabled(tasks_dir):
+            watcher.send("changed")
+        return result
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 @app.get("/api/tasks/{task_id}/move-debt")
@@ -1799,6 +1878,7 @@ def _startup() -> None:
     # пачку старого бота под уже новый токен. Сохранение любой Telegram-настройки
     # перезапускает поллер, поэтому остальные поля тоже доезжают сразу
     restart_telegram_poller()
+    _sync_dispatcher()
 
 
 @app.on_event("shutdown")
@@ -1810,3 +1890,4 @@ def _shutdown() -> None:
         _stop_update_loop()
     if _stop_telegram_loop is not None:
         _stop_telegram_loop()
+    dispatch.process.stop()

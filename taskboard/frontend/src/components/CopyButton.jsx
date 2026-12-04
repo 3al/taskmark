@@ -10,7 +10,7 @@ const SIZES = {
 
 // Маленькая кнопка-иконка «копировать в буфер» с галочкой-подтверждением
 export default function CopyButton({ text, title = 'Скопировать', size = 'md',
-                                     className = '' }) {
+                                     className = '', label = '' }) {
   const [copied, setCopied] = useState(false)
   const { box, icon } = SIZES[size] || SIZES.md
 
@@ -27,7 +27,7 @@ export default function CopyButton({ text, title = 'Скопировать', siz
     <button
       onClick={copy}
       title={copied ? 'Скопировано!' : title}
-      className={`inline-flex items-center justify-center ${box} shrink-0 rounded transition
+      className={`inline-flex items-center justify-center ${label ? 'gap-1.5 px-2 py-1 text-xs' : box} shrink-0 rounded transition
         ${copied ? 'text-emerald-400' : 'text-zinc-400 hover:text-zinc-300 hover:bg-zinc-700/60'}
         ${className}`}
     >
@@ -41,6 +41,7 @@ export default function CopyButton({ text, title = 'Скопировать', siz
           <path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H4a1.5 1.5 0 0 0-1.5 1.5V10A1.5 1.5 0 0 0 4 11.5h1.5" />
         </svg>
       )}
+      {label && (copied ? 'Скопировано' : label)}
     </button>
   )
 }
