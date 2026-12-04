@@ -125,7 +125,52 @@ export function splitSections(body, sections) {
 // query — активный поиск: совпадения подсвечиваются прямо в тексте задачи.
 // onOpenTask — переход к другой задаче (номер блокера кликабелен),
 // onChanged — простой поменялся: доске нужно перечитать карточки
-export default function TaskModal({ taskId, project, query, onOpenTask, onOpenEpic, onOpenSlice, onChanged,
+const DISPATCH_LABELS = {
+  queued: 'Поручение принято',
+  starting: 'Запускается Codex',
+  running: 'Codex выполняет поручение',
+  input: 'Codex ждёт ответа в терминале',
+  idle: 'Ход Codex завершён',
+  reconcile: 'Ожидание сверки с Codex',
+  ready: 'Готово к проверке',
+  failed: 'Запуск остановлен',
+}
+
+function DispatchStatus({ run }) {
+  if (!run || run.state === 'paused' || run.state === 'closed') return null
+  const canResume = run.harness === 'codex' && run.session_id
+  const canAnswer = run.state === 'waiting' && canResume
+  const hasQuestion = Boolean(run.question)
+  const isReady = run.state === 'ready'
+  const label = hasQuestion ? 'Открытый вопрос' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
+  const colors = hasQuestion ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
+    : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
+    : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
+  return (
+    <section aria-label={label}
+      className={`mt-3 space-y-1.5 rounded-lg border px-3 py-2.5 text-sm ${colors}`}>
+      <p className="font-medium">
+        {hasQuestion ? (canAnswer ? 'Ответьте в Codex' : 'Открытый вопрос') : DISPATCH_LABELS[run.state]}
+      </p>
+      {run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
+      {hasQuestion && !canAnswer && <p className="text-xs text-zinc-400">{DISPATCH_LABELS[run.state]}</p>}
+      {isReady && run.checks && (
+        <p className="whitespace-pre-wrap break-words text-zinc-200">{run.checks}</p>
+      )}
+      {run.detail && <p className="text-zinc-400">{run.detail}</p>}
+      {run.cwd && <p className="break-all font-mono text-xs text-zinc-400">{run.cwd}</p>}
+      {canResume && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <CopyButton text={`/resume ${run.session_id}`} title="Скопировать /resume"
+                      label="Скопировать /resume" className="border border-zinc-600" />
+          <span className="text-xs text-zinc-400">Вставьте команду в Codex, чтобы открыть чат исполнителя</span>
+        </div>
+      )}
+    </section>
+  )
+}
+
+export default function TaskModal({ taskId, project, autonomyEnabled, query, onOpenTask, onOpenEpic, onOpenSlice, onChanged,
                                     onCopy, onBack, backTo, onClose, brainstormResult, onOpenLog, covered = false }) {
   const markdownComponents = useMemo(() => logMarkdownComponents(onOpenLog), [onOpenLog])
   const [task, setTask] = useState(null)
@@ -453,8 +498,27 @@ export default function TaskModal({ taskId, project, query, onOpenTask, onOpenEp
     setEpicForm(false)
     setCommentForm(false)
     setCommentError(null)
-    api.task(taskId).then(setTask).catch((e) => setError(e.message))
-  }, [taskId])
+    let active = true
+    api.task(taskId).then((value) => { if (active) setTask(value) })
+      .catch((e) => { if (active) setError(e.message) })
+    return () => { active = false }
+  }, [taskId, project])
+
+  const trackDispatch = autonomyEnabled ?? task?.dispatch_enabled
+  useEffect(() => {
+    if (!trackDispatch) return
+    const request = new AbortController()
+    let timer
+    const refresh = async () => {
+      try {
+        const { dispatch } = await api.dispatch(taskId, project, request.signal)
+        if (!request.signal.aborted) setTask((current) => current && { ...current, dispatch })
+      } catch { /* следующий опрос восстановит состояние после перезапуска */ }
+      if (!request.signal.aborted) timer = setTimeout(refresh, 2000)
+    }
+    timer = setTimeout(refresh, 2000)
+    return () => { request.abort(); clearTimeout(timer) }
+  }, [taskId, project, trackDispatch])
 
   // Esc забирает открытая правка: закрыть окно поверх набранного текста —
   // потерять его молча. Первый Esc сворачивает правку, второй закрывает окно.
@@ -835,6 +899,8 @@ export default function TaskModal({ taskId, project, query, onOpenTask, onOpenEp
               </div>
             )}
             {titleError && <div className="text-xs text-rose-400 mt-1">{titleError}</div>}
+
+            {trackDispatch && <DispatchStatus run={task?.dispatch} />}
 
             {/* Причина отмены: спрашивается один раз при переводе и остаётся
                 в файле навсегда — из съезда не возвращаются */}

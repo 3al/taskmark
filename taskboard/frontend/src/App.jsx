@@ -1488,6 +1488,7 @@ export default function App() {
         <TaskModal
           taskId={openTask}
           project={projects.active}
+          autonomyEnabled={board?.config?.autonomy_enabled}
           brainstormResult={brainstorms.results[openTask]}
           onOpenLog={openLog}
           covered={showLogs}

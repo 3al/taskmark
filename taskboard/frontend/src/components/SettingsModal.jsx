@@ -301,6 +301,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
       ? {} : { notice_idle_minutes: Number(config.notice_idle_minutes) }),
     // Не выбраны — не подменяем «не спрашивали» на «обе среды не нужны»
     ...(config.harnesses ? { harnesses: config.harnesses } : {}),
+    ...(typeof config.autonomy_enabled === 'boolean' ? { autonomy_enabled: config.autonomy_enabled } : {}),
     vault: !!config.vault,
     review_sources: !!config.review_sources,
     scenarios: !!config.scenarios,
@@ -934,6 +935,19 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                         </label>
                       ))}
                   </div>
+                  {typeof config.autonomy_enabled === 'boolean' && (
+                    <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-4">
+                      <input type="checkbox" checked={config.autonomy_enabled}
+                        onChange={(e) => set('autonomy_enabled', e.target.checked)}
+                        className="mt-0.5 accent-sky-500" />
+                      <span>
+                        Автономный режим Codex
+                        <span className="block text-[11px] text-zinc-400">
+                          Поручение одной задачи из чата этого проекта запускается в отдельной сессии.
+                        </span>
+                      </span>
+                    </label>
+                  )}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
                       диалогом, но передумать можно только здесь */}
                   <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-2">

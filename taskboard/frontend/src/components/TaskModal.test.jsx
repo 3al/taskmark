@@ -1,7 +1,7 @@
 // Окно задачи: сценарии КОГДА/ТОГДА в «Критериях приёмки» выделены блоком.
 // Подменяется только сеть (fetch): тело задачи — в том виде, в каком его
 // пишет скилл scenarios, остальные запросы окна получают пустой ответ
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import TaskModal from './TaskModal'
 
@@ -61,6 +61,88 @@ afterEach(() => {
 })
 
 const open = () => render(<TaskModal taskId="TASK-001" project="p" onClose={() => {}} />)
+
+test('поручение показывает открытый вопрос и копирует команду именно его сессии', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  const dispatch = { state: 'waiting', harness: 'codex', session_id: 'session-local',
+                     cwd: 'D:\\work\\project', question: 'Какой цвет используем?' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  try {
+    open()
+    expect(await screen.findByText('Ответьте в Codex')).toBeTruthy()
+    expect(screen.getByText('Какой цвет используем?')).toBeTruthy()
+    expect(screen.getByText(dispatch.cwd)).toBeTruthy()
+    expect(screen.getByText('Вставьте команду в Codex, чтобы открыть чат исполнителя')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Скопировать /resume' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/resume session-local'))
+  } finally {
+    delete navigator.clipboard
+  }
+})
+
+test('после сдачи в карточке видны проверки и доступна исходная сессия исполнителя', async () => {
+  const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local',
+                     checks: 'Проверены запуск и восстановление' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
+  expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
+  expect(readyBlock.textContent).toContain(dispatch.checks)
+  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+})
+
+test.each([
+  { state: 'paused', status: 'development', reason: 'Ждём решения по названию', pause: true },
+  { state: 'closed', status: 'cancelled', reason: 'Состояние задачи: Отменена.', pause: false },
+])('карточка скрывает блок поручения в состоянии $state', async ({ state, status, reason, pause }) => {
+  const dispatch = { state, harness: 'codex', session_id: 'session-local', detail: reason }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => {
+      const task = serve(url)
+      return { ...task, meta: { ...task.meta, status }, dispatch, dispatch_enabled: true,
+               stall: { paused: pause ? reason : '' } }
+    },
+  }))
+  open()
+  await screen.findByText('обычный комментарий')
+  expect(screen.queryByRole('region', { name: 'Фоновое поручение' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Скопировать /resume' })).toBeNull()
+  expect(screen.queryAllByText(reason)).toHaveLength(pause ? 1 : 0)
+})
+
+test('при сверке с Codex в карточке остаётся сохранённый открытый вопрос', async () => {
+  const dispatch = { state: 'reconcile', harness: 'codex', session_id: 'session-local',
+                     question: 'Подходит синий?' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  await screen.findByText('Ожидание сверки с Codex')
+  expect(screen.getByText(dispatch.question)).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+})
+
+test('переключатель автономности скрывает и возвращает сохранённый вопрос', async () => {
+  const dispatch = { state: 'running', harness: 'codex', session_id: 'session-local',
+                     question: 'Нужен выбор человека' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  const modal = (active) => <TaskModal taskId="TASK-001" project="p" onClose={() => {}}
+                                      autonomyEnabled={active} />
+  const { rerender } = render(modal(true))
+  const question = await screen.findByText(dispatch.question)
+  expect(question.closest('section')?.getAttribute('aria-label')).toBe('Открытый вопрос')
+  rerender(modal(false))
+  expect(screen.queryByText(dispatch.question)).toBeNull()
+  rerender(modal(true))
+  expect(await screen.findByText(dispatch.question)).toBeTruthy()
+})
 
 test('таблица задачи остаётся в общей обёртке горизонтальной прокрутки', async () => {
   open()

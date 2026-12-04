@@ -63,11 +63,14 @@ Python из Microsoft Store), `python3` (macOS/Linux).
 
 import argparse
 import json
+import os
 import re
 import sys
 from datetime import date, datetime, timedelta
 from calendar import monthrange
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 PLACEHOLDER = "_(нет)_"
 
@@ -3498,7 +3501,61 @@ def describe(tasks_dir: Path, task_id: str | None = None) -> dict:
     return out
 
 
+def _dispatch(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
+    parser.add_argument("operation", choices=("start", "status", "question", "resolve", "checked"))
+    parser.add_argument("task_id")
+    parser.add_argument("text", nargs="?", default="")
+    parser.add_argument("--question-id", default="")
+    parser.add_argument("--question-version", type=int)
+    parser.add_argument("--request-id", default="")
+    parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
+    parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
+    parser.add_argument("--constraints", default="", help="границы работы исполнителя")
+    parser.add_argument("--only-task", default="", help="номер задачи, согласованной для запуска")
+    parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
+    args = parser.parse_args(argv)
+    tasks_dir = args.tasks_dir.resolve()
+    session = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    project = _read_json(tasks_dir.parent / "taskboard" / "config.json")
+    project.update(_read_json(tasks_dir / ".taskboard.json"))
+    standalone = args.operation == "start" and project.get("autonomy_enabled") is not True
+    if args.operation == "start" and not session:
+        print(json.dumps({"route": "local"}))
+        return 0
+    if not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id):
+        parser.error("укажите номер задачи TASK-NNN")
+    payload = json.dumps({"operation": args.operation, "tasks_dir": str(tasks_dir),
+                          "session_id": session, "text": args.text, "question_id": args.question_id,
+                          "question_version": args.question_version, "request_id": args.request_id,
+                          "local": args.local, "context": args.context, "constraints": args.constraints,
+                          "allowed_task_id": args.only_task})
+    port = load_config(tasks_dir).get("port", 8765)
+    request = Request(f"http://127.0.0.1:{port}/api/dispatch/{args.task_id}",
+                      data=payload.encode("utf-8"), method="POST",
+                      headers={"Content-Type": "application/json", "X-Taskmark-Dispatch": "local"})
+    try:
+        with urlopen(request, timeout=5) as response:
+            print(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if standalone and exc.code == 404:
+            print(json.dumps({"route": "local"}))
+            return 0
+        print(f"[ERROR] Диспетчер Codex: {exc.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
+    except (OSError, URLError):
+        if standalone:
+            print(json.dumps({"route": "local"}))
+            return 0
+        print("[ERROR] Ответ Taskmark не получен. Проверьте поручение в карточке задачи.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["dispatch"]:
+        _utf8_console()
+        raise SystemExit(_dispatch(sys.argv[2:]))
     _utf8_console()
     parser = argparse.ArgumentParser(description="Сменить статус задачи (файл + доска)")
     parser.add_argument("task_id", nargs="?", help="Идентификатор задачи (TASK-NNN)")

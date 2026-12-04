@@ -53,6 +53,20 @@ test('системное отключение показано с объясне
 const changes = () => fetch.mock.calls.filter(([url, options]) => url === '/api/autostart'
   && options.method === 'POST')
 
+test('автономность проекта выключена до выбора и сохраняется по кнопке', async () => {
+  configValues = { ...configValues, autonomy_enabled: false }
+  const onClose = vi.fn()
+  render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
+  const mode = await screen.findByRole('checkbox', { name: /Автономный режим Codex/ })
+  expect(mode.checked).toBe(false)
+  fireEvent.click(mode)
+  const saved = () => fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
+  expect(saved()).toBeUndefined()
+  fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
+})
+
 test('галочка остаётся черновиком и отменяется при закрытии', async () => {
   const onClose = vi.fn()
   const view = render(<SettingsModal onClose={onClose} initialTab="tool" />)

@@ -40,6 +40,7 @@ DEFAULTS: dict = {
     # Удаление задачи крестиком: необратимая операция над файлами пользователя,
     # поэтому выключена по умолчанию и включается осознанно (TASK-043)
     "delete_tasks": False,
+    "autonomy_enabled": False,
     # Жизненный цикл задачи: порядок статусов и цели действий скиллов.
     # Разбор и дефолты оформления — в backend/statuses.py
     "pipeline": ["backlog", "queued", "development", "review", "testing", "completed"],
@@ -308,6 +309,7 @@ SECRET_KEYS = {"telegram_token", "telegram_proxy"}
 
 PROJECT_KEYS = {"pipeline", "actions", "statuses", "requires", "release_script",
                 "integration_branch", "dnd_full_board", "harnesses", "vault", "delete_tasks",
+                "autonomy_enabled",
                 # Ходить ли агенту во внешний форж — свойство репозитория и
                 # договорённостей вокруг него, а не инструмента
                 "review_sources",

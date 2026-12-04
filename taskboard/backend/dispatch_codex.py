@@ -1,0 +1,113 @@
+"""Локальный клиент общего Codex App Server для поручений."""
+
+from __future__ import annotations
+
+from importlib.util import module_from_spec, spec_from_file_location
+import os
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+from backend.proc import no_window_flags
+
+try:
+    import tomllib
+except ImportError:  # Python 3.10
+    import tomli as tomllib
+
+
+class Unavailable(Exception):
+    """Транспорт недоступен или исход отправки неизвестен."""
+
+
+class Rejected(Exception):
+    """App Server вернул ошибку на конкретный запрос."""
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def trusted(root: Path) -> bool:
+    """Запуск разрешён только в явно доверенной зарегистрированной папке."""
+    try:
+        with (codex_home() / "config.toml").open("rb") as stream:
+            projects = tomllib.load(stream).get("projects", {})
+    except (OSError, ValueError):
+        return False
+    if not isinstance(projects, dict):
+        return False
+    for path, entry in projects.items():
+        if not isinstance(entry, dict) or entry.get("trust_level") != "trusted":
+            continue
+        candidate = Path(path).expanduser()
+        if candidate.is_absolute() and candidate.resolve() == root:
+            return True
+    return False
+
+
+def _socket_path() -> Path:
+    return codex_home() / "app-server-control" / "app-server-control.sock"
+
+
+# Один транспорт для диспетчера и поставляемого хука. В частности, Windows
+# подключается к сокету через Winsock, поскольку CPython не кодирует AF_UNIX.
+_transport_path = (Path(__file__).resolve().parents[1] / "templates/agentic/.codex/hooks"
+                   / "codex_approval.py")
+_spec = spec_from_file_location("taskmark_codex_channel", _transport_path)
+_transport = module_from_spec(_spec)
+_spec.loader.exec_module(_transport)
+
+
+class Codex:
+    def _rpc(self, method: str, params: dict) -> dict:
+        try:
+            channel = _transport.connect(_socket_path())
+            with channel.stream:
+                self._request(channel, 1, "initialize", {
+                    "clientInfo": {"name": "taskmark_dispatch", "version": "1"},
+                })
+                channel.send({"method": "initialized"})
+                return self._request(channel, 2, method, params)
+        except (OSError, EOFError, ValueError, KeyError) as exc:
+            raise Unavailable from exc
+
+    @staticmethod
+    def _request(channel, request_id: int, method: str, params: dict) -> dict:
+        channel.send({"id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                message = channel.receive()
+            except socket.timeout:
+                continue
+            if "method" in message or message.get("id") != request_id:
+                continue
+            if "error" in message:
+                raise Rejected(method)
+            return message["result"]
+        raise Unavailable
+
+    def start_thread(self, cwd: Path) -> str:
+        if not _socket_path().exists():
+            executable = shutil.which("codex")
+            if not executable:
+                raise Unavailable
+            try:
+                subprocess.run([executable, "app-server", "daemon", "start"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15, check=True,
+                               creationflags=no_window_flags())
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise Unavailable from exc
+        # Настройки песочницы и проверяющего наследуются из конфигурации Codex.
+        return self._rpc("thread/start", {"cwd": str(cwd)})["thread"]["id"]
+
+    def start_turn(self, session: str, prompt: str) -> str:
+        return self._rpc("turn/start", {"threadId": session,
+                          "input": [{"type": "text", "text": prompt}]})["turn"]["id"]
+
+    def read(self, session: str) -> dict:
+        return self._rpc("thread/read", {"threadId": session, "includeTurns": True})["thread"]

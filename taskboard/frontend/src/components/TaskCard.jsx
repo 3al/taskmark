@@ -344,6 +344,16 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
              title={task.title}>
           {highlight(task.title, query)}
         </div>
+        {task.dispatch_question && (
+          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
+            <span aria-hidden="true">?</span> Есть вопрос
+          </span>
+        )}
+        {task.dispatch_ready && (
+          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-xs font-medium text-emerald-200">
+            <span aria-hidden="true">✓</span> Готово к проверке
+          </span>
+        )}
         {(brainstorming || brainstormResult) && (
           <div className="mt-1 text-[10px] text-violet-300/80">
             {brainstorming ? (
