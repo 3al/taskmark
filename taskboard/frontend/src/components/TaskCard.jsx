@@ -344,6 +344,12 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
              title={task.title}>
           {highlight(task.title, query)}
         </div>
+        {task.dispatch_running && (
+          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
+            <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+            Агент работает
+          </span>
+        )}
         {task.dispatch_question && (
           <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
             <span aria-hidden="true">?</span> Есть вопрос

@@ -151,6 +151,35 @@ test('открытый вопрос появляется на превью и и
   expect(boardArea().queryByText('Есть вопрос')).toBeNull()
 })
 
+test('метка выполнения поручения обновляется на превью без перезагрузки', async () => {
+  let running = false
+  const changed = mockNetwork({
+    active: project,
+    boardResponse: {
+      ok: true,
+      json: async () => ({
+        columns: [{ title: 'В работе', status: 'development', groups: [{
+          tasks: [
+            { id: 'TASK-042', title: 'Поручение', dispatch_running: running },
+            { id: 'TASK-043', title: 'Другая задача' },
+          ],
+        }] }],
+      }),
+    },
+  })
+  await act(async () => { render(<App />) })
+  expect(boardArea().getByText('Поручение')).toBeTruthy()
+  expect(boardArea().queryByText('Агент работает')).toBeNull()
+  running = true
+  await act(async () => changed())
+  const task = boardArea().getByRole('button', { name: /Поручение/ })
+  expect(within(task).getByText('Агент работает')).toBeTruthy()
+  expect(boardArea().getAllByText('Агент работает')).toHaveLength(1)
+  running = false
+  await act(async () => changed())
+  expect(boardArea().queryByText('Агент работает')).toBeNull()
+})
+
 test('готовность появляется на превью без перезагрузки и исчезает после проверки', async () => {
   let ready = false
   let status = 'testing'

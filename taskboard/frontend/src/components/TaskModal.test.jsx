@@ -125,6 +125,61 @@ test.each([
   expect(within(readyBlock).getByText(cwd)).toBeTruthy()
   expect(within(readyBlock).getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
   if (phase === 'confirmed') expect(within(readyBlock).getByText('Проверка подтверждена')).toBeTruthy()
+
+  const toggle = within(readyBlock).getByRole('button', { name: 'Готово к проверке' })
+  fireEvent.click(toggle)
+  expect(within(readyBlock).queryByText(checks)).toBeNull()
+  expect(within(readyBlock).queryByText(instructions)).toBeNull()
+  fireEvent.click(toggle)
+  expect(within(readyBlock).getByText(checks)).toBeTruthy()
+  expect(within(readyBlock).getByText(instructions)).toBeTruthy()
+})
+
+test.each([
+  ['Открытый вопрос', { state: 'waiting', question: 'Какой цвет используем?' }, 'Ответьте в Codex', 'Какой цвет используем?'],
+  ['Фоновое поручение', { state: 'running', detail: 'Работа над задачей' }, 'Codex выполняет поручение', 'Работа над задачей'],
+  ['Готово к проверке', { state: 'ready', checks: 'Все проверки прошли' }, 'Готово к проверке', 'Все проверки прошли'],
+])('под блокировками и паузой можно независимо свернуть блок «%s» и рабочую копию', async (
+  label, run, heading, content,
+) => {
+  const dispatch = { ...run, harness: 'codex', session_id: 'session-local' }
+  const workspace = { phase: 'delivery_conflict', cwd: 'D:\\work\\project\\task-folder',
+                      detail: 'Нужно объединить две правки' }
+  const stall = { blocked_by_tasks: [{ id: 'TASK-002', found: true, title: 'Задача-блокер' }],
+                  paused: 'Ждём решения', can_set: true }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, workspace, stall }),
+  }))
+  open()
+  const panel = await screen.findByRole('region', { name: label })
+  const workPanel = screen.getByRole('region', { name: 'Рабочая копия задачи' })
+  for (const control of [screen.getByTitle('Снять блокировку'), screen.getByTitle('Снять паузу'),
+                         screen.getByRole('button', { name: 'изменить паузу' })]) {
+    expect(control.compareDocumentPosition(panel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(control.compareDocumentPosition(workPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  }
+  const toggle = within(panel).getByRole('button', { name: heading })
+  const toggleWork = within(workPanel).getByRole('button', { name: 'Исполнитель разбирает конфликт' })
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+
+  fireEvent.click(toggle)
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(within(panel).queryByText(content)).toBeNull()
+  expect(within(panel).queryByRole('button', { name: 'Скопировать /resume' })).toBeNull()
+  expect(toggleWork.getAttribute('aria-expanded')).toBe('true')
+  expect(within(workPanel).getByText(workspace.detail)).toBeTruthy()
+
+  fireEvent.click(toggleWork)
+  expect(toggleWork.getAttribute('aria-expanded')).toBe('false')
+  expect(within(workPanel).queryByText(workspace.detail)).toBeNull()
+  fireEvent.click(toggle)
+  expect(within(panel).getByText(content)).toBeTruthy()
+  expect(within(panel).getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(toggleWork.getAttribute('aria-expanded')).toBe('false')
+
+  fireEvent.click(toggleWork)
+  expect(within(workPanel).getByText(workspace.detail)).toBeTruthy()
+  expect(within(workPanel).getByText(workspace.cwd)).toBeTruthy()
 })
 
 test('карточка показывает рабочую папку и автоматический разбор конфликта при сдаче', async () => {
