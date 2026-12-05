@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -14,6 +15,15 @@ from watchdog.observers import Observer
 from backend import console
 from backend.fs_browse import readable
 from backend.scaffold import RULES_FILES, agentic_paths
+
+if sys.platform == "win32":
+    from watchdog.observers import winapi
+
+    # До watchdog 7 эмиттер повторно закрывает дескриптор при остановке,
+    # даже если Windows уже выдала этот номер другому объекту. Для Python
+    # 3.10 и окружений со старым watchdog используем опрос каталогов.
+    if not hasattr(winapi, "DirectoryChangeReader"):
+        from watchdog.observers.polling import PollingObserver as Observer
 
 
 class TasksWatcher:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -161,13 +162,52 @@ class TasksWatcherDebounceTest(unittest.TestCase):
 
 
 class TasksWatcherRecoveryTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "дескрипторы Win32")
+    def test_shutdown_closes_each_windows_directory_handle_once(self) -> None:
+        """Остановка наблюдателя освобождает ресурсы уже завершившихся эмиттеров."""
+        from watchdog.observers import winapi
+
+        close_handle = winapi.CloseHandle
+        closed = set()
+        repeated = []
+        lock = threading.Lock()
+
+        def record_close(handle):
+            with lock:
+                if handle in closed:
+                    # ОС могла выдать этот номер другому объекту. Отмечаем
+                    # повтор, не передавая опасный вызов в Windows.
+                    repeated.append(handle)
+                    return False
+                closed.add(handle)
+            return close_handle(handle)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(winapi, "CloseHandle", record_close):
+            tasks_dir = Path(tmp) / "tasks"
+            tasks_dir.mkdir()
+            w = TasksWatcher(monitor_sec=60)
+            try:
+                w.watch(tasks_dir)
+                observer = w._observer
+                self.assertIsNotNone(observer)
+                self.assertTrue(observer.emitters)
+                for emitter in list(observer.emitters):
+                    emitter.stop()
+                    emitter.join(timeout=3)
+                    self.assertFalse(emitter.is_alive())
+            finally:
+                w.shutdown()
+
+        self.assertEqual(repeated, [], "повторное закрытие дескрипторов Win32")
+
     def test_recovers_after_emitter_thread_death(self) -> None:
         """Поток эмиттера watchdog может молча умереть (исключение в его цикле
         никем не ловится). Наблюдатель обязан это заметить и перезапуститься,
         иначе живые обновления доски тихо прекращаются (застывшие алерты на фронте).
         """
         with tempfile.TemporaryDirectory() as tmp:
-            w = TasksWatcher(debounce_sec=0.05, monitor_sec=0.2)
+            w = TasksWatcher(debounce_sec=0, monitor_sec=0.2)
             q = w.subscribe()
             w.watch(Path(tmp))
             try:
@@ -177,17 +217,17 @@ class TasksWatcherRecoveryTest(unittest.TestCase):
                                 "стартовое событие не дошло до подписчика")
                 q.get()
 
-                # Симулируем молчаливую смерть эмиттера watchdog
-                old_observer = w._observer
-                emitters = list(old_observer.emitters)
-                self.assertTrue(emitters, "у наблюдателя нет эмиттеров")
-                for e in emitters:
-                    e.stop()
-                self.assertTrue(
-                    wait_for(lambda: all(not e.is_alive() for e in emitters)),
-                    "эмиттер не завершился")
-                # Поток-диспетчер при этом остаётся жив — смерть снаружи не видна
-                self.assertTrue(old_observer.is_alive())
+                # Монитор должен увидеть уже завершившиеся эмиттеры.
+                # До этого не позволяем ему пересоздавать наблюдателя.
+                with w._watch_lock:
+                    old_observer = w._observer
+                    emitters = list(old_observer.emitters)
+                    self.assertTrue(emitters, "у наблюдателя нет эмиттеров")
+                    for emitter in emitters:
+                        emitter.stop()
+                        emitter.join(timeout=3)
+                        self.assertFalse(emitter.is_alive(), "эмиттер не завершился")
+                    self.assertTrue(old_observer.is_alive())
 
                 # Наблюдатель должен восстановиться
                 def restored() -> bool:
@@ -199,7 +239,8 @@ class TasksWatcherRecoveryTest(unittest.TestCase):
                                 "наблюдатель не восстановился после смерти эмиттера")
 
                 # И события снова доходят до подписчика
-                time.sleep(0.2)  # окно дебаунса
+                while not q.empty():
+                    q.get_nowait()
                 (Path(tmp) / "b.md").write_text("x", encoding="utf-8")
                 self.assertTrue(wait_for(lambda: not q.empty()),
                                 "событие не дошло после восстановления наблюдателя")
