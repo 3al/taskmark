@@ -7,17 +7,20 @@ from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import sqlite3
+from subprocess import Popen
 import subprocess
 import sys
 from threading import Event, Lock, Thread
+from time import monotonic
 from uuid import uuid4
 
-from backend import config, dispatch_codex, registry
-from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION
+from backend import config, dispatch_codex, dispatch_git, registry
+from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
+from backend.requirements import confirm_requirements
 from backend.stall import stall_details, stall_of
 from backend.statuses import Pipeline, is_terminal, load_pipeline
-from backend.task_parser import parse_task, section_body
+from backend.task_parser import find_task_file, parse_task, replace_section, section_body
 
 
 SETTING = "autonomy_enabled"
@@ -62,8 +65,15 @@ class Store:
                     kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
                     UNIQUE(run_id, kind, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_workspaces (
+                    tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE,
+                    branch TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT 'working', detail TEXT, review_tree TEXT,
+                    source_commit TEXT, merge_tip TEXT, integration_commit TEXT,
+                    PRIMARY KEY (tasks_dir, task_id)
+                );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -78,7 +88,11 @@ class Store:
                         CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)
                         WHERE NOT ({FINISHED})
                     """)
-                    db.execute("PRAGMA user_version = 2")
+                if version < 3:
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'development'")
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN resolution TEXT")
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN prior_turn_id TEXT")
+                    db.execute("PRAGMA user_version = 3")
                 db.commit()
             yield db
 
@@ -123,8 +137,11 @@ class Store:
 
     @staticmethod
     def _active_in(db, tasks_dir: Path, task_id: str) -> dict | None:
-        row = db.execute(f"SELECT * FROM dispatch_runs WHERE cwd = ? AND NOT ({FINISHED})",
-                         (str(tasks_dir.parent),)).fetchone()
+        row = db.execute(f"""
+            SELECT * FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND NOT ({FINISHED})
+            AND (kind <> 'discard' OR task_id = ?)
+            ORDER BY (task_id = ?) DESC, id LIMIT 1
+        """, (str(tasks_dir), str(tasks_dir.parent), task_id, task_id)).fetchone()
         if row is None:
             return None
         if row["tasks_dir"] != str(tasks_dir) or row["task_id"] != task_id:
@@ -138,7 +155,7 @@ class Store:
             return self._active_in(db, tasks_dir, task_id)
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
-                constraints: str) -> dict:
+                constraints: str, work: dict, *, local: bool = False) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._active_in(db, tasks_dir, task_id)
@@ -146,10 +163,140 @@ class Store:
                 return existing
             item = db.execute("""
                 INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
-                                           request, context, constraints)
-                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?)
-            """, (str(tasks_dir), task_id, str(tasks_dir.parent), source, text, context, constraints))
+                                           request, context, constraints, state, session_id, kind)
+                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, ?)
+            """, (str(tasks_dir), task_id, work["cwd"], source, text, context, constraints,
+                  "running" if local else "queued", source if local else None,
+                  "local" if local else "development"))
             return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
+
+    @staticmethod
+    def _workspace(db, tasks_dir: Path, task_id: str) -> dict | None:
+        row = db.execute(
+            "SELECT * FROM dispatch_workspaces WHERE tasks_dir = ? AND task_id = ?",
+            (str(tasks_dir), task_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def workspace(self, tasks_dir: Path, task_id: str) -> dict | None:
+        if not self.path.is_file():
+            return None
+        with self.connection() as db:
+            return self._workspace(db, tasks_dir, task_id)
+
+    def prepare_workspace(self, tasks_dir: Path, task_id: str) -> dict:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            work = self._workspace(db, tasks_dir, task_id)
+            if work is None:
+                configured = config.load_project_config(tasks_dir).get("integration_branch")
+                key = f"{task_id}-{uuid4().hex[:12]}"
+                cwd, target, base = dispatch_git.plan(tasks_dir, (configured or "").strip(), key)
+                db.execute("""
+                    INSERT INTO dispatch_workspaces (tasks_dir, task_id, cwd, branch, base, target)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
+                # После аварии повтор узнает выданные Git-ветку и путь.
+                db.commit()
+                db.execute("BEGIN IMMEDIATE")
+                work = self._workspace(db, tasks_dir, task_id)
+            if work["phase"] not in DELIVERY_PHASES | {"working", "ready", "blocked"}:
+                raise DispatchError("Задача уже ожидает или завершила интеграцию.")
+            if work["phase"] in {"ready", "blocked", "delivered", "confirmed"}:
+                base = ((work["integration_commit"] or work["base"]) if work["phase"] == "delivered"
+                        else work["base"])
+                db.execute("""
+                    UPDATE dispatch_workspaces SET phase = 'working', review_tree = NULL, detail = NULL,
+                        source_commit = NULL, merge_tip = NULL, integration_commit = NULL, base = ?
+                    WHERE tasks_dir = ? AND task_id = ?
+                """, (base, str(tasks_dir), task_id))
+            dispatch_git.provision(work)
+            return work
+
+    def change_workspace(self, work: dict, **fields) -> bool:
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        with self.connection() as db:
+            item = db.execute(f"""
+                UPDATE dispatch_workspaces SET {assignments}
+                WHERE tasks_dir = ? AND task_id = ? AND phase = ?
+            """, (*fields.values(), work["tasks_dir"], work["task_id"], work["phase"]))
+            return item.rowcount > 0
+
+    def pending_workspaces(self) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT * FROM dispatch_workspaces
+                WHERE phase IN ('accepted', 'applying', 'conflict', 'cleaning')
+                ORDER BY tasks_dir, task_id
+            """)]
+
+    def idle_workspaces(self) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(f"""
+                SELECT work.* FROM dispatch_workspaces AS work
+                WHERE work.phase <> 'discarded'
+                  AND (work.phase <> 'integrated' OR work.detail IS NOT NULL)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dispatch_runs AS run
+                      WHERE run.tasks_dir = work.tasks_dir AND run.task_id = work.task_id
+                        AND NOT ({FINISHED})
+                  )
+                ORDER BY work.tasks_dir, work.task_id
+            """)]
+
+    def enqueue_discard(self, work: dict, reason: str) -> bool:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            tasks_dir, task_id = work["tasks_dir"], work["task_id"]
+            busy = db.execute(f"""
+                SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
+                  AND (NOT ({FINISHED}) OR (cwd = ? AND kind = 'discard'))
+            """, (tasks_dir, task_id, work["cwd"])).fetchone()
+            if busy:
+                return False
+            previous = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+            """, (tasks_dir, task_id)).fetchone()
+            if previous is None:
+                return False
+            reusable = previous["kind"] != "local" and previous["cwd"] == work["cwd"]
+            db.execute("""
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+                                           request, session_id, prior_turn_id, kind)
+                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, 'discard')
+            """, (tasks_dir, task_id, work["cwd"], previous["source_session_id"], reason,
+                  previous["session_id"] if reusable else None, previous["turn_id"] if reusable else None))
+            return True
+
+    def enqueue_conflict(self, work: dict) -> bool:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            tasks_dir, task_id = Path(work["tasks_dir"]), work["task_id"]
+            busy = db.execute(f"""
+                SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND NOT ({FINISHED})
+            """, (str(tasks_dir), task_id)).fetchone()
+            if busy:
+                return False
+            row = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+            """, (str(tasks_dir), task_id)).fetchone()
+            reusable = row["kind"] != "local" and row["cwd"] == work["cwd"]
+            db.execute("""
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+                                           request, context, constraints, session_id, prior_turn_id, kind)
+                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, 'conflict')
+            """, (str(tasks_dir), task_id, work["cwd"], row["source_session_id"],
+                  row["request"], row["context"], row["constraints"],
+                  row["session_id"] if reusable else None, row["turn_id"] if reusable else None))
+            db.execute("""
+                UPDATE dispatch_workspaces SET phase = 'resolving', detail = NULL
+                WHERE tasks_dir = ? AND task_id = ? AND phase = 'conflict'
+            """, (str(tasks_dir), task_id))
+            return True
 
     def update(self, run_id: int, **fields) -> bool:
         # Имена столбцов задаёт только диспетчер. Полученные данные идут параметрами.
@@ -236,6 +383,11 @@ class Store:
 
 
 store = Store(config.GLOBAL_DIR / "dispatch.sqlite3")
+_delivery_lock = Lock()
+DELIVERY_PHASES = {
+    "delivery_staging", "delivery_opening", "delivery_conflict", "prepared", "publishing", "published",
+    "delivered", "confirmed",
+}
 
 
 def snapshot(run: dict | None) -> dict | None:
@@ -245,18 +397,26 @@ def snapshot(run: dict | None) -> dict | None:
     if state in {"idle", "input"} and run["question"]:
         state = "waiting"
     return {"state": state, "run_id": run["id"], **{key: run[key] for key in (
-        "harness", "cwd", "session_id", "source_session_id", "question_id", "question_version",
+        "harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
         "question", "checks", "detail",
     )}}
 
 
 def status(tasks_dir: Path, task_id: str) -> dict:
     run = store.find(tasks_dir, task_id, with_events=True)
+    work = workspace_status(tasks_dir, task_id)
     if run is None:
-        return {"dispatch": None}
-    return {"dispatch": {**snapshot(run), **{key: run[key] for key in (
+        return {"dispatch": None, "workspace": work}
+    return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
         "request", "context", "constraints", "events",
     )}}}
+
+
+def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
+    work = store.workspace(tasks_dir, task_id)
+    if work is None:
+        return None
+    return {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
 
 
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
@@ -292,15 +452,25 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
                     task["dispatch_ready"] = True
 
 
-def _task_for_start(tasks_dir: Path, task_id: str) -> dict:
+def _task_for_start(tasks_dir: Path, task_id: str, *, returning: bool = False,
+                    pipeline: Pipeline | None = None) -> dict:
     task = parse_task(tasks_dir, task_id)
     if not task or task["meta"].get("id") != task_id:
         raise DispatchError(f"Задача {task_id} не найдена.", 404)
-    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
     meta = task["meta"]
-    if meta.get("status") not in {pipeline.action("pick"), pipeline.action("start")}:
+    allowed = {pipeline.action("pick"), pipeline.action("start")}
+    if returning:
+        allowed.add(_review_status(pipeline))
+    if meta.get("status") not in allowed:
         raise DispatchError("Поручение можно дать задаче из очереди или рабочего статуса.")
     stalled = stall_details(tasks_dir, meta, pipeline)
+    for blocker in stalled["blocked_by_tasks"]:
+        if blocker["cancelled"]:
+            continue
+        work = store.workspace(tasks_dir, blocker["id"])
+        if work and work["phase"] not in {"published", "delivered", "confirmed", "integrated", "cleaning"}:
+            raise DispatchError(f"Задача {task_id} ждёт интеграции {blocker['id']}.")
     if stalled["stalled"] and not stalled["stale"]:
         raise DispatchError(f"Задача {task_id} на паузе или ждёт снятия блокировки.")
     return task
@@ -311,20 +481,230 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     if allowed_task_id and task_id != allowed_task_id:
         raise DispatchError(f"Поручение выходит за границы работы. Согласована задача {allowed_task_id}.")
     run = store.active_in(tasks_dir, task_id)
+    work = store.workspace(tasks_dir, task_id)
     if run is None:
-        if local or not enabled(tasks_dir):
+        if work is None and not enabled(tasks_dir):
+            return {"route": "local"}
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        task = _task_for_start(tasks_dir, task_id, returning=local and work is not None, pipeline=pipeline)
+        # Задача в работе без выделенной копии ведётся в основной папке.
+        if work is None and task["meta"].get("status") == pipeline.action("start"):
             return {"route": "local"}
         if not source or not dispatch_codex.trusted(tasks_dir.parent):
             raise DispatchError("Для поручения откройте Codex в доверенной папке проекта.")
-        _task_for_start(tasks_dir, task_id)
-        run = store.enqueue(tasks_dir, task_id, source, text, context, constraints)
+        try:
+            work = store.prepare_workspace(tasks_dir, task_id)
+            run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local)
+        except (OSError, dispatch_git.WorkspaceError) as exc:
+            raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
     if source and run["session_id"] == source:
-        return {"route": "local"}  # Исполнитель открывает тот же скилл в своём ходе.
+        if work is not None:
+            try:
+                process.ensure()
+            except OSError as exc:
+                raise DispatchError("Рабочая папка сохранена. Диспетчер недоступен.", 503) from exc
+            return {"route": "local", "cwd": work["cwd"], "branch": work["branch"]}
+        return {"route": "local"}  # Поручение, выданное до появления рабочих копий.
     try:
         process.ensure()
     except OSError as exc:
         raise DispatchError("Поручение сохранено. Диспетчер недоступен, проверьте карточку.", 503) from exc
     return {"route": "dispatcher", "dispatch": snapshot(run)}
+
+
+def accept_workspace(tasks_dir: Path, task_id: str) -> dict:
+    work = store.workspace(tasks_dir, task_id)
+    if work is None:
+        raise DispatchError("У задачи нет изолированной рабочей папки.", 404)
+    if work["phase"] == "integrated" and work["detail"]:
+        _ensure_integration_worker()
+        store.change_workspace(work, phase="cleaning", detail=None)
+        return {"workspace": workspace_status(tasks_dir, task_id)}
+    if work["phase"] in {"accepted", "applying", "conflict", "resolving", "cleaning", "integrated"}:
+        return {"workspace": workspace_status(tasks_dir, task_id)}
+    task = parse_task(tasks_dir, task_id)
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    run = store.find(tasks_dir, task_id)
+    if (not task or task["meta"].get("status") != _review_status(pipeline)
+            or stall_of(task["meta"])["paused"] or not run or not work["review_tree"]):
+        raise DispatchError("Принимать можно проверенный снимок задачи на этапе проверки.")
+    if work["phase"] == "conflict_blocked" and run["state"] in FINISHED_STATES:
+        next_phase = "conflict"
+    elif work["phase"] in {"ready", "blocked"} and run["state"] == "ready":
+        next_phase = "applying" if work["phase"] == "blocked" and work["integration_commit"] else "accepted"
+    else:
+        raise DispatchError("Задача ещё не готова к приёмке.")
+    if next_phase == "applying":
+        try:
+            if dispatch_git.head(tasks_dir.parent, work["target"]) != work["merge_tip"]:
+                next_phase = "accepted"
+        except dispatch_git.WorkspaceError as exc:
+            raise DispatchError(str(exc)) from exc
+    _ensure_integration_worker()
+    store.change_workspace(work, phase=next_phase, detail=None)
+    return {"workspace": workspace_status(tasks_dir, task_id)}
+
+
+def _ensure_integration_worker() -> None:
+    try:
+        process.ensure()
+    except OSError as exc:
+        raise DispatchError("Диспетчер недоступен. Повторите действие.", 503) from exc
+
+
+def check_handoff(tasks_dir: Path, task_id: str, target: str, pipeline: Pipeline | None = None) -> None:
+    pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
+    review = _review_status(pipeline)
+    if not review or (target != review and (target not in pipeline.forward(review) or pipeline.is_offramp(target))):
+        return
+    task = parse_task(tasks_dir, task_id)
+    if not task:
+        return
+    stage = task["meta"].get("status", "")
+    work = store.workspace(tasks_dir, task_id)
+    if not work:
+        return
+    if target == review and stage != review and work["phase"] not in {"delivered", "confirmed", "cleaning", "integrated"}:
+        raise DispatchError("Сначала внесите правки в интеграционную ветку и подготовьте рабочую версию.")
+    if stage == review and target != review and work["phase"] == "delivered":
+        raise DispatchError("Проверку рабочей версии подтвердите в чате.")
+
+
+def _prepare_delivery(work: dict, run: dict) -> None:
+    phase = work["phase"]
+    tasks_dir = Path(work["tasks_dir"])
+    tip = dispatch_git.head(tasks_dir.parent, work["target"])
+    if phase == "delivery_opening":
+        dispatch_git.open_conflict(work)
+        store.change_workspace(work, phase="delivery_conflict",
+                               detail="Исполнитель разбирает конфликт в рабочей папке.")
+        return
+    if phase == "delivery_staging":
+        tree = dispatch_git.stage_delivery(work)
+        store.change_workspace(work, phase="prepared", base=work["merge_tip"], review_tree=tree, detail=None)
+        return
+    if phase == "delivery_conflict":
+        tree = dispatch_git.finish_conflict(work)
+        merged_from = work["merge_tip"]
+        cwd = Path(work["cwd"])
+        target_tree = dispatch_git.value(cwd, "rev-parse", merged_from + "^{tree}")
+        candidate = (merged_from if tree == target_tree else
+                     dispatch_git.commit(cwd, tree, merged_from, f"{work['task_id']}: правки к проверке"))
+        store.change_workspace(work, phase="prepared", base=merged_from, review_tree=tree,
+                               integration_commit=candidate, detail=None)
+        return
+    if phase == "published":
+        work = {**work, "base": work["integration_commit"]}
+    elif phase == "publishing":
+        already_applied = dispatch_git.git(
+            tasks_dir.parent, "merge-base", "--is-ancestor", work["integration_commit"], work["target"], check=False)
+        if already_applied.returncode == 0:
+            _record_delivery(work)
+            return
+    elif phase not in {"working", "ready", "blocked", "prepared"}:
+        raise DispatchError("Рабочая копия уже передана на проверку.")
+
+    tree = dispatch_git.snapshot(work)
+    if phase == "prepared" and work["review_tree"] == tree and work["merge_tip"] == tip:
+        return
+    store.update(run["id"], checks=None)
+    tip, source, merged = dispatch_git.prepare({**work, "review_tree": tree})
+    if merged is None:
+        store.change_workspace(work, phase="delivery_opening", review_tree=tree, merge_tip=tip,
+                               source_commit=source, integration_commit=None, detail=None)
+    else:
+        cwd = Path(work["cwd"])
+        target_tree = dispatch_git.value(cwd, "rev-parse", tip + "^{tree}")
+        candidate = (tip if merged == target_tree else
+                     dispatch_git.commit(cwd, merged, tip, f"{work['task_id']}: правки к проверке"))
+        store.change_workspace(work, phase="delivery_staging", review_tree=tree, merge_tip=tip,
+                               source_commit=source, integration_commit=candidate, detail=None)
+    pending = store.workspace(tasks_dir, work["task_id"])
+    _prepare_delivery(pending, run)
+
+
+def _record_delivery(work: dict) -> None:
+    record = dict(work)
+    if work["integration_commit"] == work["merge_tip"]:
+        record["integration_commit"] = None
+    _record_integration(record)
+    store.change_workspace(work, phase="published", detail=None)
+
+
+def _publish_delivery(work: dict, run: dict) -> None:
+    if work["phase"] == "published":
+        return
+    if work["phase"] not in {"prepared", "publishing"} or not run["checks"]:
+        raise DispatchError("Сначала подготовьте и проверьте объединённый результат.")
+    if dispatch_git.snapshot(work) != work["review_tree"]:
+        raise DispatchError("Правки изменились после подготовки. Повторите подготовку и проверки.")
+    if work["phase"] == "prepared":
+        store.change_workspace(work, phase="publishing", detail=None)
+        work = {**work, "phase": "publishing"}
+    dispatch_git.apply(work)
+    _record_delivery(work)
+
+
+def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
+    if work["phase"] == "delivered":
+        return
+    if work["phase"] != "published" or not text or not run["checks"]:
+        raise DispatchError("Укажите, где и как проверить подготовленную рабочую версию.")
+    root = Path(work["tasks_dir"]).parent
+    if dispatch_git.head(root, work["target"]) != work["integration_commit"]:
+        raise DispatchError("Интеграционная ветка изменилась. Подготовьте версию заново.")
+    if (dispatch_git.registered_worktrees(root).get(work["target"]) == root
+            and dispatch_git.value(root, "status", "--porcelain", "--untracked-files=no")):
+        raise DispatchError("В интеграционной рабочей папке изменились отслеживаемые файлы.")
+    store.update(run["id"], checks=f"{run['checks']}\n{text}")
+    store.change_workspace(work, phase="delivered", detail=text)
+
+
+def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str) -> dict:
+    with _delivery_lock:
+        work = store.workspace(tasks_dir, task_id)
+        task = parse_task(tasks_dir, task_id)
+        if not work or not task:
+            raise DispatchError("У задачи нет изолированной рабочей папки.", 404)
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        review = _review_status(pipeline)
+        stage = task["meta"].get("status", "")
+        run = store.find(tasks_dir, task_id)
+        if operation in {"confirm", "cleanup"}:
+            if not source:
+                raise DispatchError("Укажите сессию, в которой человек подтвердил проверку.", 403)
+            if operation == "confirm":
+                if work["phase"] == "confirmed":
+                    return status(tasks_dir, task_id)
+                if work["phase"] != "delivered" or stage != review or not text:
+                    raise DispatchError("Подтверждается готовая рабочая версия на этапе проверки.")
+                decision = " ".join(text.split())
+                notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
+                if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
+                    append_note(Path(tasks_dir) / task["file"], decision, "человек")
+                store.change_workspace(work, phase="confirmed")
+            elif work["phase"] in {"confirmed", "integrated"} and review and stage in pipeline.forward(review):
+                _ensure_integration_worker()
+                store.change_workspace(work, phase="cleaning", detail=None)
+            elif work["phase"] != "cleaning":
+                raise DispatchError("Очистка доступна после подтверждения проверки и перехода к следующему этапу.")
+            return status(tasks_dir, task_id)
+        if not run or not source or run["session_id"] != source or run["state"] in FINISHED_STATES:
+            raise DispatchError("Команда доступна в сессии исполнителя.", 403)
+        if stage != pipeline.action("start") or stall_of(task["meta"])["paused"] or run["question_id"]:
+            raise DispatchError("Сдачу выполняет исполнитель из рабочего этапа без открытых вопросов.")
+        try:
+            if operation == "prepare":
+                _prepare_delivery(work, run)
+            elif operation == "integrate":
+                _publish_delivery(work, run)
+            else:
+                _set_delivery_ready(work, run, text)
+        except (OSError, dispatch_git.WorkspaceError) as exc:
+            current = store.workspace(tasks_dir, task_id)
+            store.change_workspace(current, detail=str(exc))
+            raise DispatchError(str(exc)) from exc
+        return status(tasks_dir, task_id)
 
 
 def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
@@ -335,6 +715,8 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
         raise DispatchError("Команда доступна в сессии, которой поручена эта задача.", 403)
     if not text.strip():
         raise DispatchError("Укажите текст вопроса, решения или проверок.", 400)
+    if run["kind"] == "discard" and operation != "cleanup_report":
+        raise DispatchError("Исполнитель разбирает только остатки отменённого поручения.")
     if operation == "question":
         store.open_question(run["id"], text.strip(), request_id)
     elif operation == "resolve":
@@ -346,14 +728,64 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
             raise DispatchError("Сначала запишите принятое решение в комментарий задачи.")
         store.resolve(run["id"], question_id, question_version)
     elif operation == "checked":
+        work = store.workspace(tasks_dir, task_id)
+        if work is not None and run["kind"] != "conflict":
+            try:
+                tree = dispatch_git.snapshot(work)
+            except dispatch_git.WorkspaceError as exc:
+                raise DispatchError(str(exc)) from exc
+            if work["phase"] in DELIVERY_PHASES:
+                if work["phase"] not in {"prepared", "publishing", "published"} or tree != work["review_tree"]:
+                    raise DispatchError("Сначала подготовьте актуальную рабочую версию.")
+            else:
+                store.change_workspace(work, review_tree=tree)
         if not store.update(run["id"], checks=text.strip()):
             raise DispatchError("Поручение уже завершено.")
+    elif operation in {"reconciled", "recheck"}:
+        if run["kind"] != "conflict" or run["question_id"]:
+            raise DispatchError("Завершить можно разбор конфликта без открытых вопросов.")
+        if not store.update(run["id"], checks=text.strip(), resolution=operation):
+            raise DispatchError("Поручение уже завершено.")
+    elif operation == "cleanup_report":
+        if run["kind"] != "discard" or not store.update(run["id"], checks=text.strip()):
+            raise DispatchError("Команда доступна действующему исполнителю очистки.")
     return {"dispatch": snapshot(store.find(tasks_dir, task_id))}
 
 
 def _prompt(run: dict) -> str:
     task_id = run["task_id"]
     command = f"tasks/set_status.py dispatch"
+    if run["kind"] == "discard":
+        return (
+            f"Задача {task_id} отменена. Диспетчер поручил тебе только безопасную уборку "
+            f"выделенной папки {run['cwd']}. Причина задержки: {run['request']}\n\n"
+            "Проверь оставшиеся изменения. Сохрани нужные правки в обычной локальной ветке "
+            "или теге, нужные локальные файлы — вне временной папки. Сохрани чужие "
+            "правки и общую папку tasks/. Убери только свои заведомо временные файлы. "
+            "Сохрани конечный статус карточки и основное рабочее дерево. "
+            "Временную ветку и рабочую папку удалит Taskmark после окончания хода. "
+            f"Запиши результат или причину задержки через `py {command} cleanup_report {task_id} \"итог\"`. "
+            "На macOS/Linux используй python3, на Windows при отсутствии py используй python. "
+            "Если безопасное сохранение невозможно, оставь файлы и запиши причину. "
+            "После записи результата остановись."
+        )
+    if run["kind"] == "conflict":
+        return (
+            f"Пользователь принял результат {task_id}. Taskmark поручил тебе разобрать конфликт "
+            f"интеграции в рабочей папке {run['cwd']}. Прочитай карточку в общей папке задач, "
+            "сохрани принятое поведение и изменения интеграционной ветки. "
+            "Разреши конфликт только здесь и запусти проверки. "
+            "Индекс, слияние и коммит обработает Taskmark. "
+            f"Если нужно выбрать поведение, сохрани вопрос через `py {command} question {task_id} "
+            '"текст" --request-id ID`. После ответа запиши его дословно в комментарии и закрой '
+            f"вопрос через `py {command} resolve {task_id}` с текущими ID и версией. "
+            f"Если принятое поведение сохранилось, выполни `py {command} reconciled {task_id} "
+            f'"проверки"`. Если поведение изменилось, выполни `py {command} recheck {task_id} '
+            '"проверки"` для повторной приёмки. Не меняй статус карточки и основное рабочее дерево. '
+            "На macOS/Linux используй python3, на Windows при отсутствии py используй python."
+            f"\n\nПоручение пользователя: {run['request']}\n"
+            f"Договорённости: {run['context']}\nГраницы работы: {run['constraints']}"
+        )
     instructions = (
         f"Пользователь поручил тебе выполнить ровно {task_id} в этом проекте. "
         "Прочитай проектные инструкции и веди задачу обычными скиллами до передачи человеку. "
@@ -375,7 +807,54 @@ def _prompt(run: dict) -> str:
         instructions += f"\n\nГраницы работы: {run['constraints']}"
     if run["context"]:
         instructions += f"\n\nДоговорённости и ссылки по задаче: {run['context']}"
+    if Path(run["cwd"]) != Path(run["tasks_dir"]).parent:
+        instructions += (
+            f"\n\nПравь код в выделенной папке {run['cwd']}, оставайся в выделенной ветке. "
+            f"Папка tasks/ общая: {run['tasks_dir']}. "
+            "Если скиллы развёрнуты в основной папке проекта, читай их оттуда. "
+            f"До передачи в Testing выполни `py {command} prepare {task_id}`, "
+            "разбери технические конфликты в рабочей папке и повтори подготовку. "
+            f"Проверь объединённый результат, зафиксируй проверки через `dispatch checked`, "
+            f"затем выполни `py {command} integrate {task_id}`. "
+            "Подготовь рабочую версию по правилам проекта и проверь её. "
+            f"Зафиксируй место и способ проверки через `py {command} delivered {task_id} \"где и как проверить\"`. "
+            "Только после этого переводи задачу на проверку через handoff-task."
+        )
     return instructions
+
+
+def _record_integration(work: dict, *, legacy_acceptance: bool = False) -> None:
+    tasks_dir = Path(work["tasks_dir"])
+    root = tasks_dir.parent
+    path = find_task_file(tasks_dir, work["task_id"])
+    if path is None:
+        raise DispatchError("Интеграция выполнена. Для записи коммита восстановите карточку задачи.")
+    if work["integration_commit"]:
+        content = path.read_text(encoding="utf-8")
+        heading = "## История коммитов"
+        history = section_body(content, heading)
+        if history is None:
+            content = content.rstrip() + f"\n\n{heading}\n"
+            history = ""
+        short = dispatch_git.value(root, "rev-parse", "--short=7", work["integration_commit"])
+        message = dispatch_git.value(root, "log", "-1", "--format=%s", work["integration_commit"])
+        line = f"- `{short}` {message}"
+        entries = history.splitlines()
+        if line not in entries:
+            new_text = replace_section(content, heading, "\n".join([*entries, line]))
+            path.write_text(new_text, encoding="utf-8", newline="")
+    if legacy_acceptance:
+        cfg = config.load_project_config(tasks_dir)
+        confirm_requirements(tasks_dir, work["task_id"], ["verified"], cfg=cfg)
+
+
+def _is_offramp(work: dict) -> bool:
+    tasks_dir = Path(work["tasks_dir"])
+    task = parse_task(tasks_dir, work["task_id"])
+    if not task:
+        return False
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    return pipeline.is_offramp(task["meta"].get("status", ""))
 
 
 class Worker:
@@ -384,28 +863,80 @@ class Worker:
         self.store = state
         self.codex = codex
         self.on_change = on_change
+        self.discard_retry: dict[tuple[str, str], float] = {}
 
     def tick(self) -> None:
+        for work in self.store.pending_workspaces():
+            if not _is_offramp(work):
+                self._integrate(work)
         for run in self.store.active():
             if run["state"] == "queued":
                 self._start(run)
             else:
                 self._observe(run)
+        for work in self.store.idle_workspaces():
+            if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
+                self._discard_cancelled(work)
+
+    def _discard_cancelled(self, work: dict) -> None:
+        key = (work["tasks_dir"], work["task_id"])
+        now = monotonic()
+        if self.discard_retry.get(key, 0) > now:
+            return
+        if work["phase"] not in {"discarding", "discard_blocked"}:
+            if not self.store.change_workspace(work, phase="discarding", detail=None):
+                return
+            work = {**work, "phase": "discarding", "detail": None}
+        delegate = False
+        try:
+            dispatch_git.discard_cancelled(work)
+        except (dispatch_git.WorkspaceError, OSError) as exc:
+            phase, detail = "discard_blocked", str(exc)
+            self.discard_retry[key] = now + 5
+            delegate = isinstance(exc, dispatch_git.UnsavedWorkspace)
+            run = self.store.find(Path(work["tasks_dir"]), work["task_id"])
+            if run and run["kind"] == "discard" and run["checks"]:
+                detail += f" {run['checks']}"
+        else:
+            phase, detail = "discarded", None
+            self.discard_retry.pop(key, None)
+        changed = (phase, detail) != (work["phase"], work["detail"])
+        if changed and not self.store.change_workspace(work, phase=phase, detail=detail):
+            return
+        queued = delegate and self.store.enqueue_discard(work, detail)
+        if (changed or queued) and self.on_change is not None:
+            self.on_change()
 
     def _start(self, run: dict) -> None:
         run_id = run["id"]
         cwd = Path(run["cwd"])
         tasks_dir = Path(run["tasks_dir"])
+        conflict = run["kind"] == "conflict"
+        work = self.store.workspace(tasks_dir, run["task_id"])
         try:
-            if not registry.find_project(tasks_dir) or not enabled(tasks_dir) or not dispatch_codex.trusted(cwd):
-                raise DispatchError("Проект должен быть зарегистрирован, включён и доверен в Codex.")
-            _task_for_start(tasks_dir, run["task_id"])
-            session = self.codex.start_thread(cwd)
-        except DispatchError as exc:
-            self.store.fail(run_id, str(exc))
+            if not registry.find_project(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+                raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
+            if work:
+                dispatch_git.verify(work)
+            if run["kind"] == "discard":
+                if not work or work["phase"] != "discard_blocked" or not _is_offramp(work):
+                    raise DispatchError("Карточка больше не ждёт очистки после отмены.")
+            elif conflict:
+                if not work or work["phase"] != "resolving" or not self._on_review(work):
+                    raise DispatchError("Карточка больше не ждёт разрешения конфликта.")
+            else:
+                _task_for_start(tasks_dir, run["task_id"])
+            session = run["session_id"]
+            if session:
+                if self.codex.read(session).get("status", {}).get("type") == "notLoaded":
+                    self.codex.resume_thread(session)
+            else:
+                session = self.codex.start_thread(cwd)
+        except (DispatchError, dispatch_git.WorkspaceError) as exc:
+            self._fail(run, str(exc))
             return
         except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
-            self.store.fail(run_id, "Не удалось открыть сессию в локальном Codex App Server.")
+            self._fail(run, "Не удалось открыть сессию в локальном Codex App Server.")
             return
         # Запись до отправки сохраняет инвариант при выключении процесса и при
         # потере ответа. Восстановление читается только через thread/read.
@@ -413,7 +944,7 @@ class Worker:
         try:
             turn_id = self.codex.start_turn(session, _prompt(run))
         except dispatch_codex.Rejected:
-            self.store.fail(run_id, "Codex отклонил запуск хода.")
+            self._fail(run, "Codex отклонил запуск хода.")
         except dispatch_codex.Unavailable:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
@@ -427,7 +958,9 @@ class Worker:
             self.store.update(run_id, state="reconcile", detail="Ждём доступа к сессии Codex.")
             return
         cwd = thread.get("cwd")
-        if not cwd or Path(cwd).resolve() != Path(run["cwd"]):
+        project_cwd = Path(run["tasks_dir"]).parent
+        valid = {Path(run["cwd"]), project_cwd} if run["kind"] == "local" else {Path(run["cwd"])}
+        if not cwd or Path(cwd).resolve() not in valid:
             self.store.update(run_id, state="reconcile", detail="Рабочая папка сессии изменилась.")
             return
         turns = thread.get("turns") or []
@@ -435,6 +968,10 @@ class Worker:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
             return
         turn = turns[-1]
+        if run["kind"] in {"conflict", "discard"} and turn["id"] == run["prior_turn_id"]:
+            detail = "Сверяем запуск разбора рабочей папки." if run["kind"] == "discard" else "Сверяем запуск разбора конфликта."
+            self.store.update(run_id, state="reconcile", detail=detail)
+            return
         status = thread.get("status") or {}
         if status.get("type") == "active":
             flags = status.get("activeFlags") or []
@@ -450,28 +987,118 @@ class Worker:
         outcome = turn.get("status")
         if (status.get("type") in {"idle", "notLoaded"}
                 and outcome in {"completed", "failed", "interrupted"}
-                and self._finish_stopped(run_id, task["meta"], pipeline, outcome)):
+                and self._finish_stopped(run, task["meta"], pipeline, outcome)):
             if self.on_change is not None:
                 self.on_change()
             return
         detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
         if outcome == "inProgress":
             self.store.update(run_id, state="reconcile", detail="Сверяем незавершённый ход Codex.")
+        elif run["kind"] == "conflict" and not run["question_id"]:
+            self._fail(run, detail or "Разбор конфликта завершился без проверенного результата.")
+        elif outcome in {"failed", "interrupted"} and not run["question_id"] and Path(run["cwd"]) != project_cwd:
+            self.store.finish_early(run_id, "failed", detail)
         else:
             self.store.update(run_id, state="idle", turn_id=turn["id"], detail=detail)
 
-    def _finish_stopped(self, run_id: int, meta: dict, pipeline: Pipeline, outcome: str) -> bool:
+    def _finish_stopped(self, run: dict, meta: dict, pipeline: Pipeline, outcome: str) -> bool:
+        run_id = run["id"]
         status = meta.get("status", "")
         paused = stall_of(meta)["paused"]
+        work = self.store.workspace(Path(run["tasks_dir"]), run["task_id"])
         if outcome == "completed" and status == _review_status(pipeline) and not paused:
-            if self.store.worker_ready(run_id):
-                return True
+            if run["kind"] == "conflict":
+                if run["resolution"] and not run["question_id"]:
+                    try:
+                        if work["phase"] == "resolving":
+                            tree = dispatch_git.finish_conflict(work)
+                            self.store.change_workspace(
+                                work, phase="accepted" if run["resolution"] == "reconciled" else "ready",
+                                review_tree=tree, base=work["merge_tip"], source_commit=None,
+                                merge_tip=None, integration_commit=None,
+                            )
+                    except (OSError, dispatch_git.WorkspaceError) as exc:
+                        self._fail(run, str(exc))
+                        return True
+                    return self.store.worker_ready(run_id)
+            elif (work is None or work["phase"] in {"delivered", "confirmed", "cleaning", "integrated"}
+                  or (work["phase"] not in DELIVERY_PHASES and work["review_tree"])):
+                if work and work["phase"] == "working":
+                    self.store.change_workspace(work, phase="ready", detail=None)
+                if self.store.worker_ready(run_id):
+                    return True
         if is_terminal(pipeline, status):
+            if work and run["kind"] == "conflict":
+                self.store.change_workspace(work, phase="conflict_blocked", detail="Карточка закрыта.")
             label = pipeline.label_of(status)
-            return self.store.finish_early(run_id, "closed", f"Состояние задачи: {label}.")
+            detail = run["checks"] if run["kind"] == "discard" else None
+            return self.store.finish_early(run_id, "closed", detail or f"Состояние задачи: {label}.")
         if paused:
+            if work and run["kind"] == "conflict":
+                self.store.change_workspace(work, phase="conflict_blocked", detail=paused)
             return self.store.finish_early(run_id, "paused", paused)
         return False
+
+    @staticmethod
+    def _on_review(work: dict) -> bool:
+        tasks_dir = Path(work["tasks_dir"])
+        task = parse_task(tasks_dir, work["task_id"])
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        return bool(task and task["meta"].get("status") == _review_status(pipeline)
+                    and not stall_of(task["meta"])["paused"])
+
+    def _fail(self, run: dict, detail: str) -> None:
+        self.store.fail(run["id"], detail)
+        if run["kind"] == "conflict":
+            work = self.store.workspace(Path(run["tasks_dir"]), run["task_id"])
+            if work:
+                self.store.change_workspace(work, phase="conflict_blocked", detail=detail)
+        if self.on_change is not None:
+            self.on_change()
+
+    def _integrate(self, work: dict) -> None:
+        phase = work["phase"]
+        try:
+            if phase == "cleaning":
+                try:
+                    dispatch_git.cleanup(work)
+                except (dispatch_git.WorkspaceError, OSError) as exc:
+                    self.store.change_workspace(work, phase="integrated", detail=str(exc))
+                else:
+                    self.store.change_workspace(work, phase="integrated", detail=None)
+            elif phase == "applying":
+                if not self._on_review(work):
+                    # Process can die between advancing Git and recording the commit.
+                    root = Path(work["tasks_dir"]).parent
+                    applies = dispatch_git.git(root, "merge-base", "--is-ancestor",
+                                               work["integration_commit"], work["target"], check=False)
+                    if applies.returncode:
+                        raise DispatchError("Карточка больше не находится на проверке.")
+                dispatch_git.apply(work)
+                _record_integration(work, legacy_acceptance=True)
+                self.store.change_workspace(work, phase="cleaning", detail=None)
+            elif not self._on_review(work):
+                raise DispatchError("Карточка больше не находится на проверке.")
+            elif phase == "conflict":
+                dispatch_git.open_conflict(work)
+                self.store.enqueue_conflict(work)
+            else:
+                tip, source, merged_tree = dispatch_git.prepare(work)
+                if merged_tree is None:
+                    self.store.change_workspace(work, phase="conflict", merge_tip=tip, source_commit=source)
+                elif merged_tree == dispatch_git.value(Path(work["cwd"]), "rev-parse", tip + "^{tree}"):
+                    _record_integration({**work, "integration_commit": None}, legacy_acceptance=True)
+                    self.store.change_workspace(work, phase="cleaning", detail=None, integration_commit=None)
+                else:
+                    commit = dispatch_git.commit(Path(work["cwd"]), merged_tree, tip,
+                                                 f"{work['task_id']}: принятые правки")
+                    self.store.change_workspace(work, phase="applying", merge_tip=tip,
+                                                source_commit=source, integration_commit=commit)
+        except (DispatchError, dispatch_git.WorkspaceError, OSError) as exc:
+            self.store.change_workspace(work, phase="conflict_blocked" if phase == "conflict" else "blocked",
+                                        detail=str(exc))
+        if self.on_change is not None:
+            self.on_change()
 
 
 class Process:
@@ -488,7 +1115,7 @@ class Process:
                 return
             if self.child is not None:
                 self.child.stdin.close()
-            self.child = subprocess.Popen(
+            self.child = Popen(
                 [sys.executable, "-m", "backend.dispatch"], cwd=Path(__file__).resolve().parents[1],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=no_window_flags(),
@@ -502,8 +1129,9 @@ class Process:
                     self.on_change()
 
     def reconcile(self) -> None:
-        projects = registry.list_projects().get("projects", [])
-        if any(enabled(Path(project["tasks_dir"])) for project in projects) or store.active():
+        tasks_dirs = {project["tasks_dir"] for project in registry.list_projects().get("projects", [])}
+        if (any(enabled(Path(tasks_dir)) for tasks_dir in tasks_dirs) or store.active() or store.pending_workspaces()
+                or any(work["tasks_dir"] in tasks_dirs for work in store.idle_workspaces())):
             self.ensure()
         else:
             self.stop()

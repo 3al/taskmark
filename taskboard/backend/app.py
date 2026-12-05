@@ -914,8 +914,7 @@ def api_board() -> dict:
     # меряется минутами, а не днями, и живёт своим полем
     annotate_fresh(tasks_dir, board, cfg, pipeline)
     autonomy_enabled = dispatch.enabled(tasks_dir)
-    if autonomy_enabled:
-        dispatch.annotate_board(tasks_dir, board, pipeline)
+    dispatch.annotate_board(tasks_dir, board, pipeline)
     board["report"] = report
     board["config"] = {
         # Фронт рисует колонки, порядок, цвета и правила DnD по пайплайну;
@@ -1084,15 +1083,20 @@ def api_task(task_id: str) -> dict:
     # закрытой — там смотрят историю решений, а не работают
     task["waived"] = task_waivers(tasks_dir, task_id, cfg, pipeline)
     task["dispatch_enabled"] = dispatch.enabled(tasks_dir)
-    task["dispatch"] = (dispatch.visible_state(tasks_dir, task_id, task_status=task["meta"].get("status", ""),
-                                               pipeline=pipeline) if task["dispatch_enabled"] else None)
+    task["dispatch"] = dispatch.visible_state(tasks_dir, task_id, task_status=task["meta"].get("status", ""),
+                                               pipeline=pipeline)
+    workspace = dispatch.workspace_status(tasks_dir, task_id)
+    if task["dispatch_enabled"] or workspace:
+        task["workspace"] = workspace
     return task
 
 
 class DispatchIn(BaseModel):
     tasks_dir: str
     session_id: str = Field(default="", max_length=128)
-    operation: Literal["start", "status", "question", "resolve", "checked"] = "start"
+    operation: Literal["start", "status", "question", "resolve", "checked", "accept", "reconciled",
+                       "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
+                       "cleanup_report"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
     question_version: int | None = Field(default=None, gt=0)
@@ -1107,7 +1111,22 @@ class DispatchIn(BaseModel):
 def api_dispatch_state(task_id: str) -> dict:
     """Текущее состояние поручения и открытый вопрос в карточке."""
     tasks_dir, _ = _ctx()
-    return {"dispatch": dispatch.visible_state(tasks_dir, task_id) if dispatch.enabled(tasks_dir) else None}
+    return {"dispatch": dispatch.visible_state(tasks_dir, task_id),
+            "workspace": dispatch.workspace_status(tasks_dir, task_id)}
+
+
+@app.post("/api/dispatch/{task_id}/accept")
+def api_dispatch_accept(task_id: str, request: Request) -> dict:
+    """Завершить приёмку поручения, переданного по прежнему порядку."""
+    if request.headers.get("X-Taskmark-Dispatch") != "local":
+        raise HTTPException(403, "Приёмка запускается из карточки задачи.")
+    tasks_dir, _ = _ctx()
+    try:
+        result = dispatch.accept_workspace(tasks_dir, task_id)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    watcher.send("changed")
+    return result
 
 
 @app.post("/api/dispatch/{task_id}")
@@ -1129,9 +1148,20 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
                                    allowed_task_id=body.allowed_task_id)
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
+        if body.operation == "gate":
+            dispatch.check_handoff(tasks_dir, task_id, body.text)
+            return {"ok": True}
+        if body.operation == "accept":
+            result = dispatch.accept_workspace(tasks_dir, task_id)
+            watcher.send("changed")
+            return result
+        if body.operation in {"prepare", "integrate", "delivered", "confirm", "cleanup"}:
+            result = dispatch.delivery_command(tasks_dir, task_id, body.session_id, body.operation, body.text)
+            watcher.send("changed")
+            return result
         result = dispatch.agent_update(tasks_dir, task_id, body.session_id, body.operation,
                                        body.text, body.question_id, body.question_version, body.request_id)
-        if body.operation in {"question", "resolve"} and dispatch.enabled(tasks_dir):
+        if body.operation in {"question", "resolve"}:
             watcher.send("changed")
         return result
     except dispatch.DispatchError as exc:
@@ -1467,6 +1497,10 @@ def api_move(task_id: str, body: MoveIn) -> dict:
     # соблюдает любой клиент, а не только доска (она спрашивает у пользователя
     # и повторяет вызов с confirm)
     target = pipeline.status_for_section(body.to_section) or ""
+    try:
+        dispatch.check_handoff(tasks_dir, task_id, target, pipeline)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
     if not body.confirm:
         verdict = move_confirmation(tasks_dir, pipeline, task_id, target)
         if verdict["confirm"]:

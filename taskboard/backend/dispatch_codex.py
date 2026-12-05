@@ -109,5 +109,8 @@ class Codex:
         return self._rpc("turn/start", {"threadId": session,
                           "input": [{"type": "text", "text": prompt}]})["turn"]["id"]
 
+    def resume_thread(self, session: str) -> None:
+        self._rpc("thread/resume", {"threadId": session})
+
     def read(self, session: str) -> dict:
         return self._rpc("thread/read", {"threadId": session, "includeTurns": True})["thread"]

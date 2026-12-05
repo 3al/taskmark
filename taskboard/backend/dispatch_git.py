@@ -1,0 +1,365 @@
+"""Рабочие копии поручений и перенос принятого снимка через Git."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+import os
+from pathlib import Path
+import stat
+import subprocess
+from uuid import uuid4
+
+from backend.proc import no_window_flags
+
+
+WORKTREES = ".taskmark-worktrees"
+
+
+class WorkspaceError(Exception):
+    """Git отказался выполнить безопасную операцию."""
+
+
+class UnsavedWorkspace(WorkspaceError):
+    """В зарегистрированной папке есть правки или файлы для разбора."""
+
+
+def git(cwd: Path, *args: str, check: bool = True, data: str | None = None,
+        index: Path | None = None):
+    try:
+        # Служебный stdin диспетчера остаётся открытым до остановки сервера.
+        result = subprocess.run(
+            ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(cwd), *args],
+            stdin=subprocess.DEVNULL if data is None else None,
+            input=data, capture_output=True, timeout=20, encoding="utf-8", errors="replace",
+            creationflags=no_window_flags(),
+            env=None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise WorkspaceError("Git недоступен или не ответил вовремя.") from exc
+    if check and result.returncode:
+        explanation = result.stderr.strip() or result.stdout.strip()
+        raise WorkspaceError(f"Git: {explanation[:1000]}")
+    return result
+
+
+def value(cwd: Path, *args: str) -> str:
+    return git(cwd, *args).stdout.strip()
+
+
+def head(cwd: Path, ref: str = "HEAD") -> str:
+    return value(cwd, "rev-parse", "--verify", ref + "^{commit}")
+
+
+def _worktree_entries(root: Path) -> Iterator[tuple[Path, str | None]]:
+    for entry in value(root, "worktree", "list", "--porcelain", "-z").split("\0\0"):
+        fields = dict(field.split(" ", 1) for field in entry.split("\0") if " " in field)
+        if "worktree" in fields:
+            yield Path(fields["worktree"]).resolve(), fields.get("branch")
+
+
+def registered_worktrees(root: Path) -> dict[str, Path]:
+    return {ref: path for path, ref in _worktree_entries(root) if ref is not None}
+
+
+def plan(tasks_dir: Path, branch: str, key: str) -> tuple[Path, str, str]:
+    root = tasks_dir.parent
+    if Path(value(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        raise WorkspaceError("Папка проекта должна быть корнем Git-репозитория.")
+    help_text = git(root, "merge-tree", "-h", check=False)
+    if "--write-tree" not in help_text.stdout + help_text.stderr:
+        raise WorkspaceError("Для интеграции рабочих копий нужен Git 2.38 или новее.")
+    if value(root, "ls-files", "--", tasks_dir.name):
+        raise WorkspaceError("Общая папка задач должна находиться вне файлов, отслеживаемых Git.")
+    ref = "refs/heads/" + branch
+    git(root, "check-ref-format", ref)
+    if not branch or git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode:
+        raise WorkspaceError("Укажите существующую интеграционную ветку проекта.")
+    if value(root, "ls-tree", ref, "--", tasks_dir.name):
+        raise WorkspaceError("Интеграционная ветка отслеживает общую папку задач.")
+    return root / WORKTREES / key, ref, head(root, ref)
+
+
+def _link_tasks(path: Path, target: Path) -> None:
+    if os.name == "nt":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(target), str(path))
+    else:
+        path.symlink_to(target, target_is_directory=True)
+
+
+def _unlink_tasks(path: Path) -> None:
+    if os.name == "nt":
+        path.rmdir()
+    else:
+        path.unlink()
+
+
+def provision(work: dict) -> None:
+    tasks_dir = Path(work["tasks_dir"])
+    root, cwd = tasks_dir.parent, Path(work["cwd"])
+    ref = "refs/heads/" + work["branch"]
+    linked = registered_worktrees(root).get(ref)
+    if linked is None:
+        if cwd.exists():
+            raise WorkspaceError(f"Путь рабочей папки уже занят: {cwd}")
+        folder = cwd.parent
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise WorkspaceError("Каталог рабочих копий перенаправлен.")
+        if value(root, "ls-files", "--", WORKTREES):
+            raise WorkspaceError("Каталог рабочих копий занят отслеживаемыми файлами.")
+        exclude = root / value(root, "rev-parse", "--git-path", "info/exclude")
+        # Исключение действует только в этом локальном репозитории.
+        ignores = (f"/{WORKTREES}/", f"/{tasks_dir.name}")
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a+b") as stream:
+            stream.seek(0)
+            existing = stream.read().splitlines()
+            for ignore in ignores:
+                if ignore.encode() not in existing:
+                    stream.write(f"\n{ignore}\n".encode())
+        git(root, "worktree", "add", "-b", work["branch"], str(cwd), work["base"])
+    elif linked != cwd:
+        raise WorkspaceError("Ветка задачи открыта в другой рабочей папке.")
+    shared = cwd / tasks_dir.name
+    if not shared.exists() and not shared.is_symlink():
+        _link_tasks(shared, tasks_dir)
+    verify(work)
+
+
+def verify(work: dict) -> Path:
+    tasks_dir = Path(work["tasks_dir"])
+    cwd = Path(work["cwd"])
+    if (cwd.resolve() != cwd or (cwd / tasks_dir.name).resolve() != tasks_dir
+            or registered_worktrees(tasks_dir.parent).get("refs/heads/" + work["branch"]) != cwd
+            or value(cwd, "symbolic-ref", "-q", "HEAD") != "refs/heads/" + work["branch"]):
+        raise WorkspaceError("Рабочая папка, общая папка задач или ветка задачи изменилась.")
+    return cwd
+
+
+def snapshot(work: dict, *, conflict: bool = False) -> str:
+    cwd = verify(work)
+    unmerged = value(cwd, "ls-files", "-u")
+    if unmerged and not conflict:
+        raise WorkspaceError("В рабочей папке остались неразрешённые файлы Git.")
+    shared = Path(work["tasks_dir"]).name
+    if value(cwd, "ls-files", "--", shared):
+        raise WorkspaceError("Общая папка задач попала в индекс Git.")
+    if git(cwd, "check-ignore", "--quiet", "--", shared, check=False).returncode:
+        raise WorkspaceError("Git должен игнорировать общую папку задач.")
+    index = cwd / value(cwd, "rev-parse", "--git-path", f"taskmark-index-{uuid4().hex}")
+    try:
+        git(cwd, "read-tree", "HEAD", index=index)
+        git(cwd, "add", "-A", index=index)
+        if git(cwd, "ls-files", "--", shared, index=index).stdout.strip():
+            raise WorkspaceError("Общая папка задач попала в снимок Git.")
+        if unmerged:
+            unmerged_paths = git(cwd, "diff", "--diff-filter=U", "--name-only", "-z").stdout.split("\0")
+            for name in filter(None, unmerged_paths):
+                path = cwd / name
+                if path.is_file() and not path.is_symlink() and any(
+                        line.startswith((b"<<<<<<< ", b">>>>>>> "))
+                        for line in path.read_bytes().splitlines()):
+                    raise WorkspaceError(f"В файле {name} ещё видны маркеры конфликта.")
+        return git(cwd, "write-tree", index=index).stdout.strip()
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def commit(cwd: Path, tree: str, parent: str, message: str) -> str:
+    return git(cwd, "commit-tree", tree, "-p", parent, data=message + "\n").stdout.strip()
+
+
+def prepare(work: dict) -> tuple[str, str, str | None]:
+    """Вычислить результат слияния в Git; конфликт оставляет ветку проекта нетронутой."""
+    cwd = verify(work)
+    root = Path(work["tasks_dir"]).parent
+    tip = head(root, work["target"])
+    if snapshot(work) != work["review_tree"]:
+        raise WorkspaceError("Рабочие файлы изменились после проверки. Передайте результат на проверку заново.")
+    source = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: рабочий снимок")
+    merged = git(cwd, "merge-tree", "--write-tree", tip, source, check=False)
+    if merged.returncode not in {0, 1} or not merged.stdout.splitlines():
+        raise WorkspaceError("Git не смог сравнить правки. Нужен Git с поддержкой merge-tree --write-tree.")
+    return tip, source, merged.stdout.splitlines()[0] if merged.returncode == 0 else None
+
+
+def open_conflict(work: dict) -> None:
+    cwd = verify(work)
+    merging = git(cwd, "rev-parse", "--verify", "MERGE_HEAD", check=False)
+    if merging.returncode == 0:
+        if merging.stdout.strip() != work["merge_tip"]:
+            raise WorkspaceError("В папке задачи уже начато другое слияние.")
+        return
+    if snapshot(work) != work["review_tree"]:
+        raise WorkspaceError("Рабочие файлы изменились после проверки.")
+    git(cwd, "reset", "--soft", work["source_commit"])
+    git(cwd, "read-tree", work["review_tree"])
+    result = git(cwd, "merge", "--no-ff", "--no-commit", work["merge_tip"], check=False)
+    if result.returncode and not value(cwd, "ls-files", "-u"):
+        raise WorkspaceError("Git не удалось открыть конфликт в рабочей папке задачи.")
+
+
+def stage_delivery(work: dict) -> str:
+    """Доставить объединённое дерево в выделенную папку для прогона проверок."""
+    cwd = verify(work)
+    target_tree = value(cwd, "rev-parse", work["integration_commit"] + "^{tree}")
+    current = snapshot(work)
+    if current == target_tree:
+        return target_tree
+    if current != work["review_tree"]:
+        raise WorkspaceError("Файлы изменились во время подготовки. Рабочие правки сохранены.")
+    git(cwd, "reset", "--soft", work["source_commit"])
+    git(cwd, "read-tree", work["review_tree"])
+    git(cwd, "read-tree", "-m", "-u", work["review_tree"], target_tree)
+    return target_tree
+
+
+def finish_conflict(work: dict) -> str:
+    cwd = verify(work)
+    merged = snapshot(work, conflict=True)
+    if git(cwd, "rev-parse", "--verify", "MERGE_HEAD", check=False).returncode == 0:
+        git(cwd, "merge", "--quit")
+    git(cwd, "read-tree", merged)
+    return merged
+
+
+def apply(work: dict) -> None:
+    root = Path(work["tasks_dir"]).parent
+    ref, candidate = work["target"], work["integration_commit"]
+    if git(root, "merge-base", "--is-ancestor", candidate, ref, check=False).returncode == 0:
+        return
+    if head(root, ref) != work["merge_tip"]:
+        raise WorkspaceError("Интеграционная ветка изменилась. Повторите интеграцию.")
+    active = registered_worktrees(root).get(ref)
+    if active is not None:
+        if active != root:
+            raise WorkspaceError("Интеграционная ветка открыта в другой рабочей папке.")
+        if value(root, "status", "--porcelain", "--untracked-files=all"):
+            raise WorkspaceError("В основной папке есть незакоммиченные правки. Интеграция ждёт.")
+        if value(root, "symbolic-ref", "-q", "HEAD") != ref:
+            raise WorkspaceError("В основной папке переключилась ветка. Повторите интеграцию.")
+        git(root, "merge", "--ff-only", candidate)
+    else:
+        git(root, "update-ref", ref, candidate, work["merge_tip"])
+
+
+def cleanup(work: dict) -> None:
+    tasks_dir = Path(work["tasks_dir"])
+    cwd = Path(work["cwd"])
+    root = tasks_dir.parent
+    if cwd.exists():
+        shared = cwd / tasks_dir.name
+        if (not shared.exists()
+                and registered_worktrees(root).get("refs/heads/" + work["branch"]) == cwd):
+            _link_tasks(shared, tasks_dir)
+        verify(work)
+        if snapshot(work) != work["review_tree"]:
+            raise WorkspaceError("Рабочая папка сохранена: в ней есть правки после приёмки.")
+        files = value(cwd, "status", "--porcelain", "--ignored", "--", ":(exclude,top)" + tasks_dir.name)
+        # Игнорируемые файлы не входили в приёмку.
+        if any(line.startswith("!!") for line in files.splitlines()):
+            raise WorkspaceError("Рабочая папка сохранена: в ней есть локальные игнорируемые файлы.")
+        if files:
+            accepted = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: принятый снимок")
+            git(cwd, "reset", "--soft", accepted)
+            git(cwd, "read-tree", work["review_tree"])
+        _unlink_tasks(shared)
+        try:
+            git(root, "worktree", "remove", str(cwd))
+        except WorkspaceError:
+            _link_tasks(shared, tasks_dir)
+            raise
+    ref = "refs/heads/" + work["branch"]
+    if git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0:
+        if value(root, "rev-parse", ref + "^{tree}") != work["review_tree"]:
+            raise WorkspaceError("Ветка задачи сохранена: в ней есть правки после приёмки.")
+        git(root, "branch", "-D", "--", work["branch"])
+
+
+def _saved_commit(root: Path, commit_id: str) -> bool:
+    refs = value(root, "for-each-ref", "--contains", commit_id, "--format=%(refname)",
+                 "refs/heads", "refs/remotes", "refs/tags", "refs/stash")
+    return any(not ref.startswith("refs/heads/taskmark/") for ref in refs.splitlines())
+
+
+def _shared_link(path: Path, tasks_dir: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    tag = getattr(info, "st_reparse_tag", 0)
+    junction = os.name == "nt" and tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    if not (stat.S_ISLNK(info.st_mode) or junction) or path.resolve() != tasks_dir:
+        raise WorkspaceError("Вместо ссылки на общие карточки обнаружена другая папка или ссылка.")
+    return True
+
+
+def discard_cancelled(work: dict) -> None:
+    """Удалить артефакты рабочей копии после схода задачи с маршрута."""
+    tasks_dir = Path(work["tasks_dir"])
+    root = tasks_dir.parent
+    cwd = Path(work["cwd"])
+    if (cwd.parent != root / WORKTREES or cwd.resolve() != cwd
+            or cwd.parent.resolve() != cwd.parent or work["branch"] != "taskmark/" + cwd.name):
+        raise WorkspaceError("Папка или ветка больше не соответствует рабочей копии Taskmark.")
+
+    ref = "refs/heads/" + work["branch"]
+    entries = list(_worktree_entries(root))
+    linked = next((path for path, branch in entries if branch == ref), None)
+    if linked is not None and linked != cwd:
+        raise WorkspaceError("Временная ветка открыта в другой рабочей папке.")
+    tip_result = git(root, "rev-parse", "--verify", ref, check=False)
+    tip = tip_result.stdout.strip() if tip_result.returncode == 0 else None
+    saved = tip is None or _saved_commit(root, tip)
+
+    if cwd.exists() and linked == cwd:
+        if tip is None or value(cwd, "symbolic-ref", "-q", "HEAD") != ref:
+            raise WorkspaceError("Ветка или регистрация рабочей папки изменилась.")
+        shared = cwd / tasks_dir.name
+        has_link = _shared_link(shared, tasks_dir)
+        files = value(cwd, "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
+                      ":(exclude,top,literal)" + tasks_dir.name).splitlines()
+        if any(line.startswith("!!") for line in files):
+            raise UnsavedWorkspace("В рабочей папке остались локальные игнорируемые файлы.")
+        candidate = work["integration_commit"]
+        if (has_link and candidate and (saved or tip == work["source_commit"])
+                and (files or not saved) and _saved_commit(root, candidate)
+                and snapshot(work) == value(root, "rev-parse", candidate + "^{tree}")):
+            # Снимок уже сохранён в интеграционной истории. Синхронизируем
+            # локальный индекс, чтобы Git сам проверил возможность удаления.
+            git(cwd, "reset", "--soft", candidate)
+            git(cwd, "read-tree", candidate)
+            tip, saved, files = candidate, True, []
+        if files:
+            raise UnsavedWorkspace("В рабочей папке остались незакоммиченные правки или новые файлы.")
+        if not saved:
+            raise UnsavedWorkspace("У временной ветки есть коммиты, которые ещё не сохранены в другой ветке или теге.")
+        if has_link:
+            _unlink_tasks(shared)
+        try:
+            git(root, "worktree", "remove", str(cwd))
+        except WorkspaceError:
+            if has_link and cwd.exists() and not shared.exists():
+                _link_tasks(shared, tasks_dir)
+            raise
+    else:
+        if not saved:
+            raise WorkspaceError("У оставшейся ветки есть коммиты, которые ещё не сохранены в другой ветке или теге.")
+        if linked == cwd:
+            git(root, "worktree", "remove", str(cwd))
+        elif cwd.exists():
+            if any(path == cwd for path, _ in entries):
+                raise WorkspaceError("Ветка или регистрация рабочей папки изменилась.")
+            # Git мог снять регистрацию, пока папку ещё удерживала ссылка.
+            shared = cwd / tasks_dir.name
+            if any(entry != shared for entry in cwd.iterdir()):
+                raise WorkspaceError("В оставшейся рабочей папке обнаружены посторонние файлы или папки.")
+            if _shared_link(shared, tasks_dir):
+                _unlink_tasks(shared)
+            cwd.rmdir()
+
+    if tip is not None:
+        if ref in registered_worktrees(root):
+            raise WorkspaceError("Временная ветка открыта в рабочей папке.")
+        git(root, "update-ref", "--no-deref", "-d", ref, tip)
