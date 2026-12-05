@@ -1,7 +1,7 @@
 // Окно задачи: сценарии КОГДА/ТОГДА в «Критериях приёмки» выделены блоком.
 // Подменяется только сеть (fetch): тело задачи — в том виде, в каком его
 // пишет скилл scenarios, остальные запросы окна получают пустой ответ
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import TaskModal from './TaskModal'
 
@@ -40,6 +40,7 @@ function serve(url) {
   const path = new URL(url, 'http://test').pathname
   if (path === '/api/task/TASK-001') {
     return {
+      id: 'TASK-001',
       meta: { id: 'TASK-001', title: 'Задача', status: 'development' },
       body: BODY,
       sections: [],
@@ -85,7 +86,7 @@ test('поручение показывает открытый вопрос и �
 
 test('после сдачи в карточке видны проверки и доступна исходная сессия исполнителя', async () => {
   const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local',
-                     checks: 'Проверены запуск и восстановление' }
+                     checks: 'Проверены запуск и восстановление', cwd: 'D:\\work\\project' }
   fetch.mockImplementation(async (url) => ({
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
@@ -93,7 +94,93 @@ test('после сдачи в карточке видны проверки и �
   const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
   expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
   expect(readyBlock.textContent).toContain(dispatch.checks)
+  expect(within(readyBlock).getByText(dispatch.cwd)).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+})
+
+test.each([
+  ['прежний ответ API', 'delivered', true],
+  ['ответ API с отдельной инструкцией', 'delivered', false],
+  ['проверка подтверждена', 'confirmed', true],
+])('готовое поручение объединяет проверки и рабочую версию в одном блоке (%s)', async (_label, phase, repeated) => {
+  const checks = 'Результаты тестов: 24 прошли'
+  const instructions = 'Откройте готовый билд'
+  const cwd = 'D:\\work\\project\\task-folder'
+  const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local', cwd,
+                     checks: repeated ? `${checks}\n${instructions}` : checks }
+  const workspace = { phase, detail: instructions, cwd }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => {
+      const task = serve(url)
+      return { ...task, meta: { ...task.meta, status: 'testing' },
+               dispatch, workspace, dispatch_enabled: false }
+    },
+  }))
+  open()
+  const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
+  expect(screen.queryByRole('region', { name: 'Рабочая копия задачи' })).toBeNull()
+  expect(within(readyBlock).getByText(checks)).toBeTruthy()
+  expect(within(readyBlock).getByText(instructions)).toBeTruthy()
+  expect(readyBlock.textContent.split(instructions)).toHaveLength(2)
+  expect(within(readyBlock).getByText(cwd)).toBeTruthy()
+  expect(within(readyBlock).getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  if (phase === 'confirmed') expect(within(readyBlock).getByText('Проверка подтверждена')).toBeTruthy()
+})
+
+test('карточка показывает рабочую папку и автоматический разбор конфликта при сдаче', async () => {
+  const workspace = { phase: 'delivery_conflict', cwd: 'D:\\work\\project\\task-folder' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
+  }))
+  open()
+  expect(await screen.findByText(workspace.cwd)).toBeTruthy()
+  expect(screen.getByText('Исполнитель разбирает конфликт')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
+})
+
+test('при остановке интеграции карточка показывает причину исполнителю', async () => {
+  const workspace = { phase: 'publishing', cwd: 'D:\\work\\project\\task-folder',
+                      detail: 'В основной папке есть незакоммиченные правки.' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
+  }))
+  open()
+  expect(await screen.findByText(workspace.detail)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Повторить интеграцию' })).toBeNull()
+})
+
+test('готовая версия видна в карточке без кнопки интеграции', async () => {
+  const workspace = { phase: 'delivered', cwd: 'D:\\work\\project\\task-folder',
+                      detail: 'Рабочий билд в build/ImageLib.exe' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
+  }))
+  open()
+  expect(await screen.findByText('Рабочая версия готова к проверке')).toBeTruthy()
+  expect(screen.getByText(workspace.detail)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
+})
+
+test.each([
+  ['discard_blocked', 'Очистка рабочей копии отложена', 'В рабочей папке остались незакоммиченные правки.'],
+  ['discarded', 'Рабочая копия и временная ветка удалены', null],
+])('карточка отменённой задачи показывает состояние очистки %s', async (phase, label, detail) => {
+  const cwd = 'D:\\work\\project\\task-folder'
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => {
+      const task = serve(url)
+      return { ...task, meta: { ...task.meta, status: 'cancelled' },
+               workspace: { phase, detail, cwd }, dispatch_enabled: false }
+    },
+  }))
+  open()
+  expect(await screen.findByText(label)).toBeTruthy()
+  if (detail) {
+    expect(screen.getByText(detail)).toBeTruthy()
+    expect(screen.getByText(cwd)).toBeTruthy()
+  } else {
+    expect(screen.queryByText(cwd)).toBeNull()
+  }
 })
 
 test.each([
@@ -127,7 +214,7 @@ test('при сверке с Codex в карточке остаётся сохр
   expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
 })
 
-test('переключатель автономности скрывает и возвращает сохранённый вопрос', async () => {
+test('переключатель автономности оставляет сохранённый вопрос и переход к исполнителю', async () => {
   const dispatch = { state: 'running', harness: 'codex', session_id: 'session-local',
                      question: 'Нужен выбор человека' }
   fetch.mockImplementation(async (url) => ({
@@ -139,9 +226,8 @@ test('переключатель автономности скрывает и в
   const question = await screen.findByText(dispatch.question)
   expect(question.closest('section')?.getAttribute('aria-label')).toBe('Открытый вопрос')
   rerender(modal(false))
-  expect(screen.queryByText(dispatch.question)).toBeNull()
-  rerender(modal(true))
-  expect(await screen.findByText(dispatch.question)).toBeTruthy()
+  expect(screen.getByText(dispatch.question)).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
 })
 
 test('таблица задачи остаётся в общей обёртке горизонтальной прокрутки', async () => {

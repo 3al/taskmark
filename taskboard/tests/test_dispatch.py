@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import runpy
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ from unittest.mock import patch
 
 from fastapi import HTTPException, Request
 
-from backend import app as api, config, dispatch, dispatch_codex, registry
+from backend import app as api, config, dispatch, dispatch_codex, dispatch_git, registry
 from backend.notes import append_note
 
 
@@ -34,11 +35,13 @@ class CodexFixture:
 
     def start_turn(self, session, prompt):
         self.sent.append((session, prompt))
+        turns = self.threads[session]["turns"]
+        turn_id = f"turn-{len(turns) + 1}" if turns else "first"
         if not self.suppress_turn:
-            self.turn(session, "first", "inProgress")
+            self.turn(session, turn_id, "inProgress")
         if self.lose_response:
             raise dispatch_codex.Unavailable
-        return "first"
+        return turn_id
 
     def turn(self, session, turn_id, status):
         thread = self.threads[session]
@@ -49,6 +52,8 @@ class CodexFixture:
             thread["turns"].append({"id": turn_id, "status": status})
 
     def read(self, session):
+        if session not in self.threads:
+            raise dispatch_codex.Unavailable
         return self.threads[session]
 
 
@@ -57,7 +62,7 @@ class DispatchTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.data = self.home / "state"
+        self.data = self.home / ".taskboard"
         self.codex_home = self.home / "codex"
         self.codex_home.mkdir()
         contexts = ExitStack()
@@ -68,7 +73,7 @@ class DispatchTest(unittest.TestCase):
         self.path = self.data / "dispatch.sqlite3"
         contexts.enter_context(patch.object(dispatch.store, "path", self.path))
         contexts.enter_context(patch.object(dispatch, "process", dispatch.Process()))
-        self.popen = contexts.enter_context(patch("backend.dispatch.subprocess.Popen"))
+        self.popen = contexts.enter_context(patch("backend.dispatch.Popen"))
         self.popen.return_value.poll.return_value = None
         self.tasks = self.project("проект", activate=True)
         self.second = self.project("второй")
@@ -84,6 +89,15 @@ class DispatchTest(unittest.TestCase):
     def project(self, name, activate=False):
         tasks = self.home / name / "tasks"
         tasks.mkdir(parents=True)
+        root = tasks.parent
+        self.git("init", "--initial-branch=dev", cwd=root)
+        self.git("config", "user.name", "Taskmark tests", cwd=root)
+        self.git("config", "user.email", "taskmark@example.invalid", cwd=root)
+        self.git("config", "core.autocrlf", "false", cwd=root)
+        (root / ".gitignore").write_text("/tasks/\n", encoding="utf-8")
+        (root / "message.txt").write_text("исходный файл\n", encoding="utf-8")
+        self.git("add", ".", cwd=root)
+        self.git("commit", "-m", "Основа", cwd=root)
         config.save_project_config(tasks, {"pipeline": ["backlog", "todo", "development", "testing", "done"],
                                            "actions": {"create": "backlog", "pick": "todo", "start": "development"}})
         registry.register_project(tasks, name, activate)
@@ -117,6 +131,9 @@ class DispatchTest(unittest.TestCase):
         return self.state()["session_id"]
 
     def command(self, *args, source="sender"):
+        return json.loads(self.run_script("dispatch", *args, source=source))
+
+    def run_script(self, *args, source="sender"):
         script = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
         stdout = StringIO()
 
@@ -129,13 +146,15 @@ class DispatchTest(unittest.TestCase):
         with ExitStack() as context:
             context.enter_context(redirect_stdout(stdout))
             context.enter_context(patch.object(sys, "argv",
-                [str(script), "dispatch", *args, "--tasks-dir", str(self.tasks)]))
+                [str(script), *args, "--tasks-dir", str(self.tasks)]))
+            context.enter_context(patch.object(Path, "home", return_value=self.home))
             context.enter_context(patch.dict(os.environ, {"CODEX_SESSION_ID": "", "CODEX_THREAD_ID": source}))
             context.enter_context(patch("urllib.request.urlopen", send))
-            with self.assertRaises(SystemExit) as result:
+            try:
                 runpy.run_path(str(script), run_name="__main__")
-            self.assertEqual(result.exception.code, 0)
-        return json.loads(stdout.getvalue())
+            except SystemExit as result:
+                self.assertEqual(result.code, 0)
+        return stdout.getvalue()
 
     def test_project_opt_in_starts_one_worker_and_restarts(self):
         self.assertFalse(api.api_get_config()["autonomy_enabled"])
@@ -150,6 +169,290 @@ class DispatchTest(unittest.TestCase):
         dispatch.process.stop()
         dispatch.process.reconcile()
         self.assertEqual(self.popen.call_count, 2)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.tasks.parent, check=True,
+                              capture_output=True, encoding="utf-8").stdout.strip()
+
+    def test_git_does_not_read_dispatchers_open_stdin(self):
+        executable = Path(sys.executable)
+        if os.name == "nt":
+            executable = executable.with_name("pythonw.exe")
+        script = """
+import sys
+from pathlib import Path
+from backend.dispatch_git import git, value
+
+root = Path(sys.argv[1])
+print(value(root, "hash-object", "--stdin"))
+print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
+"""
+        expected = []
+        sample = self.home / "git-input"
+        for data in (b"", b"payload"):
+            sample.write_bytes(data)
+            expected.append(self.git("hash-object", str(sample)))
+
+        with subprocess.Popen([str(executable), "-c", script, str(self.tasks.parent)],
+                              cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as child:
+            try:
+                # Служебный канал остаётся открытым, пока Git отвечает.
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate(timeout=10)
+                self.fail("Git ожидает закрытия служебного stdin диспетчера.")
+            output, error = child.communicate()
+        self.assertEqual(child.returncode, 0, error)
+        self.assertEqual(output.splitlines(), expected)
+
+    def test_sequential_assignments_and_local_launch_use_separate_worktrees(self):
+        session = self.launch()
+        first = Path(self.state()["cwd"])
+        (first / "message.txt").write_text("первое поручение\n", encoding="utf-8")
+        self.request_run("checked", "Проверки прошли", source=session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        (self.tasks.parent / "message.txt").write_text("ручные правки\n", encoding="utf-8")
+        local = self.command("start", "TASK-041", "--local", source="other-chat")
+        other = Path(local["cwd"])
+        self.assertNotEqual(first, other)
+        self.assertEqual((other / "message.txt").read_text(encoding="utf-8"), "исходный файл\n")
+        self.assertEqual((first / "message.txt").read_text(encoding="utf-8"), "первое поручение\n")
+        self.assertEqual((other / "tasks").resolve(), self.tasks.resolve())
+        self.assertEqual((self.tasks.parent / "message.txt").read_text(encoding="utf-8"), "ручные правки\n")
+
+    def test_acceptance_integrates_only_the_reviewed_task(self):
+        session = self.launch()
+        first = Path(self.state()["cwd"])
+        (first / "message.txt").write_text("проверенная правка\n", encoding="utf-8")
+        self.request_run("checked", "Проверки прошли", source=session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.command("start", "TASK-041", "Возьми TASK-041", source="second-chat")
+        other = Path(self.request_run("status", task_id="TASK-041")["dispatch"]["cwd"])
+        (other / "message.txt").write_text("другая задача\n", encoding="utf-8")
+        self.request_run("accept", "Проверено", source="reviewer")
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.git("show", "dev:message.txt"), "проверенная правка")
+        self.assertEqual((other / "message.txt").read_text(encoding="utf-8"), "другая задача\n")
+        self.assertIn(self.git("rev-parse", "--short=7", "dev"),
+                      self.tasks.joinpath("TASK-042-fixture.md").read_text(encoding="utf-8"))
+        self.assertFalse(first.exists())
+
+    def test_delivery_checks_current_base_and_keeps_workspace_until_human_confirmation(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        (self.tasks / "board.md").write_text(
+            "## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n\n"
+            "## Testing\n\n_(нет)_\n\n## Done\n\n_(нет)_\n", encoding="utf-8"
+        )
+        cwd = Path(self.state()["cwd"])
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        (self.tasks.parent / "upstream.txt").write_text("из dev\n", encoding="utf-8")
+        self.git("add", "upstream.txt")
+        self.git("commit", "-m", "Новая база")
+        self.request_run("prepare", source=session)
+        self.assertEqual((cwd / "upstream.txt").read_text(encoding="utf-8"), "из dev\n")
+        with self.assertRaises(HTTPException):
+            self.request_run("integrate", source=session)
+        self.request_run("checked", "Объединённый результат проверен", source=session)
+        self.request_run("integrate", source=session)
+        self.assertEqual(self.git("show", "dev:message.txt"), "правка задачи")
+        self.assertEqual(self.task_status("TASK-042"), "development")
+        self.assertIn(self.git("rev-parse", "--short=7", "dev"),
+                      (self.tasks / "TASK-042-fixture.md").read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(HTTPException, "подготовьте рабочую версию"):
+            self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
+        with self.assertRaises(HTTPException):
+            self.request_run("cleanup", source="reviewer")
+        self.request_run("delivered", "Билд в build/imagelib", source=session)
+        self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        status = self.request_run("status")
+        report = "Объединённый результат проверен\nБилд в build/imagelib"
+        self.assertEqual(self.state()["checks"], report)
+        self.assertEqual(status["dispatch"]["checks"], report)
+        self.assertEqual(status["dispatch"]["events"][-1]["text"], report)
+        self.assertEqual(status["workspace"]["detail"], "Билд в build/imagelib")
+        self.assertTrue(cwd.exists())
+        local = self.command("start", "TASK-041", "--local", source="other-chat")
+        self.assertEqual((Path(local["cwd"]) / "message.txt").read_text(encoding="utf-8"), "правка задачи\n")
+        with self.assertRaisesRegex(HTTPException, "подтвердите в чате"):
+            self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
+        self.request_run("confirm", "Проверил в билде", source="reviewer")
+        self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
+        self.request_run("cleanup", source="reviewer")
+        self.worker.tick()
+        self.assertFalse(cwd.exists())
+
+    def test_delivery_conflict_is_resolved_by_executor_before_testing(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        cwd = Path(self.state()["cwd"])
+        change = cwd / "message.txt"
+        change.write_text("правка задачи\n", encoding="utf-8")
+        (self.tasks.parent / "message.txt").write_text("правка dev\n", encoding="utf-8")
+        self.git("commit", "-am", "Правка dev")
+
+        work = self.request_run("prepare", source=session)["workspace"]
+        self.assertEqual(work["phase"], "delivery_conflict")
+        self.assertIn("<<<<<<<", change.read_text(encoding="utf-8"))
+        self.assertEqual(self.task_status("TASK-042"), "development")
+        question = self.request_run("question", "Сохранить обе строки?", source=session)["dispatch"]
+        with self.assertRaisesRegex(HTTPException, "без открытых вопросов"):
+            self.request_run("prepare", source=session)
+        append_note(self.tasks / "TASK-042-fixture.md", "Сохранить обе строки")
+        self.request_run("resolve", "Сохранить обе строки", source=session,
+                         question_id=question["question_id"], question_version=question["question_version"])
+        change.write_text("правка dev\nправка задачи\n", encoding="utf-8")
+        self.assertEqual(self.request_run("prepare", source=session)["workspace"]["phase"], "prepared")
+        self.request_run("checked", "Объединённый результат проверен", source=session)
+        self.request_run("integrate", source=session)
+        self.request_run("delivered", "Запущена доска", source=session)
+        self.assertEqual(self.git("show", "dev:message.txt"), "правка dev\nправка задачи")
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_delivery_retry_preserves_dirty_checkout_and_requires_check_on_new_tip(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        cwd = Path(self.state()["cwd"])
+        (cwd / "message.txt").write_text("сдаваемая правка\n", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверено", source=session)
+        primary = self.tasks.parent / "manual.txt"
+        primary.write_text("ручная правка\n", encoding="utf-8")
+        with self.assertRaisesRegex(HTTPException, "незакоммиченные правки"):
+            self.request_run("integrate", source=session)
+        self.assertEqual(primary.read_text(encoding="utf-8"), "ручная правка\n")
+        self.assertEqual(self.task_status("TASK-042"), "development")
+        self.assertIn("незакоммиченные", self.request_run("status")["workspace"]["detail"])
+        self.git("add", "manual.txt")
+        self.git("commit", "-m", "Новая правка")
+        with self.assertRaisesRegex(HTTPException, "ветка изменилась"):
+            self.request_run("integrate", source=session)
+        self.request_run("prepare", source=session)
+        self.assertTrue((cwd / "manual.txt").is_file())
+        with self.assertRaises(HTTPException):
+            self.request_run("integrate", source=session)
+        self.request_run("checked", "Проверено на новой базе", source=session)
+        self.request_run("integrate", source=session)
+        self.assertEqual(self.git("show", "dev:message.txt"), "сдаваемая правка")
+
+    def task_status(self, task_id):
+        return api.api_task(task_id)["meta"]["status"]
+
+    def review_change(self):
+        session = self.launch()
+        cwd = Path(self.state()["cwd"])
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.request_run("checked", "Проверки прошли", source=session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        return session, cwd
+
+    def test_integration_conflict_goes_back_to_the_agent_once_and_retries(self):
+        session, cwd = self.review_change()
+        (self.tasks.parent / "message.txt").write_text("параллельная правка\n", encoding="utf-8")
+        self.git("commit", "-am", "Предыдущая приёмка")
+        self.request_run("accept", source="reviewer")
+        self.worker.tick()
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        restarted.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "resolving")
+        self.assertEqual(self.state()["session_id"], session)
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertIn("разобрать конфликт", self.codex.sent[-1][1])
+        self.assertEqual(self.git("show", "dev:message.txt"), "параллельная правка")
+        self.assertIn("<<<<<<<", (cwd / "message.txt").read_text(encoding="utf-8"))
+        self.request_run("accept", source="reviewer")
+        restarted.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+
+        (cwd / "message.txt").write_text("параллельная правка\nправка задачи\n", encoding="utf-8")
+        self.request_run("reconciled", "Проверки повторно прошли", source=session)
+        self.codex.turn(session, "turn-2", "completed")
+        for _ in range(4):
+            restarted.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "integrated")
+        self.assertIn("правка задачи", self.git("show", "dev:message.txt"))
+
+    def test_conflict_with_logic_question_requires_new_acceptance_for_changed_behavior(self):
+        session, cwd = self.review_change()
+        (self.tasks.parent / "message.txt").write_text("параллельная правка\n", encoding="utf-8")
+        self.git("commit", "-am", "Предыдущая приёмка")
+        self.request_run("accept", source="reviewer")
+        self.worker.tick()
+        self.worker.tick()
+        question = self.request_run("question", "Сохранить второй вариант?", source=session)["dispatch"]
+        self.codex.turn(session, "turn-2", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "waiting")
+        with self.assertRaisesRegex(HTTPException, "без открытых вопросов"):
+            self.request_run("recheck", "Проверено", source=session)
+        append_note(self.tasks / "TASK-042-fixture.md", "Сохранить второй вариант")
+        self.request_run("resolve", "Сохранить второй вариант", source=session,
+                         question_id=question["question_id"], question_version=question["question_version"])
+        (cwd / "message.txt").write_text("второй вариант\n", encoding="utf-8")
+        self.request_run("recheck", "Проверено", source=session)
+        self.worker.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "ready")
+        self.assertEqual(self.git("show", "dev:message.txt"), "параллельная правка")
+        self.request_run("accept", source="reviewer")
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.git("show", "dev:message.txt"), "второй вариант")
+
+    def test_dirty_primary_checkout_blocks_acceptance_without_overwriting_files(self):
+        _, cwd = self.review_change()
+        primary = self.tasks.parent / "message.txt"
+        primary.write_text("ручная правка\n", encoding="utf-8")
+        self.request_run("accept", source="reviewer")
+        self.worker.tick()
+        self.worker.tick()
+        work = self.request_run("status")["workspace"]
+        self.assertEqual(work["phase"], "blocked")
+        self.assertIn("незакоммиченные правки", work["detail"])
+        self.assertEqual(primary.read_text(encoding="utf-8"), "ручная правка\n")
+        self.assertEqual((cwd / "message.txt").read_text(encoding="utf-8"), "правка задачи\n")
+        self.assertEqual(self.git("show", "dev:message.txt"), "исходный файл")
+        primary.write_text("исходный файл\n", encoding="utf-8")
+        self.request_run("accept", source="reviewer")
+        self.worker.tick()
+        self.assertEqual(self.git("show", "dev:message.txt"), "правка задачи")
+
+    def test_cancelled_turn_preserves_changes_and_resumes_in_same_workspace(self):
+        session = self.launch()
+        cwd = Path(self.state()["cwd"])
+        (cwd / "new.txt").write_text("Черновик", encoding="utf-8")
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        next_run = self.request_run(task_id="TASK-041")["dispatch"]
+        self.assertFalse((Path(next_run["cwd"]) / "new.txt").exists())
+        dispatch.store.fail(next_run["run_id"], "Конец тестового запуска")
+        returned = self.request_run(local=True)
+        self.assertEqual(Path(returned["cwd"]), cwd)
+        self.assertEqual((cwd / "new.txt").read_text(encoding="utf-8"), "Черновик")
+
+    def test_linked_blocker_can_release_dependency_after_integration(self):
+        self.review_change()
+        self.task("TASK-041", extra="blocked_by: TASK-042\n")
+        with self.assertRaisesRegex(HTTPException, "ждёт интеграции TASK-042"):
+            self.request_run(task_id="TASK-041")
+        self.request_run("accept", source="reviewer")
+        for _ in range(3):
+            self.worker.tick()
+        self.task("TASK-042", "done")
+        run = self.request_run(task_id="TASK-041")["dispatch"]
+        self.assertEqual((Path(run["cwd"]) / "message.txt").read_text(encoding="utf-8"),
+                         "правка задачи\n")
 
     def test_dispatches_only_explicit_task_in_registered_trusted_checkout(self):
         self.assertEqual(self.request_run()["route"], "local")
@@ -166,7 +469,7 @@ class DispatchTest(unittest.TestCase):
         registry.activate_project("проект")
         run = self.state()
         self.assertIsNone(api.api_task("TASK-041")["dispatch"])
-        self.assertEqual(run["cwd"], str(self.tasks.parent))
+        self.assertEqual((Path(run["cwd"]) / "tasks").resolve(), self.tasks.resolve())
         self.assertEqual(list(self.codex.threads.values())[0]["cwd"], run["cwd"])
         self.assertEqual(len(self.codex.sent), 1)
         self.assertIn("Возьми TASK-042", self.codex.sent[0][1])
@@ -206,12 +509,48 @@ class DispatchTest(unittest.TestCase):
 
     def test_direct_command_and_busy_checkout(self):
         self.enable()
-        self.assertEqual(self.command("start", "TASK-042", "--local")["route"], "local")
-        self.worker.tick()
-        self.assertEqual(self.codex.sent, [])
         self.request_run(task_id="TASK-041")
         with self.assertRaisesRegex(HTTPException, "выполняется TASK-041"):
             self.request_run(local=True)
+
+    def test_started_local_task_stays_local_after_enabling_autonomy(self):
+        self.assertEqual(self.command("start", "TASK-042"), {"route": "local"})
+        self.task("TASK-042", "development")
+        self.enable()
+
+        self.assertEqual(self.command("start", "TASK-042"), {"route": "local"})
+        self.assertIsNone(self.request_run("status")["workspace"])
+        self.assertFalse((self.tasks.parent / ".taskmark-worktrees").exists())
+        self.assertEqual(self.command("start", "TASK-041")["route"], "dispatcher")
+        self.assertIsNotNone(self.request_run("status", task_id="TASK-041")["workspace"])
+
+    def test_assigned_task_keeps_workspace_after_disabling_autonomy(self):
+        self.enable()
+        assigned = self.command("start", "TASK-042")["dispatch"]
+        work = self.request_run("status")["workspace"]
+        cwd = Path(work["cwd"])
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.worker.tick()
+        run = self.request_run("status")["dispatch"]
+        self.assertEqual(run["run_id"], assigned["run_id"])
+        self.assertEqual(run["state"], "running")
+        self.assertIsNotNone(run["session_id"])
+        self.assertEqual(api.api_task("TASK-042")["workspace"]["branch"], work["branch"])
+
+        self.task("TASK-042", "development", "paused: Ждём решение\n")
+        path = cwd / "message.txt"
+        path.write_text("локальная правка\n", encoding="utf-8")
+        self.codex.turn(run["session_id"], "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.request_run("status")["dispatch"]["state"], "paused")
+        self.assertEqual(self.command("start", "TASK-041"), {"route": "local"})
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["workspace"])
+
+        self.task("TASK-042", "development")
+        resumed = self.command("start", "TASK-042")["dispatch"]
+        self.assertEqual(resumed["cwd"], str(cwd))
+        self.assertEqual(self.request_run("status")["workspace"]["branch"], work["branch"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "локальная правка\n")
 
     def test_scope_and_changes_before_launch_stop_the_requested_run(self):
         self.enable()
@@ -283,7 +622,7 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(card.read_bytes(), before)
         self.assertIsNone(self.state())
 
-    def test_open_question_is_on_board_only_for_enabled_project_and_updates_live(self):
+    def test_open_question_stays_on_its_project_board_and_updates_live(self):
         session = self.launch()
         (self.tasks / "board.md").write_text(
             "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
@@ -308,8 +647,8 @@ class DispatchTest(unittest.TestCase):
         self.assertFalse(board_marker())
         registry.activate_project("проект")
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
-        self.assertFalse(board_marker())
-        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"], None)
+        self.assertTrue(board_marker())
+        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["question"], "Какой цвет?")
         self.assertTrue(self.request_run("status")["dispatch"]["question"])
         self.enable()
         self.assertTrue(board_marker())
@@ -331,7 +670,7 @@ class DispatchTest(unittest.TestCase):
         waiting = self.state()
         self.assertEqual(waiting["state"], "waiting")
         self.assertEqual(waiting["session_id"], session)
-        self.assertEqual(waiting["cwd"], str(self.tasks.parent))
+        self.assertEqual((Path(waiting["cwd"]) / "tasks").resolve(), self.tasks.resolve())
         self.assertEqual(waiting["question"], "Какой цвет используем?")
         self.assertEqual(len(self.codex.sent), 1)
 
@@ -402,7 +741,7 @@ class DispatchTest(unittest.TestCase):
         dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
         self.assertEqual(self.request_run("status")["dispatch"]["events"], result["events"])
 
-    def test_ready_board_marker_requires_enabled_project_and_review_column(self):
+    def test_ready_board_marker_stays_visible_until_leaving_review_column(self):
         session = self.launch()
         board_file = self.tasks / "board.md"
         row = "- TASK-042 · [Проверка](TASK-042-fixture.md)\n"
@@ -423,7 +762,7 @@ class DispatchTest(unittest.TestCase):
         self.assertTrue(board_marker())
         self.assertEqual(published, [True])
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
-        self.assertFalse(board_marker())
+        self.assertTrue(board_marker())
         self.enable()
         self.assertTrue(board_marker())
         self.task("TASK-042", "done")
@@ -435,6 +774,8 @@ class DispatchTest(unittest.TestCase):
 
     def test_pause_frees_checkout_after_turn_and_preserves_session_for_existing_database(self):
         session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
         self.request_run("question", "Продолжить сейчас?", session)
         # Индекс версии 1 ещё считает закрытое на паузе поручение активным.
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -443,6 +784,8 @@ class DispatchTest(unittest.TestCase):
                 CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)
                 WHERE state NOT IN ('ready', 'failed')
             """)
+            for column in ("kind", "resolution", "prior_turn_id"):
+                db.execute(f"ALTER TABLE dispatch_runs DROP COLUMN {column}")
             db.execute("PRAGMA user_version = 1")
 
         self.task("TASK-042", "development", extra="paused: Ждём решение\n")
@@ -458,6 +801,8 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(run["session_id"], session)
         self.assertIsNone(run["question"])
         self.assertEqual([event["kind"] for event in run["events"]], ["question", "paused"])
+        self.assertTrue(cwd.is_dir())
+        self.assertIn(workspace["branch"], self.git("branch", "--list", workspace["branch"]))
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
         self.assertEqual(self.request_run(task_id="TASK-041")["route"], "local")
         self.enable()
@@ -469,7 +814,7 @@ class DispatchTest(unittest.TestCase):
     def test_terminal_status_frees_checkout_only_after_worker_stops(self):
         config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing",
                                                              "done", "cancelled"]})
-        for terminal in ("cancelled", "done"):
+        for terminal in ("done", "cancelled"):
             with self.subTest(terminal=terminal):
                 self.task("TASK-042")
                 session = self.launch()
@@ -489,8 +834,284 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(run["state"], "closed")
                 self.assertEqual(run["session_id"], session)
                 self.assertEqual([event["kind"] for event in run["events"]], ["closed"])
-                self.assertEqual(self.request_run(task_id="TASK-041", local=True)["route"], "local")
+                next_run = self.request_run(task_id="TASK-041")["dispatch"]
+                dispatch.store.fail(next_run["run_id"], "Конец тестового запуска")
 
+    def cancel_fixture(self):
+        config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing",
+                                                             "done", "cancelled"]})
+        if self.task_status("TASK-042") != "development":
+            self.task("TASK-042", "development")
+        (self.tasks / "board.md").write_text(
+            "## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n\n"
+            "## Cancelled\n\n_(нет)_\n", encoding="utf-8"
+        )
+        self.run_script("TASK-042", "cancelled", "--reason", "Проверка отмены", "--via", "finalize-task")
+
+    def test_cancelled_workspace_waits_for_completed_turn_then_cleans_up_after_restart(self):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        self.cancel_fixture()
+        self.worker.tick()
+        self.assertTrue(cwd.is_dir())
+        self.codex.turn(session, "first", "interrupted")
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+        state = self.request_run("status")
+        self.assertEqual(state["workspace"]["phase"], "discarded")
+        self.assertEqual(state["dispatch"]["session_id"], session)
+        self.assertEqual(state["dispatch"]["state"], "closed")
+        self.assertEqual([event["kind"] for event in state["dispatch"]["events"]], ["closed"])
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", workspace["branch"]), "")
+        self.assertTrue((self.tasks / "TASK-042-fixture.md").is_file())
+        self.assertTrue((self.tasks / "board.md").is_file())
+
+    def test_cancelled_workspace_preserves_files_and_unsaved_commits_then_retries(self):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        path = cwd / "message.txt"
+        path.write_text("локальная правка\n", encoding="utf-8")
+        self.cancel_fixture()
+        self.codex.turn(session, "first", "completed")
+        with patch("backend.dispatch.monotonic", side_effect=[0, 6, 12, 18]):
+            self.worker.tick()
+            status = self.request_run("status")["workspace"]
+            self.assertEqual(status["phase"], "discard_blocked")
+            self.assertIn("незакоммиченные правки", status["detail"])
+            self.assertEqual(path.read_text(encoding="utf-8"), "локальная правка\n")
+            cleanup_run = self.request_run("status")["dispatch"]
+            self.assertEqual(cleanup_run["kind"], "discard")
+            self.assertEqual(cleanup_run["state"], "queued")
+            self.worker.tick()
+            self.assertEqual(self.request_run("status")["dispatch"]["session_id"], session)
+            self.assertIn("незакоммиченные правки", self.codex.sent[-1][1])
+            self.assertIn("конечный статус", self.codex.sent[-1][1])
+
+            self.git("commit", "-am", "Сохраняемая правка", cwd=cwd)
+            exclude = self.tasks.parent / ".git/info/exclude"
+            with exclude.open("a", encoding="utf-8") as file:
+                file.write("\n/scratch.cache\n")
+            local = cwd / "scratch.cache"
+            local.write_text("локальный файл", encoding="utf-8")
+            self.request_run("cleanup_report", "Архив ещё требует разбора.", source=session)
+            self.codex.turn(session, "turn-2", "completed")
+            self.worker.tick()
+            self.assertIn("игнорируемые", self.request_run("status")["workspace"]["detail"])
+            self.assertIn("Архив ещё требует разбора", self.request_run("status")["workspace"]["detail"])
+            self.assertEqual(local.read_text(encoding="utf-8"), "локальный файл")
+            local.unlink()
+            self.worker.tick()
+            self.assertIn("коммиты", self.request_run("status")["workspace"]["detail"])
+            tip = self.git("rev-parse", "HEAD", cwd=cwd)
+            self.git("branch", "keep-task-result", tip)
+            self.worker.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
+        self.assertEqual(self.request_run("status")["dispatch"]["run_id"], cleanup_run["run_id"])
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("show", "keep-task-result:message.txt"), "локальная правка")
+
+    def test_cleanup_agent_saves_files_and_does_not_hold_other_tasks(self):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        (cwd / "message.txt").write_text("сохранил исполнитель\n", encoding="utf-8")
+        self.cancel_fixture()
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        agent = self.request_run("status")["dispatch"]
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        restarted.tick()
+        self.assertEqual(self.request_run(task_id="TASK-041"), {"route": "local"})
+        self.enable()
+        other = self.request_run(task_id="TASK-041")["dispatch"]
+        self.assertEqual(other["state"], "queued")
+
+        self.git("commit", "-am", "Сохранённые правки", cwd=cwd)
+        self.git("branch", "saved-by-executor", self.git("rev-parse", "HEAD", cwd=cwd))
+        restarted.tick()
+        self.assertTrue(cwd.is_dir())
+        self.request_run("cleanup_report", "Сохранил правку в saved-by-executor.", source=session)
+        self.codex.turn(session, "turn-2", "completed")
+        restarted.tick()
+        status = self.request_run("status")
+        self.assertEqual(status["dispatch"]["run_id"], agent["run_id"])
+        self.assertEqual(status["workspace"]["phase"], "discarded")
+        self.assertEqual(self.task_status("TASK-042"), "cancelled")
+        self.assertEqual(self.git("show", "saved-by-executor:message.txt"), "сохранил исполнитель")
+        self.assertFalse(cwd.exists())
+
+    def test_restarted_worker_cleans_legacy_record_with_manually_removed_workspace(self):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        self.cancel_fixture()
+        dispatch.store.finish_early(self.state()["run_id"], "closed", "Отменено")
+        if os.name == "nt":
+            (cwd / "tasks").rmdir()
+        else:
+            (cwd / "tasks").unlink()
+        self.git("worktree", "remove", str(cwd))
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+        state = self.request_run("status")
+        self.assertEqual(state["workspace"]["phase"], "discarded")
+        self.assertEqual(state["dispatch"]["session_id"], session)
+        self.assertEqual(self.git("branch", "--list", workspace["branch"]), "")
+        self.assertTrue((self.tasks / "TASK-042-fixture.md").is_file())
+
+    def test_cancelled_workspace_removes_stale_git_registration_of_missing_directory(self):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        self.cancel_fixture()
+        self.codex.turn(session, "first", "completed")
+        if os.name == "nt":
+            (cwd / "tasks").rmdir()
+        else:
+            (cwd / "tasks").unlink()
+        cwd.rename(self.home / "manually-saved-workspace")
+        self.assertIn(workspace["branch"], self.git("worktree", "list", "--porcelain"))
+
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
+        self.assertNotIn(workspace["branch"], self.git("worktree", "list", "--porcelain"))
+        self.assertTrue((self.home / "manually-saved-workspace/message.txt").is_file())
+
+    def leave_cancelled_workspace_directory(self, *, saved_tip=True):
+        session = self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        if not saved_tip:
+            (cwd / "message.txt").write_text("только во временной ветке\n", encoding="utf-8")
+            self.git("commit", "-am", "Локальный коммит", cwd=cwd)
+        self.cancel_fixture()
+        run_id = self.state()["run_id"]
+        dispatch.store.finish_early(run_id, "closed", "Отменено")
+        if os.name == "nt":
+            (cwd / "tasks").rmdir()
+        else:
+            (cwd / "tasks").unlink()
+        self.git("worktree", "remove", str(cwd))
+        cwd.mkdir()
+        return cwd, workspace["branch"], run_id, session
+
+    def check_restarted_worker_cleans_residual_directory(self, *, shared_link):
+        cwd, branch, run_id, session = self.leave_cancelled_workspace_directory()
+        self.assertNotIn(branch, self.git("worktree", "list", "--porcelain"))
+        if shared_link:
+            dispatch_git._link_tasks(cwd / "tasks", self.tasks)
+        task = self.tasks / "TASK-042-fixture.md"
+        original = task.read_bytes()
+
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+
+        state = self.request_run("status")
+        self.assertEqual(state["workspace"]["phase"], "discarded")
+        self.assertEqual(state["dispatch"]["run_id"], run_id)
+        self.assertEqual(state["dispatch"]["session_id"], session)
+        self.assertEqual(state["dispatch"]["state"], "closed")
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(task.read_bytes(), original)
+
+    def test_restarted_worker_cleans_residual_directory_with_tasks_link(self):
+        self.check_restarted_worker_cleans_residual_directory(shared_link=True)
+
+    def test_restarted_worker_cleans_empty_residual_directory(self):
+        self.check_restarted_worker_cleans_residual_directory(shared_link=False)
+
+    @patch("backend.dispatch.monotonic", side_effect=[0, 6, 12, 18])
+    def test_restarted_worker_preserves_unexpected_residual_contents(self, _clock):
+        cwd, branch, _, _ = self.leave_cancelled_workspace_directory()
+        shared = cwd / "tasks"
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        shared.mkdir()
+        restarted.tick()
+        status = self.request_run("status")["workspace"]
+        self.assertEqual(status["phase"], "discard_blocked")
+        self.assertIn("другая папка или ссылка", status["detail"])
+        self.assertTrue(shared.is_dir())
+        shared.rmdir()
+        other = self.home / "other-tasks"
+        other.mkdir()
+        dispatch_git._link_tasks(shared, other)
+        restarted.tick()
+        status = self.request_run("status")["workspace"]
+        self.assertEqual(status["phase"], "discard_blocked")
+        self.assertIn("другая папка или ссылка", status["detail"])
+        self.assertEqual(shared.resolve(), other.resolve())
+        dispatch_git._unlink_tasks(shared)
+        dispatch_git._link_tasks(shared, self.tasks)
+        local = cwd / "local.txt"
+        local.write_text("локальный файл", encoding="utf-8")
+
+        restarted.tick()
+
+        status = self.request_run("status")["workspace"]
+        self.assertEqual(status["phase"], "discard_blocked")
+        self.assertIn("посторонние файлы", status["detail"])
+        self.assertEqual(local.read_text(encoding="utf-8"), "локальный файл")
+        self.assertEqual(shared.resolve(), self.tasks.resolve())
+        self.assertEqual(self.git("rev-parse", branch), self.git("rev-parse", "dev"))
+        local.unlink()
+        restarted.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
+
+    def test_restarted_worker_preserves_residual_directory_with_unsaved_tip(self):
+        cwd, branch, _, _ = self.leave_cancelled_workspace_directory(saved_tip=False)
+        dispatch_git._link_tasks(cwd / "tasks", self.tasks)
+        tip = self.git("rev-parse", branch)
+        self.assertNotEqual(tip, self.git("rev-parse", "dev"))
+
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+
+        status = self.request_run("status")["workspace"]
+        self.assertEqual(status["phase"], "discard_blocked")
+        self.assertIn("коммиты", status["detail"])
+        self.assertEqual((cwd / "tasks").resolve(), self.tasks.resolve())
+        self.assertEqual(self.git("rev-parse", branch), tip)
+
+    def test_restarted_worker_preserves_residual_directory_registered_with_detached_head(self):
+        self.launch()
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        self.git("switch", "--detach", cwd=cwd)
+        # Git ещё перечисляет регистрацию, даже если на диске нет входа в неё.
+        (cwd / ".git").rename(self.home / "detached-git-marker")
+        (cwd / "message.txt").unlink()
+        self.assertIn("detached", self.git("worktree", "list", "--porcelain"))
+        self.cancel_fixture()
+        dispatch.store.finish_early(self.state()["run_id"], "closed", "Отменено")
+
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+
+        status = self.request_run("status")["workspace"]
+        self.assertEqual(status["phase"], "discard_blocked")
+        self.assertIn("регистрация", status["detail"])
+        self.assertEqual((cwd / "tasks").resolve(), self.tasks.resolve())
+        self.assertEqual(self.git("rev-parse", workspace["branch"]), self.git("rev-parse", "dev"))
+
+    def test_cancelled_workspace_cleans_copy_of_already_integrated_changes(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        workspace = self.request_run("status")["workspace"]
+        cwd = Path(workspace["cwd"])
+        (cwd / "message.txt").write_text("сохранено в dev\n", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверено", source=session)
+        self.request_run("integrate", source=session)
+        commit = self.git("rev-parse", "--short=7", "dev")
+
+        self.cancel_fixture()
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
+        self.assertEqual(self.git("show", "dev:message.txt"), "сохранено в dev")
+        self.assertIn(commit, (self.tasks / "TASK-042-fixture.md").read_text(encoding="utf-8"))
+        self.assertFalse(cwd.exists())
     def test_testing_without_checks_or_completed_turn_is_not_ready(self):
         session = self.launch()
         self.task("TASK-042", "testing")
@@ -500,5 +1121,5 @@ class DispatchTest(unittest.TestCase):
         self.request_run("checked", "Проверки прошли", session)
         self.codex.turn(session, "next", "failed")
         self.worker.tick()
-        self.assertEqual(self.state()["state"], "idle")
+        self.assertEqual(self.state()["state"], "failed")
         self.assertIn("ошибкой", self.state()["detail"])

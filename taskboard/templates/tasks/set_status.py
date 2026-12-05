@@ -3501,9 +3501,29 @@ def describe(tasks_dir: Path, task_id: str | None = None) -> dict:
     return out
 
 
-def _dispatch(argv: list[str]) -> int:
+def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
+    import sqlite3
+    from contextlib import closing
+
+    path = Path.home() / ".taskboard" / "dispatch.sqlite3"
+    if not path.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            return db.execute("""
+                SELECT 1 FROM dispatch_workspaces WHERE tasks_dir = ? AND task_id = ?
+            """, (str(tasks_dir.resolve()), task_id)).fetchone() is not None
+    except sqlite3.Error as exc:
+        # У диспетчера до появления рабочих копий этой таблицы нет.
+        return "no such table" not in str(exc)
+
+
+def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
-    parser.add_argument("operation", choices=("start", "status", "question", "resolve", "checked"))
+    parser.add_argument("operation", choices=("start", "status", "question", "resolve", "checked",
+                                              "accept", "reconciled", "recheck", "prepare",
+                                              "integrate", "delivered", "confirm", "cleanup", "gate",
+                                              "cleanup_report"))
     parser.add_argument("task_id")
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--question-id", default="")
@@ -3520,7 +3540,7 @@ def _dispatch(argv: list[str]) -> int:
     project = _read_json(tasks_dir.parent / "taskboard" / "config.json")
     project.update(_read_json(tasks_dir / ".taskboard.json"))
     standalone = args.operation == "start" and project.get("autonomy_enabled") is not True
-    if args.operation == "start" and not session:
+    if standalone and not session:
         print(json.dumps({"route": "local"}))
         return 0
     if not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id):
@@ -3535,8 +3555,10 @@ def _dispatch(argv: list[str]) -> int:
                       data=payload.encode("utf-8"), method="POST",
                       headers={"Content-Type": "application/json", "X-Taskmark-Dispatch": "local"})
     try:
-        with urlopen(request, timeout=5) as response:
-            print(response.read().decode("utf-8"))
+        timeout = 90 if args.operation in {"prepare", "integrate", "delivered"} else 5
+        with urlopen(request, timeout=timeout) as response:
+            if not quiet:
+                print(response.read().decode("utf-8"))
     except HTTPError as exc:
         if standalone and exc.code == 404:
             print(json.dumps({"route": "local"}))
@@ -3934,6 +3956,10 @@ def main() -> None:
     if refusal:
         print(f"[ERROR] {refusal}", file=sys.stderr)
         sys.exit(1)
+
+    if _managed_workspace(tasks_dir, args.task_id):
+        if _dispatch(["gate", args.task_id, args.status, "--tasks-dir", str(tasks_dir)], quiet=True):
+            sys.exit(1)
 
     result = set_status(tasks_dir, args.task_id, args.status,
                         agent=args.agent, position=args.position or "start", force=args.force,

@@ -136,12 +136,21 @@ const DISPATCH_LABELS = {
   failed: 'Запуск остановлен',
 }
 
-function DispatchStatus({ run }) {
+function DispatchStatus({ run, showPath, reviewWorkspace }) {
   if (!run || run.state === 'paused' || run.state === 'closed') return null
   const canResume = run.harness === 'codex' && run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
   const isReady = run.state === 'ready'
+  const instructions = reviewWorkspace?.detail
+  const cwd = reviewWorkspace?.cwd || (showPath ? run.cwd : null)
+  let checks = run.checks
+  if (instructions && checks) {
+    // В сохранённых поручениях инструкция могла быть добавлена к отчёту.
+    const suffix = `\n${instructions}`
+    if (checks === instructions) checks = null
+    else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
+  }
   const label = hasQuestion ? 'Открытый вопрос' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
   const colors = hasQuestion ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
@@ -154,17 +163,60 @@ function DispatchStatus({ run }) {
       </p>
       {run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
       {hasQuestion && !canAnswer && <p className="text-xs text-zinc-400">{DISPATCH_LABELS[run.state]}</p>}
-      {isReady && run.checks && (
-        <p className="whitespace-pre-wrap break-words text-zinc-200">{run.checks}</p>
+      {isReady && checks && (
+        <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
+      )}
+      {instructions && (
+        <p className="whitespace-pre-wrap break-words text-zinc-200">{instructions}</p>
+      )}
+      {reviewWorkspace?.phase === 'confirmed' && (
+        <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
       {run.detail && <p className="text-zinc-400">{run.detail}</p>}
-      {run.cwd && <p className="break-all font-mono text-xs text-zinc-400">{run.cwd}</p>}
+      {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {canResume && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <CopyButton text={`/resume ${run.session_id}`} title="Скопировать /resume"
                       label="Скопировать /resume" className="border border-zinc-600" />
           <span className="text-xs text-zinc-400">Вставьте команду в Codex, чтобы открыть чат исполнителя</span>
         </div>
+      )}
+    </section>
+  )
+}
+
+const WORKSPACE_LABELS = {
+  working: 'Рабочая папка задачи',
+  ready: 'Правки на проверке',
+  accepted: 'Правки приняты',
+  applying: 'Правки вносятся в интеграционную ветку',
+  conflict: 'Конфликт передаётся агенту',
+  resolving: 'Агент разбирает конфликт',
+  delivery_opening: 'Открывается конфликт интеграции',
+  delivery_conflict: 'Исполнитель разбирает конфликт',
+  delivery_staging: 'Подготавливается объединённая версия',
+  prepared: 'Исполнитель проверяет объединённые правки',
+  publishing: 'Правки вносятся в интеграционную ветку',
+  published: 'Исполнитель готовит рабочую версию',
+  delivered: 'Рабочая версия готова к проверке',
+  confirmed: 'Проверка подтверждена',
+  conflict_blocked: 'Разбор конфликта остановлен',
+  blocked: 'Интеграция ожидает',
+  cleaning: 'Правки внесены, папка проверяется',
+  integrated: 'Правки в интеграционной ветке',
+  discarding: 'Идёт очистка рабочей копии',
+  discard_blocked: 'Очистка рабочей копии отложена',
+  discarded: 'Рабочая копия и временная ветка удалены',
+}
+
+function WorkspaceStatus({ workspace }) {
+  const { phase, detail, cwd } = workspace
+  return (
+    <section aria-label="Рабочая копия задачи" className="mt-3 space-y-1.5 rounded-lg border border-zinc-700 px-3 py-2.5 text-sm">
+      <p className="font-medium">{WORKSPACE_LABELS[phase]}</p>
+      {detail && <p className="text-zinc-300">{detail}</p>}
+      {((phase !== 'integrated' && phase !== 'discarded') || detail) && (
+        <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>
       )}
     </section>
   )
@@ -504,15 +556,17 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
     return () => { active = false }
   }, [taskId, project])
 
-  const trackDispatch = autonomyEnabled ?? task?.dispatch_enabled
+  const trackDispatch = (autonomyEnabled ?? task?.dispatch_enabled) || Boolean(task?.dispatch || task?.workspace)
+  const reviewWorkspace = task?.dispatch?.state === 'ready' &&
+    ['delivered', 'confirmed'].includes(task?.workspace?.phase) ? task.workspace : null
   useEffect(() => {
     if (!trackDispatch) return
     const request = new AbortController()
     let timer
     const refresh = async () => {
       try {
-        const { dispatch } = await api.dispatch(taskId, project, request.signal)
-        if (!request.signal.aborted) setTask((current) => current && { ...current, dispatch })
+        const { dispatch, workspace } = await api.dispatch(taskId, project, request.signal)
+        if (!request.signal.aborted) setTask((current) => current && { ...current, dispatch, workspace })
       } catch { /* следующий опрос восстановит состояние после перезапуска */ }
       if (!request.signal.aborted) timer = setTimeout(refresh, 2000)
     }
@@ -900,7 +954,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
             )}
             {titleError && <div className="text-xs text-rose-400 mt-1">{titleError}</div>}
 
-            {trackDispatch && <DispatchStatus run={task?.dispatch} />}
+            <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
+              reviewWorkspace={reviewWorkspace} />
+            {task?.workspace && !reviewWorkspace && <WorkspaceStatus workspace={task.workspace} />}
 
             {/* Причина отмены: спрашивается один раз при переводе и остаётся
                 в файле навсегда — из съезда не возвращаются */}
