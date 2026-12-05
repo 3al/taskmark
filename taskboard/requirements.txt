@@ -1,4 +1,6 @@
 fastapi>=0.110
 uvicorn>=0.29
-watchdog>=4.0
+# В Windows безопасная остановка нативного наблюдения есть в watchdog 7.
+watchdog>=7.1.1; sys_platform == "win32" and python_version >= "3.11"
+watchdog>=4.0; sys_platform != "win32" or python_version < "3.11"
 tomli>=2; python_version < "3.11"

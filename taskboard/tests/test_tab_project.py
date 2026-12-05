@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -182,12 +183,12 @@ class WatchAllProjectsTest(unittest.TestCase):
     """Живые обновления приходят и о проекте, выбранном не последним."""
 
     def test_change_in_any_watched_project_is_announced(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
             dirs = [Path(tmp) / name / "tasks" for name in ("первый", "второй")]
             for d in dirs:
                 d.mkdir(parents=True)
             w = TasksWatcher(debounce_sec=0.05)
-            self.addCleanup(w.shutdown)
+            cleanup.callback(w.shutdown)
             q = w.subscribe()
             w.watch(dirs)
             time.sleep(0.3)
