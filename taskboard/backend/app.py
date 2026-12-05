@@ -1143,9 +1143,12 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
         raise HTTPException(404, "Папка задач не зарегистрирована в Taskmark.")
     try:
         if body.operation == "start":
-            return dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
-                                   local=body.local, context=body.context, constraints=body.constraints,
-                                   allowed_task_id=body.allowed_task_id)
+            result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
+                                     local=body.local, context=body.context, constraints=body.constraints,
+                                     allowed_task_id=body.allowed_task_id)
+            if result["route"] == "local" and result.get("cwd"):
+                watcher.send("changed")
+            return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
         if body.operation == "gate":

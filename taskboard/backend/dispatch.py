@@ -124,15 +124,15 @@ class Store:
                 SELECT * FROM dispatch_runs WHERE NOT ({FINISHED}) ORDER BY id
             """)]
 
-    def board_markers(self, tasks_dir: Path) -> dict[str, str]:
+    def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool]]:
         if not self.path.is_file():
             return {}
         with self.connection() as db:
-            return {row["task_id"]: row["marker"] for row in db.execute(f"""
-                SELECT task_id, CASE WHEN state = 'ready' THEN 'ready' ELSE 'question' END AS marker
+            return {row["task_id"]: (row["state"], bool(row["has_question"])) for row in db.execute(f"""
+                SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question
                 FROM dispatch_runs
                 WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
-                  AND (state = 'ready' OR (question_id IS NOT NULL AND NOT ({FINISHED})))
+                  AND (state IN ('ready', 'running') OR (question_id IS NOT NULL AND NOT ({FINISHED})))
             """, (str(tasks_dir),))}
 
     @staticmethod
@@ -445,10 +445,12 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
     for column in board["columns"]:
         for group in column["groups"]:
             for task in group["tasks"]:
-                marker = markers.get(task["id"])
-                if marker == "question":
+                state, has_question = markers.get(task["id"], (None, False))
+                if state == "running":
+                    task["dispatch_running"] = True
+                if has_question:
                     task["dispatch_question"] = True
-                elif marker == "ready" and column["status"] == review:
+                if state == "ready" and column["status"] == review:
                     task["dispatch_ready"] = True
 
 
@@ -948,40 +950,47 @@ class Worker:
         except dispatch_codex.Unavailable:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
-            self.store.update(run_id, state="running", turn_id=turn_id)
+            self._update_state(run, "running", turn_id=turn_id)
+
+    def _update_state(self, run: dict, state: str, **fields) -> None:
+        updated = self.store.update(run["id"], state=state, **fields)
+        if updated and (state == "running") != (run["state"] == "running") and self.on_change is not None:
+            self.on_change()
 
     def _observe(self, run: dict) -> None:
         run_id = run["id"]
         try:
             thread = self.codex.read(run["session_id"])
         except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
-            self.store.update(run_id, state="reconcile", detail="Ждём доступа к сессии Codex.")
+            self._update_state(run, "reconcile", detail="Ждём доступа к сессии Codex.")
             return
         cwd = thread.get("cwd")
         project_cwd = Path(run["tasks_dir"]).parent
         valid = {Path(run["cwd"]), project_cwd} if run["kind"] == "local" else {Path(run["cwd"])}
         if not cwd or Path(cwd).resolve() not in valid:
-            self.store.update(run_id, state="reconcile", detail="Рабочая папка сессии изменилась.")
+            self._update_state(run, "reconcile", detail="Рабочая папка сессии изменилась.")
             return
         turns = thread.get("turns") or []
         if not turns:
-            self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
+            self._update_state(run, "reconcile", detail="Сверяем запуск с сессией Codex.")
             return
         turn = turns[-1]
         if run["kind"] in {"conflict", "discard"} and turn["id"] == run["prior_turn_id"]:
             detail = "Сверяем запуск разбора рабочей папки." if run["kind"] == "discard" else "Сверяем запуск разбора конфликта."
-            self.store.update(run_id, state="reconcile", detail=detail)
+            self._update_state(run, "reconcile", detail=detail)
             return
         status = thread.get("status") or {}
         if status.get("type") == "active":
             flags = status.get("activeFlags") or []
             waiting = "waitingOnUserInput" in flags or "waitingOnApproval" in flags
-            self.store.update(run_id, state="input" if waiting else "running", turn_id=turn["id"], detail=None)
+            self._update_state(run, "input" if waiting else "running", turn_id=turn["id"], detail=None)
             return
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
         if not task:
             self.store.fail(run_id, "Карточка поручения удалена.")
+            if run["state"] == "running" and self.on_change is not None:
+                self.on_change()
             return
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         outcome = turn.get("status")
@@ -993,13 +1002,14 @@ class Worker:
             return
         detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
         if outcome == "inProgress":
-            self.store.update(run_id, state="reconcile", detail="Сверяем незавершённый ход Codex.")
+            self._update_state(run, "reconcile", detail="Сверяем незавершённый ход Codex.")
         elif run["kind"] == "conflict" and not run["question_id"]:
             self._fail(run, detail or "Разбор конфликта завершился без проверенного результата.")
         elif outcome in {"failed", "interrupted"} and not run["question_id"] and Path(run["cwd"]) != project_cwd:
-            self.store.finish_early(run_id, "failed", detail)
+            if self.store.finish_early(run_id, "failed", detail) and self.on_change is not None:
+                self.on_change()
         else:
-            self.store.update(run_id, state="idle", turn_id=turn["id"], detail=detail)
+            self._update_state(run, "idle", turn_id=turn["id"], detail=detail)
 
     def _finish_stopped(self, run: dict, meta: dict, pipeline: Pipeline, outcome: str) -> bool:
         run_id = run["id"]

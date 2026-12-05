@@ -661,6 +661,41 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertFalse(board_marker())
         self.assertEqual(events.get_nowait(), "changed")
 
+    def test_running_board_marker_follows_worker_execution(self):
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
+
+        def board_marker():
+            return next(task.get("dispatch_running", False)
+                        for col in api.api_board()["columns"] for group in col["groups"]
+                        for task in group["tasks"] if task["id"] == "TASK-042")
+
+        updates = []
+        self.worker.on_change = lambda: updates.append(board_marker())
+        self.enable()
+        self.request_run()
+        self.assertFalse(board_marker())
+        self.worker.tick()
+        self.assertTrue(board_marker())
+        self.assertEqual(updates, [True])
+
+        session = self.state()["session_id"]
+        self.codex.threads[session]["status"]["activeFlags"] = ["waitingOnUserInput"]
+        self.worker.tick()
+        self.assertFalse(board_marker())
+        self.assertEqual(updates, [True, False])
+
+        self.codex.turn(session, "first", "inProgress")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertTrue(board_marker())
+        self.assertEqual(updates, [True, False, True])
+
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertFalse(board_marker())
+        self.assertEqual(updates, [True, False, True, False])
+
     def test_saved_question_survives_worker_restart_followups_and_an_ordinary_answer(self):
         session = self.launch()
         self.codex.turn(session, "first", "completed")

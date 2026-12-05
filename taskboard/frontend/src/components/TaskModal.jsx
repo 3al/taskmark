@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import BrainstormActivity from './BrainstormActivity'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -136,6 +136,34 @@ const DISPATCH_LABELS = {
   failed: 'Запуск остановлен',
 }
 
+function DispatchSection({ label, heading, status, colors, children }) {
+  const [expanded, setExpanded] = useState(true)
+  const contentId = useId()
+  return (
+    <section aria-label={label} className={`min-w-0 rounded-lg border text-sm ${colors}`}>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={contentId}
+        onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-medium hover:bg-white/5"
+      >
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"
+             className={`size-3.5 shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}>
+          <path d="m6 4 4 4-4 4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+          <span>{heading}</span>
+          {status && <span className="text-xs font-normal text-zinc-400">{status}</span>}
+        </span>
+      </button>
+      <div id={contentId} className={expanded ? 'space-y-1.5 px-3 pb-2.5' : 'hidden'}>
+        {expanded && children}
+      </div>
+    </section>
+  )
+}
+
 function DispatchStatus({ run, showPath, reviewWorkspace }) {
   if (!run || run.state === 'paused' || run.state === 'closed') return null
   const canResume = run.harness === 'codex' && run.session_id
@@ -152,17 +180,14 @@ function DispatchStatus({ run, showPath, reviewWorkspace }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
+  const heading = hasQuestion ? (canAnswer ? 'Ответьте в Codex' : label) : DISPATCH_LABELS[run.state] || label
   const colors = hasQuestion ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
   return (
-    <section aria-label={label}
-      className={`mt-3 space-y-1.5 rounded-lg border px-3 py-2.5 text-sm ${colors}`}>
-      <p className="font-medium">
-        {hasQuestion ? (canAnswer ? 'Ответьте в Codex' : 'Открытый вопрос') : DISPATCH_LABELS[run.state]}
-      </p>
+    <DispatchSection label={label} heading={heading} colors={colors}
+                     status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
       {run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
-      {hasQuestion && !canAnswer && <p className="text-xs text-zinc-400">{DISPATCH_LABELS[run.state]}</p>}
       {isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
       )}
@@ -172,7 +197,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace }) {
       {reviewWorkspace?.phase === 'confirmed' && (
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
-      {run.detail && <p className="text-zinc-400">{run.detail}</p>}
+      {run.detail && <p className="whitespace-pre-wrap break-words text-zinc-400">{run.detail}</p>}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {canResume && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -181,7 +206,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace }) {
           <span className="text-xs text-zinc-400">Вставьте команду в Codex, чтобы открыть чат исполнителя</span>
         </div>
       )}
-    </section>
+    </DispatchSection>
   )
 }
 
@@ -212,13 +237,13 @@ const WORKSPACE_LABELS = {
 function WorkspaceStatus({ workspace }) {
   const { phase, detail, cwd } = workspace
   return (
-    <section aria-label="Рабочая копия задачи" className="mt-3 space-y-1.5 rounded-lg border border-zinc-700 px-3 py-2.5 text-sm">
-      <p className="font-medium">{WORKSPACE_LABELS[phase]}</p>
-      {detail && <p className="text-zinc-300">{detail}</p>}
+    <DispatchSection label="Рабочая копия задачи" heading={WORKSPACE_LABELS[phase] || 'Рабочая копия задачи'}
+                     colors="border-zinc-700">
+      {detail && <p className="whitespace-pre-wrap break-words text-zinc-300">{detail}</p>}
       {((phase !== 'integrated' && phase !== 'discarded') || detail) && (
         <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>
       )}
-    </section>
+    </DispatchSection>
   )
 }
 
@@ -954,10 +979,6 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
             )}
             {titleError && <div className="text-xs text-rose-400 mt-1">{titleError}</div>}
 
-            <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
-              reviewWorkspace={reviewWorkspace} />
-            {task?.workspace && !reviewWorkspace && <WorkspaceStatus workspace={task.workspace} />}
-
             {/* Причина отмены: спрашивается один раз при переводе и остаётся
                 в файле навсегда — из съезда не возвращаются */}
             {task?.meta?.cancel_reason && task.meta.cancel_reason !== '~' && (
@@ -1210,85 +1231,92 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
 
         <BrainstormActivity key={`${project}:${taskId}`} taskId={taskId} project={project}
                             result={brainstormResult} onOpenLog={onOpenLog} />
-        <div className={`overflow-y-auto px-5 py-4 md-body text-sm ${style.mdTint}`}>
-          {error && <div className="text-rose-400">{error}</div>}
-          {revealError && <div className="text-xs text-rose-400 mb-2">{revealError}</div>}
-          {!task && !error && <div className="text-zinc-400">Загрузка…</div>}
-          {task && blocks.map((block, i) => (
-            <div key={i} className="md-block group relative">
-              {block.type === 'section' && editSection === block.key ? (
-                <>
-                  <SectionHeading heading={block.heading} />
-                  {/* Ширина поля — та же колонка, в которой текст читается:
-                      раздвигать под правку окно незачем, вырастает только высота */}
-                  <MarkdownEditor
-                    value={sectionText}
-                    onChange={setSectionText}
-                    onSave={saveSection}
-                    onCancel={cancelSection}
-                    saving={sectionSaving}
-                    error={sectionError}
-                    preview={sectionPreview}
-                    onPreviewChange={setSectionPreview}
-                    onOpenLog={onOpenLog}
-                    minRows={10}
-                  />
-                </>
-              ) : (
-                <>
-                  {/* Карандаш стоит вплотную за словом заголовка — как у названия
-                      задачи. Клик по самому тексту правку не открывает: описание
-                      читают и копируют кусками, перехваченный клик мешал бы */}
-                  {block.type === 'section' && (
-                    <SectionHeading heading={block.heading} query={query}>
-                      {!editSection && (
-                        <TitleActions>
-                          <button
-                            onClick={() => startSection(block)}
-                            className="w-6 h-6 flex items-center justify-center text-base text-zinc-500
-                              hover:text-zinc-300 opacity-0 group-hover:opacity-100 focus:opacity-100
-                              transition-opacity"
-                            title="Изменить текст"
-                          >✎</button>
-                        </TitleActions>
-                      )}
-                    </SectionHeading>
-                  )}
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins}
-                                 components={markdownComponents}>
-                    {block.text}
-                  </ReactMarkdown>
-                </>
-              )}
-            </div>
-          ))}
+        <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
+          <div key={`${project}:${taskId}`} className="mb-4 grid max-w-[44rem] gap-3 empty:hidden">
+            <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
+              reviewWorkspace={reviewWorkspace} />
+            {task?.workspace && !reviewWorkspace && <WorkspaceStatus workspace={task.workspace} />}
+          </div>
+          <div className={`md-body ${style.mdTint}`}>
+            {error && <div className="text-rose-400">{error}</div>}
+            {revealError && <div className="text-xs text-rose-400 mb-2">{revealError}</div>}
+            {!task && !error && <div className="text-zinc-400">Загрузка…</div>}
+            {task && blocks.map((block, i) => (
+              <div key={i} className="md-block group relative">
+                {block.type === 'section' && editSection === block.key ? (
+                  <>
+                    <SectionHeading heading={block.heading} />
+                    {/* Ширина поля — та же колонка, в которой текст читается:
+                        раздвигать под правку окно незачем, вырастает только высота */}
+                    <MarkdownEditor
+                      value={sectionText}
+                      onChange={setSectionText}
+                      onSave={saveSection}
+                      onCancel={cancelSection}
+                      saving={sectionSaving}
+                      error={sectionError}
+                      preview={sectionPreview}
+                      onPreviewChange={setSectionPreview}
+                      onOpenLog={onOpenLog}
+                      minRows={10}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {/* Карандаш стоит вплотную за словом заголовка — как у названия
+                        задачи. Клик по самому тексту правку не открывает: описание
+                        читают и копируют кусками, перехваченный клик мешал бы */}
+                    {block.type === 'section' && (
+                      <SectionHeading heading={block.heading} query={query}>
+                        {!editSection && (
+                          <TitleActions>
+                            <button
+                              onClick={() => startSection(block)}
+                              className="w-6 h-6 flex items-center justify-center text-base text-zinc-500
+                                hover:text-zinc-300 opacity-0 group-hover:opacity-100 focus:opacity-100
+                                transition-opacity"
+                              title="Изменить текст"
+                            >✎</button>
+                          </TitleActions>
+                        )}
+                      </SectionHeading>
+                    )}
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins}
+                                   components={markdownComponents}>
+                      {block.text}
+                    </ReactMarkdown>
+                  </>
+                )}
+              </div>
+            ))}
 
-          {/* Комментарий человека — в конец хронологии, а не правкой секции:
-              строку собирает бэкенд, и время в ней системное. Форма внизу тела,
-              под самой секцией «Комментарии», где её и ищут */}
-          {task && (
-            <div className="mt-4 border-t border-zinc-800 pt-3">
-              {commentForm ? (
-                <ReasonPrompt
-                  label="Комментарий:"
-                  placeholder="проверил локально, замечаний нет"
-                  submitLabel="Добавить"
-                  busy={commentBusy}
-                  onSubmit={addComment}
-                  onCancel={() => { setCommentForm(false); setCommentError(null) }}
-                />
-              ) : (
-                <button
-                  onClick={() => setCommentForm(true)}
-                  className="text-[11px] text-zinc-400 transition hover:text-zinc-300">
-                  + комментарий
-                </button>
-              )}
-              {commentError && (
-                <div className="mt-1 text-xs text-rose-400">{commentError}</div>
-              )}
-            </div>
-          )}
+            {/* Комментарий человека — в конец хронологии, а не правкой секции:
+                строку собирает бэкенд, и время в ней системное. Форма внизу тела,
+                под самой секцией «Комментарии», где её и ищут */}
+            {task && (
+              <div className="mt-4 border-t border-zinc-800 pt-3">
+                {commentForm ? (
+                  <ReasonPrompt
+                    label="Комментарий:"
+                    placeholder="проверил локально, замечаний нет"
+                    submitLabel="Добавить"
+                    busy={commentBusy}
+                    onSubmit={addComment}
+                    onCancel={() => { setCommentForm(false); setCommentError(null) }}
+                  />
+                ) : (
+                  <button
+                    onClick={() => setCommentForm(true)}
+                    className="text-[11px] text-zinc-400 transition hover:text-zinc-300">
+                    + комментарий
+                  </button>
+                )}
+                {commentError && (
+                  <div className="mt-1 text-xs text-rose-400">{commentError}</div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>
