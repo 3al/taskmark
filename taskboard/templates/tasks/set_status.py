@@ -20,6 +20,7 @@ Python из Microsoft Store), `python3` (macOS/Linux).
   py tasks/set_status.py --list             # пайплайн статусов проекта (JSON)
   py tasks/set_status.py TASK-004 --targets # куда можно двинуть задачу (JSON)
   py tasks/set_status.py TASK-004 --debt    # чем задача должна этапам (JSON)
+  py tasks/set_status.py run-check -- КОМАНДА АРГУМЕНТЫ
 
 Номер задачи в справочных режимах можно давать и значением флага
 (`--targets TASK-004`) — обе формы работают.
@@ -3613,10 +3614,165 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     return 0
 
 
+def _run_windows_check(command: list[str], env: dict[str, str], timeout: int | None) -> int:
+    """Запустить проверку в своём Windows Job Object вместе с её потомками."""
+    import ctypes
+    import subprocess
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", ctypes.c_ulonglong * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        job_object_extended_limit_information = 9
+        if not kernel.SetInformationJobObject(job, job_object_extended_limit_information,
+                                             ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # Обёртка ждёт сигнала. В момент запуска команды её потомки уже
+        # наследуют Job Object; сторонние процессы туда не попадают.
+        # python.exe из venv на Windows может породить настоящий интерпретатор
+        # до присоединения процесса к Job Object. Запускаем интерпретатор
+        # напрямую и без стартовых модулей проекта.
+        worker = [sys._base_executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
+                  "_check-child", *command]
+        with subprocess.Popen(worker, env=env, stdin=subprocess.PIPE,
+                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as process:
+            try:
+                process_set_quota_and_terminate = 0x0100 | 0x0001
+                handle = kernel.OpenProcess(process_set_quota_and_terminate, False, process.pid)
+                if not handle:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if not kernel.AssignProcessToJobObject(job, handle):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                finally:
+                    kernel.CloseHandle(handle)
+                process.stdin.write(b"1")
+                process.stdin.close()
+                return process.wait(timeout=timeout)
+            finally:
+                kernel.CloseHandle(job)
+                job = None
+    finally:
+        if job:
+            kernel.CloseHandle(job)
+
+
+def _run_check(argv: list[str]) -> int:
+    import signal
+    import subprocess
+    import tempfile
+    import time
+
+    parser = argparse.ArgumentParser(prog="set_status.py run-check",
+                                     description="Выполнить команду проверок проекта.")
+    parser.add_argument("--timeout", type=int, help="Ограничение времени прогона в секундах")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Команда проекта после --")
+    args = parser.parse_args(argv)
+    if args.command[:1] != ["--"] or len(args.command) < 2:
+        parser.error("укажите команду проекта после --")
+    if args.timeout is not None and args.timeout < 1:
+        parser.error("--timeout должен быть положительным")
+
+    cwd = Path.cwd()
+    root = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
+    temp_parent = Path(tempfile.gettempdir()).resolve()
+    if temp_parent.is_relative_to(root):
+        parser.error("укажите системный временный каталог вне рабочей папки проекта")
+
+    command = args.command[1:]
+    try:
+        scratch = tempfile.TemporaryDirectory(prefix="taskmark-check-", dir=temp_parent)
+        try:
+            env = {**os.environ, "TASKMARK_CHECK_DIR": scratch.name, "TMPDIR": scratch.name,
+                   "TEMP": scratch.name, "TMP": scratch.name}
+            if os.name == "nt":
+                return _run_windows_check(command, env, args.timeout)
+            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                  start_new_session=True) as process:
+                try:
+                    return process.wait(timeout=args.timeout)
+                finally:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        finally:
+            # Windows завершает процессы Job Object асинхронно. Их рабочие
+            # каталоги могут быть заняты ещё несколько мгновений.
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    scratch.cleanup()
+                    break
+                except PermissionError:
+                    if os.name != "nt" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+    except subprocess.TimeoutExpired:
+        print("[ERROR] Время проверки истекло.", file=sys.stderr)
+        return 124
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        print(f"[ERROR] Не удалось выполнить проверку: {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> None:
     if sys.argv[1:2] == ["dispatch"]:
         _utf8_console()
         raise SystemExit(_dispatch(sys.argv[2:]))
+    if sys.argv[1:2] == ["run-check"]:
+        _utf8_console()
+        raise SystemExit(_run_check(sys.argv[2:]))
+    if sys.argv[1:2] == ["_check-child"]:
+        import subprocess
+
+        if sys.stdin.buffer.read(1) != b"1":
+            raise SystemExit(1)
+        try:
+            raise SystemExit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL))
+        except OSError as exc:
+            _utf8_console()
+            print(f"[ERROR] Не удалось запустить команду проверки: {exc}", file=sys.stderr)
+            raise SystemExit(1)
     _utf8_console()
     parser = argparse.ArgumentParser(description="Сменить статус задачи (файл + доска)")
     parser.add_argument("task_id", nargs="?", help="Идентификатор задачи (TASK-NNN)")

@@ -57,6 +57,15 @@ class EnvironmentPartsTest(unittest.TestCase):
             "skills": False, "commands": False,
             "rules_agents": False, "rules_claude": False})
 
+    def test_deployed_rules_keep_check_artifacts_and_processes_separate(self) -> None:
+        self._deploy({"codex": True})
+
+        rules = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        for instruction in ("команды проверок проекта", "set_status.py run-check",
+                            "TASKMARK_CHECK_DIR", "Сохраняй файлы пользователя",
+                            "внешние процессы"):
+            self.assertIn(instruction, rules)
+
     # --- Выбор сред спрашивается, а не угадывается ---
 
     def test_without_choice_only_asks_for_it(self) -> None:

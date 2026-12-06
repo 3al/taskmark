@@ -22,6 +22,46 @@ from backend import app as api, config, dispatch, dispatch_codex, dispatch_git, 
 from backend.notes import append_note
 
 
+STATUS_SCRIPT = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
+
+
+@unittest.skipUnless(os.name == "nt", "Процессы удерживают рабочие каталоги на Windows")
+class CheckProcessTest(unittest.TestCase):
+    def test_child_processes_end_with_the_check(self):
+        project_command = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+scratch = Path(os.environ["TASKMARK_CHECK_DIR"])
+child = subprocess.Popen(
+    [sys.executable, "-c", "from pathlib import Path; import time; "
+     "Path('ready').touch(); time.sleep(8)"],
+    cwd=scratch, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 4
+while not (scratch / "ready").exists():
+    if child.poll() is not None or time.monotonic() >= deadline:
+        raise RuntimeError("Вспомогательный процесс не запустился")
+    time.sleep(0.03)
+print(scratch, flush=True)
+if sys.argv[1] == "timeout":
+    time.sleep(8)
+"""
+        for mode, options, expected in (("normal", [], 0), ("timeout", ["--timeout", "4"], 124)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, str(STATUS_SCRIPT), "run-check", *options, "--",
+                     sys.executable, "-c", project_command, mode],
+                    capture_output=True, encoding="utf-8", timeout=15,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertTrue(result.stdout.strip(), result.stderr)
+                self.assertFalse(Path(result.stdout.strip()).exists())
+
+
 class CodexFixture:
     def __init__(self):
         self.threads = {}
@@ -135,7 +175,6 @@ class DispatchTest(unittest.TestCase):
         return json.loads(self.run_script("dispatch", *args, source=source))
 
     def run_script(self, *args, source="sender"):
-        script = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
         stdout = StringIO()
 
         def send(request, timeout):
@@ -147,12 +186,12 @@ class DispatchTest(unittest.TestCase):
         with ExitStack() as context:
             context.enter_context(redirect_stdout(stdout))
             context.enter_context(patch.object(sys, "argv",
-                [str(script), *args, "--tasks-dir", str(self.tasks)]))
+                [str(STATUS_SCRIPT), *args, "--tasks-dir", str(self.tasks)]))
             context.enter_context(patch.object(Path, "home", return_value=self.home))
             context.enter_context(patch.dict(os.environ, {"CODEX_SESSION_ID": "", "CODEX_THREAD_ID": source}))
             context.enter_context(patch("urllib.request.urlopen", send))
             try:
-                runpy.run_path(str(script), run_name="__main__")
+                runpy.run_path(str(STATUS_SCRIPT), run_name="__main__")
             except SystemExit as result:
                 self.assertEqual(result.code, 0)
         return stdout.getvalue()
@@ -293,7 +332,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertFalse(cwd.exists())
 
-    def confirmed_workspace(self):
+    def confirmed_workspace(self, check=None):
         session = self.launch()
         workspace = self.command("status", "TASK-042")["workspace"]
         cwd = Path(workspace["cwd"])
@@ -304,6 +343,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         )
         (cwd / "message.txt").write_text("принятая правка\n", encoding="utf-8")
         self.command("prepare", "TASK-042", source=session)
+        if check is not None:
+            check(cwd)
         self.command("checked", "TASK-042", "Проверено", source=session)
         self.command("integrate", "TASK-042", source=session)
         self.command("delivered", "TASK-042", "Доска запущена", source=session)
@@ -313,6 +354,50 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("confirm", "TASK-042", "Проверил в рабочей версии", source="reviewer")
         self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
         return cwd, workspace["branch"]
+
+    @unittest.skipUnless(os.name == "nt", "Штатная приёмка с Git for Windows")
+    def test_project_checks_leave_workspace_ready_for_confirmed_cleanup(self):
+        self.tasks = self.second
+        registry.activate_project("второй")
+        self.task("TASK-042")
+        root = self.tasks.parent
+        (root / ".gitignore").write_text("/tasks/\n/outbox/\n", encoding="utf-8")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "Исключения проекта")
+
+        def check(cwd):
+            # Подготовка и проверка этого проекта используют PowerShell и свой каталог вывода.
+            project_command = (
+                "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                "$base = if ($env:TASKMARK_CHECK_DIR) { $env:TASKMARK_CHECK_DIR } else { $PWD.Path }; "
+                "$output = [IO.Directory]::CreateDirectory((Join-Path $base 'outbox')); "
+                "$asset = Join-Path $output.FullName 'prepared.index'; "
+                "[IO.File]::WriteAllText($asset, (Get-Content 'message.txt' -Raw)); "
+                "if (-not [IO.File]::ReadAllText($asset).Trim()) { exit 7 }; "
+                "Write-Output $output.FullName"
+            )
+            result = subprocess.run(
+                [sys.executable, str(STATUS_SCRIPT), "run-check", "--",
+                 "powershell.exe", "-NoProfile", "-Command", project_command],
+                cwd=cwd, capture_output=True, encoding="utf-8", timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = Path(result.stdout.strip())
+            self.assertEqual(output.name, "outbox")
+            self.assertFalse(output.is_relative_to(cwd))
+            self.assertFalse(output.exists())
+
+        cwd, branch = self.confirmed_workspace(check)
+        accepted = self.git("rev-parse", "dev")
+        self.command("cleanup", "TASK-042", source="reviewer")
+        self.worker.tick()
+
+        self.assertIsNone(self.command("status", "TASK-042")["workspace"]["detail"])
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("rev-parse", "dev"), accepted)
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertTrue((self.tasks / "board.md").is_file())
 
     @unittest.skipUnless(os.name == "nt", "Junction Git for Windows")
     def test_confirmed_cleanup_removes_worktree_with_shared_junction(self):
@@ -350,17 +435,23 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertTrue(self.git("branch", "--list", branch))
             self.assertTrue((self.tasks / "board.md").is_file())
 
-        ignored = cwd / "tasks-backup"
+        ignored = cwd / "outbox" / "user-settings.txt"
         with (self.tasks.parent / ".git/info/exclude").open("a", encoding="utf-8") as file:
-            file.write("/tasks-backup\n")
+            file.write("/outbox/*.txt\n")
+        ignored.parent.mkdir()
         ignored.write_text("локальный файл", encoding="utf-8")
         verify_preserved(ignored, "игнорируемые файлы")
+        detail = self.command("status", "TASK-042")["workspace"]["detail"]
+        self.assertIn("outbox/user-settings.txt", detail)
+        self.assertNotIn("локальный файл", detail)
         ignored.unlink()
+        ignored.parent.rmdir()
 
         untracked = cwd / "local.txt"
         untracked.write_text("локальный файл", encoding="utf-8")
         self.command("cleanup", "TASK-042", source="reviewer")
         verify_preserved(untracked, "правки после приёмки")
+        self.assertIn("local.txt", self.command("status", "TASK-042")["workspace"]["detail"])
         untracked.unlink()
 
         shared = cwd / "tasks"
@@ -393,6 +484,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 self.assertNotIn(str(cwd).replace("\\", "/"), self.git("worktree", "list", "--porcelain"))
                 self.assertTrue(cwd.is_dir())
                 self.assertTrue(self.git("branch", "--list", branch))
+                self.assertIsNone(child.poll())
                 delayed = self.command("status", "TASK-042")["workspace"]
             finally:
                 child.communicate(timeout=10)
