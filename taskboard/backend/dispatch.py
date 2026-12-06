@@ -1072,6 +1072,10 @@ class Worker:
             if phase == "cleaning":
                 try:
                     dispatch_git.cleanup(work)
+                except dispatch_git.CleanupPending as exc:
+                    if work["detail"] == str(exc):
+                        return
+                    self.store.change_workspace(work, detail=str(exc))
                 except (dispatch_git.WorkspaceError, OSError) as exc:
                     self.store.change_workspace(work, phase="integrated", detail=str(exc))
                 else:
