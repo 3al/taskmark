@@ -146,6 +146,14 @@ py tasks/set_status.py TASK-004 --waive verified --reason "почему"
 py tasks/set_status.py TASK-004 --unwaive verified           # снять списание
 ```
 
+Агент может запустить команду проверок проекта с временным каталогом
+`TASKMARK_CHECK_DIR` вне рабочей копии. Прогон завершается по истечении
+`--timeout` в секундах, если задан лимит.
+
+```text
+py tasks/set_status.py run-check --timeout 300 -- КОМАНДА АРГУМЕНТЫ
+```
+
 - Смена статуса правит и `status:`, и `board.md`.
 - Переход, за которым закреплён скилл, без `--via` не выполнится: скрипт назовёт
   скилл (см. [«Скиллы»](05-agentic.md#скиллы)).

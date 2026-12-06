@@ -266,16 +266,24 @@ def cleanup(work: dict) -> None:
             if not _shared_link(shared, tasks_dir):
                 # Очистка могла прерваться после снятия ссылки.
                 _link_tasks(shared, tasks_dir)
-            if snapshot(work) != work["review_tree"]:
-                raise WorkspaceError("Рабочая папка сохранена: в ней есть правки после приёмки.")
+            current_tree = snapshot(work)
+            if current_tree != work["review_tree"]:
+                reason = "Рабочая папка сохранена: в ней есть правки после приёмки."
+                if work["review_tree"]:
+                    changed = git(cwd, "diff-tree", "-r", "--no-renames", "--name-only", "-z",
+                                  work["review_tree"], current_tree).stdout.partition("\0")[0]
+                    reason += f" Например, {changed!r}."
+                raise WorkspaceError(reason)
             status = git(cwd, "status", "--porcelain", "-z", "--no-renames",
-                         "--untracked-files=normal", "--ignored").stdout
+                         "--untracked-files=normal", "--ignored=matching").stdout
             # Git for Windows может показать junction на репозиторий карточек
             # даже с исключающим pathspec. Исключаем только проверенную ссылку.
             shared_entries = {f"!! {shared.name}", f"!! {shared.name}/"} if _shared_link(shared, tasks_dir) else set()
             files = [entry for entry in status.split("\0") if entry and entry not in shared_entries]
-            if any(entry.startswith("!!") for entry in files):
-                raise WorkspaceError("Рабочая папка сохранена: в ней есть локальные игнорируемые файлы.")
+            ignored = next((entry[3:] for entry in files if entry.startswith("!! ")), None)
+            if ignored is not None:
+                raise WorkspaceError(f"Рабочая папка сохранена: в ней есть локальные игнорируемые файлы, "
+                                     f"например {ignored!r}.")
             if files:
                 accepted = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: принятый снимок")
                 git(cwd, "reset", "--soft", accepted)
@@ -316,8 +324,10 @@ def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path) -> None:
     # Без регистрации нельзя сверить файлы с Git. Убираем только пустой
     # каталог и, если она осталась, штатную ссылку, без рекурсивного удаления.
     try:
-        if any(entry != shared for entry in cwd.iterdir()):
-            raise WorkspaceError("В оставшейся рабочей папке обнаружены посторонние файлы или папки.")
+        local = next((entry.name for entry in cwd.iterdir() if entry != shared), None)
+        if local is not None:
+            raise WorkspaceError(f"В оставшейся рабочей папке обнаружены посторонние файлы или папки, "
+                                 f"например {local!r}.")
         if _shared_link(shared, tasks_dir):
             _unlink_tasks(shared)
         cwd.rmdir()
