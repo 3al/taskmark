@@ -20,8 +20,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from backend.notes import (BLOCK_TEXT, BLOCKS_TEXT, BOARD_AUTHOR, PAUSE_TEXT,
-                           RESUME_TEXT, UNBLOCK_TEXT, UNBLOCKS_TEXT, append_note)
+from backend.notes import (BLOCK_TEXT, BLOCKS_TEXT, BOARD_AUTHOR,
+                           DEPENDENCY_AVAILABLE_TEXT, DEPENDENCY_HELD_TEXT,
+                           PAUSE_TEXT, RESUME_TEXT, UNBLOCK_TEXT, UNBLOCKS_TEXT,
+                           append_note)
 # Реэкспорт: правило конца маршрута живёт рядом с пайплайном, но зовут его
 # отсюда — по простою и терминальности вопросы приходят в один модуль
 from backend.statuses import is_terminal  # noqa: F401
@@ -142,13 +144,15 @@ def move_confirmation(tasks_dir: Path, pipeline, task_id: str, target: str) -> d
     return {"confirm": True, "reason": stall_reason(task_id.strip().upper(), state)}
 
 
-def _readiness_stages(pipeline) -> list[str]:
-    """Этапы с первого Ready for Release или Ready to Deploy по маршруту."""
+def _resolved_statuses(pipeline) -> set[str]:
+    """Этапы, на которых обычная зависимость освобождается."""
     stages = pipeline.statuses() if pipeline else []
     route = [stage["key"] for stage in stages if not stage.get("offramp")]
     start = next((index for index, key in enumerate(route)
                   if key in {"ready_for_release", "ready_to_deploy"}), len(route))
-    return route[start:]
+    resolved = set(route[start:])
+    resolved.update(stage["key"] for stage in stages if is_terminal(pipeline, stage["key"]))
+    return resolved
 
 
 def resolve_ids(tasks_dir: Path, ids, pipeline=None) -> list[dict]:
@@ -165,22 +169,25 @@ def resolve_ids(tasks_dir: Path, ids, pipeline=None) -> list[dict]:
     похоронили, и вместе с ним мог отпасть предмет самой ждущей задачи. Держать
     её из-за этого нечему, а сказать об этом надо другими словами.
     """
+    task_ids = parse_ids(ids)
+    if not task_ids:
+        return []
     tasks_dir = Path(tasks_dir)
-    ready_stages = _readiness_stages(pipeline)
+    resolved_statuses = _resolved_statuses(pipeline)
     out: list[dict] = []
-    for task_id in parse_ids(ids):
+    for task_id in task_ids:
         path = find_task_file(tasks_dir, task_id)
         meta = _meta_of(path) if path else {}
         status = meta.get("status", "")
         label = (pipeline.get(status) or {}).get("label", "") if pipeline and status else ""
-        terminal = is_terminal(pipeline, status)
-        ready = status in ready_stages and not terminal
+        resolved = status in resolved_statuses
+        ready = resolved and not is_terminal(pipeline, status)
         offramp = bool((pipeline.get(status) or {}).get("offramp")) if pipeline else False
         out.append({"id": task_id, "title": meta.get("title", ""),
                     "status": status, "label": label or status,
                     "found": path is not None,
-                    "resolved": ready or terminal, "ready": ready,
-                    "cancelled": terminal and offramp})
+                    "resolved": resolved, "ready": ready,
+                    "cancelled": resolved and offramp})
     return out
 
 
@@ -422,6 +429,28 @@ def _all_tasks(tasks_dir: Path) -> dict[str, dict]:
         meta = _meta_of(path)
         out[m.group(1).upper()] = {"path": path, "meta": meta, "stall": stall_of(meta)}
     return out
+
+
+def note_dependency_status_change(tasks_dir: Path, pipeline, task_id: str,
+                                  previous: str, current: str) -> None:
+    """Записать ровно те переходы блокера, от которых задача начала или перестала ждать."""
+    if not previous or previous == current:
+        return
+    resolved_statuses = _resolved_statuses(pipeline)
+    available = current in resolved_statuses
+    if available == (previous in resolved_statuses):
+        return
+    task_id = task_id.strip().upper()
+    template = DEPENDENCY_AVAILABLE_TEXT if available else DEPENDENCY_HELD_TEXT
+    text = template.format(id=task_id, status=pipeline.label_of(current))
+    for info in _all_tasks(tasks_dir).values():
+        state = info["stall"]
+        if (task_id not in state["blocked_by"] or state["paused"]
+                or is_terminal(pipeline, info["meta"].get("status", ""))):
+            continue
+        others = [blocker for blocker in state["blocked_by"] if blocker != task_id]
+        if all(blocker["resolved"] for blocker in resolve_ids(tasks_dir, others, pipeline)):
+            append_note(info["path"], text)
 
 
 def stalled_tasks(tasks_dir: Path, pipeline=None) -> dict:

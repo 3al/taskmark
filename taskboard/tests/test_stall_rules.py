@@ -631,6 +631,53 @@ class DependencyReleaseTest(Project):
         self.assertTrue(self.queue_entry()["stalled"])
         self.assert_start_requires_confirmation()
 
+    def test_dependency_history_follows_status_moves_through_board_and_script(self) -> None:
+        self.configure_release_stages("ready_for_release", "release_notes", "ready_to_deploy")
+        blocker_path = next(self.tasks.glob("TASK-013*.md"))
+        # У старых связей может отсутствовать обратное поле.
+        original = blocker_path.read_text(encoding="utf-8")
+        blocker_path.write_text(original.replace("blocks: TASK-014, TASK-015", "blocks: ~"),
+                                encoding="utf-8")
+
+        def dependency_notes() -> list[str]:
+            return [line for line in self.api.api_task("TASK-014")["body"].splitlines()
+                    if "после перехода TASK-013" in line]
+
+        self.assertTrue(self.move("TASK-013", "ready_for_release")["ok"])
+        released = "доска · задача доступна после перехода TASK-013 в «Ready for Release»"
+        self.assertEqual(1, len(dependency_notes()))
+        self.assertTrue(dependency_notes()[0].endswith(released))
+        self.assertTrue(self.move("TASK-013", "ready_for_release")["ok"])
+        self.assertTrue(self.move("TASK-013", "release_notes")["ok"])
+        self.assertEqual(1, len(dependency_notes()))
+
+        returned = self.run_script("TASK-013", "testing", "--agent", "Тест")
+        self.assertEqual(0, returned.returncode, returned.stdout + returned.stderr)
+        held = "скрипт (Тест) · задача снова заблокирована после перехода TASK-013 в «Testing»"
+        self.assertEqual(2, len(dependency_notes()))
+        self.assertTrue(dependency_notes()[-1].endswith(held))
+
+        deployed = self.run_script("TASK-013", "ready_to_deploy")
+        self.assertEqual(0, deployed.returncode, deployed.stdout + deployed.stderr)
+        self.assertEqual(3, len(dependency_notes()))
+        self.assertTrue(dependency_notes()[-1].endswith(
+            "скрипт · задача доступна после перехода TASK-013 в «Ready to Deploy»"))
+        self.assertEqual("TASK-013", self.meta("TASK-014")["blocked_by"])
+
+    def test_dependency_history_leaves_no_availability_note_while_still_waiting(self) -> None:
+        self.configure_release_stages("ready_for_release")
+        self.make("TASK-016", "Другой блокер", status="testing")
+        set_blocked_by(self.tasks, "TASK-014", ["TASK-013", "TASK-016"])
+        set_paused(self.tasks, "TASK-015", "Ждём публикации")
+
+        self.assertTrue(self.move("TASK-013", "ready_for_release")["ok"])
+        for status in ("testing", "ready_for_release"):
+            result = self.run_script("TASK-013", status)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+        for task_id in ("TASK-014", "TASK-015"):
+            self.assertNotIn("после перехода TASK-013", self.api.api_task(task_id)["body"])
+
 
 class ApiWiringTest(unittest.TestCase):
     """Правило спрашивают все клиенты, а не только доска."""

@@ -818,6 +818,8 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
                      f"{'; '.join(requirement_names(cfg, pipeline, unconfirmed))}",
                      agent=agent or "set_status.py")
 
+    note_dependency_status_change(tasks_dir, pipeline, task_id, from_status, status, agent)
+
     # Задача уходит на проверку — знание записывают здесь, пока жив контекст
     # сессии, в которой его добыли. Точка вычисляется из конфига: это статус,
     # в котором идёт работа (`actions.start`), а событие — уход из него вперёд
@@ -913,6 +915,8 @@ BLOCK_TEXT = "блокировка: ждёт {ids}"
 UNBLOCK_TEXT = "блокировка снята: {ids}"
 BLOCKS_TEXT = "блокирует {id}"
 UNBLOCKS_TEXT = "больше не блокирует {id}"
+DEPENDENCY_AVAILABLE_TEXT = "задача доступна после перехода {id} в «{status}»"
+DEPENDENCY_HELD_TEXT = "задача снова заблокирована после перехода {id} в «{status}»"
 PAUSE_TEXT = "пауза: {reason}"
 RESUME_TEXT = "пауза снята"
 TYPE_TEXT = "тип: {now} (было {was})"
@@ -1658,12 +1662,14 @@ def stall_of(meta: dict) -> dict:
             "paused": paused, "stalled": bool(blocked_by or paused)}
 
 
-def _readiness_stages(pipeline: list[dict]) -> list[str]:
-    """Этапы с первого Ready for Release или Ready to Deploy по маршруту."""
+def _resolved_statuses(pipeline: list[dict]) -> set[str]:
+    """Этапы, на которых обычная зависимость освобождается."""
     route = [stage["key"] for stage in pipeline if not stage.get("offramp")]
     start = next((index for index, key in enumerate(route)
                   if key in {"ready_for_release", "ready_to_deploy"}), len(route))
-    return route[start:]
+    resolved = set(route[start:])
+    resolved.update(stage["key"] for stage in pipeline if is_terminal(pipeline, stage["key"]))
+    return resolved
 
 
 def resolve_ids(tasks_dir: Path, ids, pipeline: list[dict]) -> list[dict]:
@@ -1673,21 +1679,24 @@ def resolve_ids(tasks_dir: Path, ids, pipeline: list[dict]) -> list[dict]:
     держит ли эта задача до сих пор. Ненайденный блокер не выбрасываем —
     помечаем `found: False`.
     """
+    task_ids = parse_ids(ids)
+    if not task_ids:
+        return []
     tasks_dir = Path(tasks_dir)
-    ready_stages = _readiness_stages(pipeline)
+    resolved_statuses = _resolved_statuses(pipeline)
     out: list[dict] = []
-    for task_id in parse_ids(ids):
+    for task_id in task_ids:
         path = find_task_file(tasks_dir, task_id)
         meta = _read_meta(path) if path else {}
         status = meta.get("status", "")
         entry = next((s for s in pipeline if s["key"] == status), {})
-        terminal = is_terminal(pipeline, status)
-        ready = status in ready_stages and not terminal
+        resolved = status in resolved_statuses
+        ready = resolved and not is_terminal(pipeline, status)
         out.append({"id": task_id, "title": meta.get("title", ""),
                     "status": status, "label": entry.get("label", status),
                     "found": path is not None,
-                    "resolved": ready or terminal, "ready": ready,
-                    "cancelled": terminal and bool(entry.get("offramp"))})
+                    "resolved": resolved, "ready": ready,
+                    "cancelled": resolved and bool(entry.get("offramp"))})
     return out
 
 
@@ -1754,6 +1763,35 @@ def note_event(tasks_dir: Path, task_id: str, text: str, agent: str | None = Non
     """
     source = f"{SCRIPT_SOURCE} ({agent})" if _one_line(agent) else SCRIPT_SOURCE
     add_note(tasks_dir, task_id, text, agent=source)
+
+
+def note_dependency_status_change(tasks_dir: Path, pipeline: list[dict], task_id: str,
+                                  previous: str, current: str, agent: str | None) -> None:
+    """Зеркало backend/stall.py: комментарий о смене доступности."""
+    if not previous or previous == current:
+        return
+    resolved_statuses = _resolved_statuses(pipeline)
+    available = current in resolved_statuses
+    if available == (previous in resolved_statuses):
+        return
+    task_id = task_id.strip().upper()
+    template = DEPENDENCY_AVAILABLE_TEXT if available else DEPENDENCY_HELD_TEXT
+    text = template.format(id=task_id, status=_label_of(pipeline, current))
+    for path in sorted(tasks_dir.glob("TASK-*.md")):
+        match = re.match(r"^(TASK-\d+).*\.md$", path.name)
+        if not match:
+            continue
+        try:
+            meta = _read_meta(path)
+        except OSError:
+            continue
+        state = stall_of(meta)
+        if (task_id not in state["blocked_by"] or state["paused"]
+                or is_terminal(pipeline, meta.get("status", ""))):
+            continue
+        others = [blocker for blocker in state["blocked_by"] if blocker != task_id]
+        if all(blocker["resolved"] for blocker in resolve_ids(tasks_dir, others, pipeline)):
+            note_event(tasks_dir, match.group(1), text, agent)
 
 
 def set_blocked_by(tasks_dir: Path, task_id: str, ids, agent: str | None = None) -> dict:
