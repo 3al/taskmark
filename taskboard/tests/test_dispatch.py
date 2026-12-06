@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import runpy
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -291,6 +292,120 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.request_run("cleanup", source="reviewer")
         self.worker.tick()
         self.assertFalse(cwd.exists())
+
+    def confirmed_workspace(self):
+        session = self.launch()
+        workspace = self.command("status", "TASK-042")["workspace"]
+        cwd = Path(workspace["cwd"])
+        self.task("TASK-042", "development")
+        (self.tasks / "board.md").write_text(
+            "## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n\n"
+            "## Testing\n\n_(нет)_\n\n## Done\n\n_(нет)_\n", encoding="utf-8"
+        )
+        (cwd / "message.txt").write_text("принятая правка\n", encoding="utf-8")
+        self.command("prepare", "TASK-042", source=session)
+        self.command("checked", "TASK-042", "Проверено", source=session)
+        self.command("integrate", "TASK-042", source=session)
+        self.command("delivered", "TASK-042", "Доска запущена", source=session)
+        self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.command("confirm", "TASK-042", "Проверил в рабочей версии", source="reviewer")
+        self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
+        return cwd, workspace["branch"]
+
+    @unittest.skipUnless(os.name == "nt", "Junction Git for Windows")
+    def test_confirmed_cleanup_removes_worktree_with_shared_junction(self):
+        cwd, branch = self.confirmed_workspace()
+        # Общие карточки могут находиться в собственном репозитории.
+        self.git("init", cwd=self.tasks)
+        shared = cwd / "tasks"
+        self.assertEqual(shared.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+        self.assertIn("!! tasks/", self.git("status", "--porcelain", "--ignored", cwd=cwd))
+        accepted = self.git("rev-parse", "dev")
+
+        self.command("cleanup", "TASK-042", source="reviewer")
+        self.worker.tick()
+
+        work = self.command("status", "TASK-042")["workspace"]
+        self.assertIsNone(work["detail"])
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("rev-parse", "dev"), accepted)
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertEqual(self.task_status("TASK-042"), "done")
+        self.assertTrue((self.tasks / "board.md").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Junction Git for Windows")
+    def test_confirmed_cleanup_preserves_local_files_and_replaced_junction(self):
+        from _winapi import CreateJunction
+
+        cwd, branch = self.confirmed_workspace()
+        self.command("cleanup", "TASK-042", source="reviewer")
+
+        def verify_preserved(path, detail):
+            dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+            self.assertIn(detail, self.command("status", "TASK-042")["workspace"]["detail"])
+            self.assertEqual(path.read_text(encoding="utf-8"), "локальный файл")
+            self.assertTrue(self.git("branch", "--list", branch))
+            self.assertTrue((self.tasks / "board.md").is_file())
+
+        ignored = cwd / "tasks-backup"
+        with (self.tasks.parent / ".git/info/exclude").open("a", encoding="utf-8") as file:
+            file.write("/tasks-backup\n")
+        ignored.write_text("локальный файл", encoding="utf-8")
+        verify_preserved(ignored, "игнорируемые файлы")
+        ignored.unlink()
+
+        untracked = cwd / "local.txt"
+        untracked.write_text("локальный файл", encoding="utf-8")
+        self.command("cleanup", "TASK-042", source="reviewer")
+        verify_preserved(untracked, "правки после приёмки")
+        untracked.unlink()
+
+        shared = cwd / "tasks"
+        shared.rmdir()
+        shared.mkdir()
+        local = shared / "local.txt"
+        local.write_text("локальный файл", encoding="utf-8")
+        self.command("cleanup", "TASK-042", source="reviewer")
+        verify_preserved(local, "другая папка или ссылка")
+        local.unlink()
+        shared.rmdir()
+
+        other = self.home / "other"
+        other.mkdir()
+        (other / "local.txt").write_text("локальный файл", encoding="utf-8")
+        CreateJunction(str(other), str(shared))
+        self.command("cleanup", "TASK-042", source="reviewer")
+        verify_preserved(shared / "local.txt", "другая папка или ссылка")
+        self.assertEqual(shared.resolve(), other)
+
+    @unittest.skipUnless(os.name == "nt", "Блокировка рабочего каталога на Windows")
+    def test_confirmed_cleanup_resumes_unregistered_directory_after_restart(self):
+        cwd, branch = self.confirmed_workspace()
+        self.command("cleanup", "TASK-042", source="reviewer")
+        # Windows удерживает рабочий каталог до выхода дочернего процесса.
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              cwd=cwd, stdin=subprocess.PIPE) as child:
+            try:
+                self.worker.tick()
+                self.assertNotIn(str(cwd).replace("\\", "/"), self.git("worktree", "list", "--porcelain"))
+                self.assertTrue(cwd.is_dir())
+                self.assertTrue(self.git("branch", "--list", branch))
+                delayed = self.command("status", "TASK-042")["workspace"]
+            finally:
+                child.communicate(timeout=10)
+
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+
+        self.assertEqual(delayed["phase"], "cleaning")
+        self.assertIn("освобождения", delayed["detail"])
+        self.assertIsNone(self.command("status", "TASK-042")["workspace"]["detail"])
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertTrue((self.tasks / "board.md").is_file())
 
     def test_delivery_conflict_is_resolved_by_executor_before_testing(self):
         session = self.launch()

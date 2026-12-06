@@ -23,6 +23,10 @@ class UnsavedWorkspace(WorkspaceError):
     """В зарегистрированной папке есть правки или файлы для разбора."""
 
 
+class CleanupPending(WorkspaceError):
+    """Git снял регистрацию, но рабочий каталог пока занят."""
+
+
 def git(cwd: Path, *args: str, check: bool = True, data: str | None = None,
         index: Path | None = None):
     try:
@@ -248,33 +252,79 @@ def cleanup(work: dict) -> None:
     tasks_dir = Path(work["tasks_dir"])
     cwd = Path(work["cwd"])
     root = tasks_dir.parent
-    if cwd.exists():
-        shared = cwd / tasks_dir.name
-        if (not shared.exists()
-                and registered_worktrees(root).get("refs/heads/" + work["branch"]) == cwd):
-            _link_tasks(shared, tasks_dir)
-        verify(work)
-        if snapshot(work) != work["review_tree"]:
-            raise WorkspaceError("Рабочая папка сохранена: в ней есть правки после приёмки.")
-        files = value(cwd, "status", "--porcelain", "--ignored", "--", ":(exclude,top)" + tasks_dir.name)
-        # Игнорируемые файлы не входили в приёмку.
-        if any(line.startswith("!!") for line in files.splitlines()):
-            raise WorkspaceError("Рабочая папка сохранена: в ней есть локальные игнорируемые файлы.")
-        if files:
-            accepted = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: принятый снимок")
-            git(cwd, "reset", "--soft", accepted)
-            git(cwd, "read-tree", work["review_tree"])
-        _unlink_tasks(shared)
+    ref = "refs/heads/" + work["branch"]
+    if (cwd.parent != root / WORKTREES or cwd.resolve() != cwd
+            or cwd.parent.resolve() != cwd.parent or work["branch"] != "taskmark/" + cwd.name):
+        raise WorkspaceError("Папка или ветка больше не соответствует рабочей копии Taskmark.")
+    candidate = work["integration_commit"]
+    if candidate and git(root, "merge-base", "--is-ancestor", candidate, work["target"], check=False).returncode:
+        raise WorkspaceError("Рабочая папка сохранена: интеграционная ветка не содержит принятый коммит.")
+
+    shared = cwd / tasks_dir.name
+    if _registered_for_cleanup(root, cwd, ref):
+        if cwd.exists():
+            if not _shared_link(shared, tasks_dir):
+                # Очистка могла прерваться после снятия ссылки.
+                _link_tasks(shared, tasks_dir)
+            if snapshot(work) != work["review_tree"]:
+                raise WorkspaceError("Рабочая папка сохранена: в ней есть правки после приёмки.")
+            status = git(cwd, "status", "--porcelain", "-z", "--no-renames",
+                         "--untracked-files=normal", "--ignored").stdout
+            # Git for Windows может показать junction на репозиторий карточек
+            # даже с исключающим pathspec. Исключаем только проверенную ссылку.
+            shared_entries = {f"!! {shared.name}", f"!! {shared.name}/"} if _shared_link(shared, tasks_dir) else set()
+            files = [entry for entry in status.split("\0") if entry and entry not in shared_entries]
+            if any(entry.startswith("!!") for entry in files):
+                raise WorkspaceError("Рабочая папка сохранена: в ней есть локальные игнорируемые файлы.")
+            if files:
+                accepted = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: принятый снимок")
+                git(cwd, "reset", "--soft", accepted)
+                git(cwd, "read-tree", work["review_tree"])
+            if _shared_link(shared, tasks_dir):
+                _unlink_tasks(shared)
         try:
             git(root, "worktree", "remove", str(cwd))
         except WorkspaceError:
-            _link_tasks(shared, tasks_dir)
-            raise
-    ref = "refs/heads/" + work["branch"]
-    if git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0:
-        if value(root, "rev-parse", ref + "^{tree}") != work["review_tree"]:
-            raise WorkspaceError("Ветка задачи сохранена: в ней есть правки после приёмки.")
-        git(root, "branch", "-D", "--", work["branch"])
+            if _registered_for_cleanup(root, cwd, ref):
+                if cwd.exists() and not _shared_link(shared, tasks_dir):
+                    _link_tasks(shared, tasks_dir)
+                raise
+
+    tip = git(root, "rev-parse", "--verify", ref, check=False)
+    if tip.returncode == 0 and value(root, "rev-parse", ref + "^{tree}") != work["review_tree"]:
+        raise WorkspaceError("Ветка задачи сохранена: в ней есть правки после приёмки.")
+    if _registered_for_cleanup(root, cwd, ref):
+        raise WorkspaceError("Временная ветка открыта в рабочей папке.")
+    _remove_unregistered(cwd, shared, tasks_dir)
+    if tip.returncode == 0:
+        git(root, "update-ref", "--no-deref", "-d", ref, tip.stdout.strip())
+
+
+def _registered_for_cleanup(root: Path, cwd: Path, ref: str) -> bool:
+    registered = False
+    for path, branch in _worktree_entries(root):
+        if branch == ref and path != cwd:
+            raise WorkspaceError("Временная ветка открыта в другой рабочей папке.")
+        if path == cwd:
+            if branch != ref:
+                raise WorkspaceError("Ветка или регистрация рабочей папки изменилась.")
+            registered = True
+    return registered
+
+
+def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path) -> None:
+    # Без регистрации нельзя сверить файлы с Git. Убираем только пустой
+    # каталог и, если она осталась, штатную ссылку, без рекурсивного удаления.
+    try:
+        if any(entry != shared for entry in cwd.iterdir()):
+            raise WorkspaceError("В оставшейся рабочей папке обнаружены посторонние файлы или папки.")
+        if _shared_link(shared, tasks_dir):
+            _unlink_tasks(shared)
+        cwd.rmdir()
+    except FileNotFoundError:
+        pass
+    except PermissionError as exc:
+        raise CleanupPending("Очистка ждёт освобождения рабочей папки. Закройте приложение, которое её удерживает.") from exc
 
 
 def _saved_commit(root: Path, commit_id: str) -> bool:
