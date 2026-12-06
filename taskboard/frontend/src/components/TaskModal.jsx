@@ -993,12 +993,10 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
               <div className="mt-2 space-y-1">
                 {stall?.blocked_by_tasks?.map((b) => (
                   <div key={b.id} className="flex items-center gap-2 text-xs">
-                    {/* Блокер дошёл до конца маршрута — держать нечему.
-                        Приглушаем и говорим прямо, но снимает человек:
-                        пометка стоит в этой задаче, а решение за ним */}
+                    {/* Связь с готовым блокером остаётся видна и после разблокировки. */}
                     <span className={`shrink-0 ${b.resolved || stall?.stale
                       ? 'text-zinc-400 grayscale opacity-80' : 'text-rose-400/90'}`}>
-                      ⛔ ждёт
+                      {b.ready ? 'связь' : '⛔ ждёт'}
                     </span>
                     {/* Номер блокера — в цвет маркера на превью: на доске и в
                         карточке это одно и то же, разный цвет читался бы как
@@ -1021,11 +1019,11 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     ) : (
                       <span className="text-rose-400/80 shrink-0">задача не найдена</span>
                     )}
-                    {/* Держать нечему: блокер завершён или сама задача закрыта.
-                        Отдельной строкой вне обрезки — у длинного заголовка
-                        блокера пометку срезало многоточием */}
+                    {/* Подпись вне обрезки длинного заголовка блокера. */}
                     {(b.resolved || stall?.stale) && (
-                      <span className="shrink-0 text-emerald-400/80">— можно снимать</span>
+                      <span className="shrink-0 text-emerald-400/80">
+                        {b.ready ? '— сейчас не блокирует' : '— можно снимать'}
+                      </span>
                     )}
                     <button
                       onClick={() => dropBlocker(b.id)}

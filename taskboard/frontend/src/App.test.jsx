@@ -151,6 +151,42 @@ test('открытый вопрос появляется на превью и и
   expect(boardArea().queryByText('Есть вопрос')).toBeNull()
 })
 
+test('метки блокировки и паузы обновляются на открытой доске', async () => {
+  let stall = { stalled: true, blocked_by: ['TASK-013', 'TASK-016'] }
+  const changed = mockNetwork({
+    active: project,
+    boardResponse: {
+      ok: true,
+      json: async () => ({
+        columns: [{ title: 'To Do', status: 'todo', groups: [{
+          tasks: [{ id: 'TASK-014', title: 'Зависимая', ...stall }],
+        }] }],
+      }),
+    },
+  })
+  await act(async () => { render(<App />) })
+  expect(boardArea().getByTitle('Ждёт: TASK-013, TASK-016')).toBeTruthy()
+
+  stall = { stalled: true, blocked_by: ['TASK-016'] }
+  await act(async () => changed())
+  expect(boardArea().queryByTitle('Ждёт: TASK-013, TASK-016')).toBeNull()
+  expect(boardArea().getByTitle('Ждёт: TASK-016')).toBeTruthy()
+
+  stall = { stalled: true, paused: 'Ждём публикации' }
+  await act(async () => changed())
+  expect(boardArea().queryByTitle('Ждёт: TASK-016')).toBeNull()
+  expect(boardArea().getByTitle('Пауза: Ждём публикации')).toBeTruthy()
+
+  stall = {}
+  await act(async () => changed())
+  expect(boardArea().queryByTitle('Пауза: Ждём публикации')).toBeNull()
+  expect(boardArea().getByText('Зависимая')).toBeTruthy()
+
+  stall = { stalled: true, blocked_by: ['TASK-013'] }
+  await act(async () => changed())
+  expect(boardArea().getByTitle('Ждёт: TASK-013')).toBeTruthy()
+})
+
 test('метка выполнения поручения обновляется на превью без перезагрузки', async () => {
   let running = false
   const changed = mockNetwork({

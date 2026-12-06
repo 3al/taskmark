@@ -115,8 +115,8 @@ def can_stall(pipeline, status: str) -> dict:
 def stall_reason(task_id: str, state: dict) -> str:
     """Человеческое «чего ждёт задача» — для вопросов и отказов."""
     parts = []
-    if state.get("blocked_by"):
-        parts.append(f"ждёт {', '.join(state['blocked_by'])}")
+    if state["active_blockers"]:
+        parts.append(f"ждёт {', '.join(state['active_blockers'])}")
     if state.get("paused"):
         parts.append(f"на паузе: {state['paused']}")
     return f"{task_id} " + " и ".join(parts) if parts else ""
@@ -130,13 +130,25 @@ def move_confirmation(tasks_dir: Path, pipeline, task_id: str, target: str) -> d
     релиза законно (две задачи проверяются только вместе), назад по маршруту —
     тем более, а в терминальном простой снимается сам.
     """
-    state = task_stall(tasks_dir, task_id)
-    if not state or not state["stalled"]:
-        return {"confirm": False, "reason": ""}
     actions = pipeline.actions() if pipeline else {}
     if target not in (actions.get("start"), actions.get("return")):
         return {"confirm": False, "reason": ""}
+    state = task_stall(tasks_dir, task_id)
+    if not state or not state["stalled"]:
+        return {"confirm": False, "reason": ""}
+    state = _effective_stall(tasks_dir, state, pipeline)
+    if not state["stalled"]:
+        return {"confirm": False, "reason": ""}
     return {"confirm": True, "reason": stall_reason(task_id.strip().upper(), state)}
+
+
+def _readiness_stages(pipeline) -> list[str]:
+    """Этапы с первого Ready for Release или Ready to Deploy по маршруту."""
+    stages = pipeline.statuses() if pipeline else []
+    route = [stage["key"] for stage in stages if not stage.get("offramp")]
+    start = next((index for index, key in enumerate(route)
+                  if key in {"ready_for_release", "ready_to_deploy"}), len(route))
+    return route[start:]
 
 
 def resolve_ids(tasks_dir: Path, ids, pipeline=None) -> list[dict]:
@@ -146,39 +158,30 @@ def resolve_ids(tasks_dir: Path, ids, pipeline=None) -> list[dict]:
     Ненайденную задачу не выбрасываем — помечаем `found: False`, иначе ссылка
     на несуществующее просто исчезнет из интерфейса.
 
-    `resolved` — блокер сам дошёл до конца маршрута и больше не держит. Снимать
-    пометку автоматически не станем: она стоит в чужом файле, и правка по
-    касательной («двинули A — молча изменили B») удивляет сильнее, чем помощь.
+    `ready` — блокер готов к выпуску или выкатке, `resolved` включает также
+    конец маршрута. Связь сохраняется и при возврате блокера может снова держать.
 
     `cancelled` — тот же конец маршрута, но другого смысла: блокер не сделали, а
     похоронили, и вместе с ним мог отпасть предмет самой ждущей задачи. Держать
     её из-за этого нечему, а сказать об этом надо другими словами.
     """
     tasks_dir = Path(tasks_dir)
+    ready_stages = _readiness_stages(pipeline)
     out: list[dict] = []
     for task_id in parse_ids(ids):
         path = find_task_file(tasks_dir, task_id)
         meta = _meta_of(path) if path else {}
         status = meta.get("status", "")
         label = (pipeline.get(status) or {}).get("label", "") if pipeline and status else ""
-        resolved = bool(path) and is_terminal(pipeline, status)
+        terminal = is_terminal(pipeline, status)
+        ready = status in ready_stages and not terminal
         offramp = bool((pipeline.get(status) or {}).get("offramp")) if pipeline else False
         out.append({"id": task_id, "title": meta.get("title", ""),
                     "status": status, "label": label or status,
                     "found": path is not None,
-                    "resolved": resolved,
-                    "cancelled": resolved and offramp})
+                    "resolved": ready or terminal, "ready": ready,
+                    "cancelled": terminal and offramp})
     return out
-
-
-def is_stale(blockers: list[dict], paused: str = "") -> bool:
-    """Держать нечему: пометка есть, а все блокеры дошли до конца маршрута.
-
-    Пауза этого не касается — она ждёт обстоятельства, а не задачу: пока она
-    стоит, задача стоит вместе с ней. Ненайденный блокер тоже держит: битая
-    ссылка — предупреждение валидатора, а не разрешение работать.
-    """
-    return bool(blockers) and all(b["resolved"] for b in blockers) and not paused
 
 
 def stale_reason(blockers: list[dict], unblock_hint: str = "--unblock") -> str:
@@ -187,11 +190,10 @@ def stale_reason(blockers: list[dict], unblock_hint: str = "--unblock") -> str:
     Выполненный блокер и отменённый разводятся текстом: первый снимает вопрос,
     второй его задаёт — предмет ждущей задачи мог отпасть вместе с ним.
     """
-    done = [b["id"] for b in blockers if b["resolved"] and not b["cancelled"]]
+    ready = [f'{b["id"]} на этапе «{b["label"]}»' for b in blockers if b["ready"]]
+    done = [b["id"] for b in blockers if b["resolved"] and not (b["ready"] or b["cancelled"])]
     cancelled = [b["id"] for b in blockers if b["cancelled"]]
-    if not done and not cancelled:
-        return ""
-    parts = []
+    parts = ready.copy()
     if done:
         parts.append(f"{', '.join(done)} "
                      f"{'завершены' if len(done) > 1 else 'завершена'}")
@@ -199,23 +201,31 @@ def stale_reason(blockers: list[dict], unblock_hint: str = "--unblock") -> str:
         parts.append(f"{', '.join(cancelled)} "
                      f"{'отменены' if len(cancelled) > 1 else 'отменена'}, "
                      f"проверьте, не отпал ли вместе с ней предмет задачи")
+    if ready or not parts:
+        return " и ".join(parts)
     ids = " ".join(b["id"] for b in blockers)
     return f"{' и '.join(parts)} — снять пометку: {unblock_hint} {ids}"
 
 
+def _effective_stall(tasks_dir: Path, state: dict, pipeline) -> dict:
+    blockers = resolve_ids(tasks_dir, state["blocked_by"], pipeline)
+    active = [b["id"] for b in blockers if not b["resolved"]]
+    stalled = bool(active or state["paused"])
+    stale = bool(blockers) and not stalled
+    return {**state, "blocked_by_tasks": blockers, "active_blockers": active,
+            "stalled": stalled, "stale": stale,
+            "stale_reason": stale_reason(blockers) if stale else ""}
+
+
 def stall_details(tasks_dir: Path, meta: dict, pipeline=None) -> dict:
     """Состояние простоя с развёрнутыми ссылками — для открытой карточки."""
-    state = stall_of(meta)
-    state["blocked_by_tasks"] = resolve_ids(tasks_dir, state["blocked_by"], pipeline)
+    stored = stall_of(meta)
+    state = _effective_stall(tasks_dir, stored, pipeline)
+    # В открытой задаче stalled обозначает наличие пометки, stale — её неактуальность.
+    state["stalled"] = stored["stalled"]
     state["blocks_tasks"] = resolve_ids(tasks_dir, state["blocks"], pipeline)
-    # Пометка стоит, а держать её нечему — интерфейс приглушает маркер и
-    # предлагает снять. Две причины: все блокеры дошли до конца маршрута или
-    # сама задача завершена (у закрытой работы «ждёт» смысла не имеет)
-    blocked = state["blocked_by_tasks"]
-    all_resolved = is_stale(blocked, state["paused"])
-    state["stale"] = bool(state["stalled"]) and (
-        all_resolved or is_terminal(pipeline, meta.get("status", "")))
-    state["stale_reason"] = stale_reason(blocked) if all_resolved else ""
+    if state["stalled"] and is_terminal(pipeline, meta.get("status", "")):
+        state["stale"] = True
     return state
 
 
@@ -428,18 +438,17 @@ def stalled_tasks(tasks_dir: Path, pipeline=None) -> dict:
         state = info["stall"]
         if not state["stalled"]:
             continue
-        blockers = resolve_ids(tasks_dir, state["blocked_by"], pipeline)
-        stale = is_stale(blockers, state["paused"])
+        state = _effective_stall(tasks_dir, state, pipeline)
         tasks.append({
             "id": task_id,
             "title": info["meta"].get("title", ""),
             "status": info["meta"].get("status", ""),
             "file": info["path"].name,
             "blocked_by": state["blocked_by"],
-            "blocked_by_tasks": blockers,
+            "blocked_by_tasks": state["blocked_by_tasks"],
             "paused": state["paused"],
-            "stale": stale,
-            "stale_reason": stale_reason(blockers) if stale else "",
+            "stale": state["stale"],
+            "stale_reason": state["stale_reason"],
         })
     return {"total": len(tasks), "tasks": tasks}
 
@@ -578,24 +587,16 @@ def annotate_stall(tasks_dir: Path, board: dict, pipeline=None) -> dict:
                 state = stall_of(meta)
                 if not state["stalled"]:
                     continue
-                task["stalled"] = True
-                # Держать пометку нечему: задача сама завершена или все её
-                # блокеры дошли до конца маршрута. Маркер приглушается, но
-                # остаётся — снимает человек
-                if pipeline is not None:
-                    stale = is_terminal(pipeline, meta.get("status", ""))
-                    if not stale and state["blocked_by"] and not state["paused"]:
-                        stale = all(is_terminal(pipeline, _status_of(tasks_dir, b))
-                                    for b in state["blocked_by"])
-                    if stale:
-                        task["stall_stale"] = True
-                if state["blocked_by"]:
-                    task["blocked_by"] = state["blocked_by"]
+                if is_terminal(pipeline, meta.get("status", "")):
+                    task["stall_stale"] = True
+                    blockers = state["blocked_by"]
+                else:
+                    state = _effective_stall(tasks_dir, state, pipeline)
+                    blockers = state["active_blockers"]
+                    if state["stalled"]:
+                        task["stalled"] = True
+                if blockers:
+                    task["blocked_by"] = blockers
                 if state["paused"]:
                     task["paused"] = state["paused"]
     return board
-
-
-def _status_of(tasks_dir: Path, task_id: str) -> str:
-    path = find_task_file(Path(tasks_dir), task_id)
-    return _meta_of(path).get("status", "") if path else ""

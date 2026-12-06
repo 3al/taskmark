@@ -63,6 +63,20 @@ afterEach(() => {
 
 const open = () => render(<TaskModal taskId="TASK-001" project="p" onClose={() => {}} />)
 
+test('сохранённая связь с готовым блокером видна в карточке', async () => {
+  const stall = { blocked_by_tasks: [{
+    id: 'TASK-002', found: true, title: 'Готовый блокер', resolved: true, ready: true,
+  }] }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), stall }),
+  }))
+
+  open()
+
+  expect(await screen.findByText('— сейчас не блокирует')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'TASK-002' })).toBeTruthy()
+})
+
 test('поручение показывает открытый вопрос и копирует команду именно его сессии', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined)
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
