@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -35,7 +36,7 @@ def _with_source(args: tuple[str, ...]) -> list[str]:
 
 
 from backend.config import DEFAULTS  # noqa: E402
-from backend.queue_ops import move_task  # noqa: E402
+from backend.queue_ops import ensure_pipeline_sections, move_task  # noqa: E402
 from backend.scaffold import scaffold_project  # noqa: E402
 from backend.stall import (  # noqa: E402
     blocker_candidates,
@@ -488,6 +489,147 @@ class StaleForAgentTest(Project):
         self.assertTrue(task["stale"])
         self.assertEqual(self.report()["stale_reason"], task["stale_reason"],
                          "скрипт и бэкенд объясняют протухшую пометку по-разному")
+
+
+class DependencyReleaseTest(Project):
+    """Доступность зависимой задачи через ручной перенос и автономный скрипт."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from backend import app as app_module
+
+        self.api = app_module
+        self.cfg = dict(CFG)
+        context = patch.object(self.api, "_ctx", return_value=(self.tasks, self.cfg))
+        context.start()
+        self.addCleanup(context.stop)
+        self.make("TASK-013", "Блокер", status="testing")
+        for task_id in ("TASK-014", "TASK-015"):
+            self.make(task_id, f"Зависимая {task_id}")
+            set_blocked_by(self.tasks, task_id, ["TASK-013"])
+
+    def configure_release_stages(self, *stages: str) -> None:
+        self.cfg["pipeline"] = [*CFG["pipeline"][:-2], *stages, *CFG["pipeline"][-2:]]
+        self.pipeline = load_pipeline(self.cfg)
+        ensure_pipeline_sections(self.tasks / "board.md", self.pipeline)
+        (self.tasks / ".taskboard.json").write_text(
+            json.dumps({"pipeline": self.cfg["pipeline"], "actions": CFG["actions"]}),
+            encoding="utf-8")
+
+    def run_script(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(self.tasks / "set_status.py"), *_with_source(args)],
+            capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+    def card(self) -> dict:
+        return next(card for column in self.api.api_board()["columns"]
+                    for group in column["groups"] for card in group["tasks"]
+                    if card["id"] == "TASK-014")
+
+    def queue_entry(self) -> dict:
+        return next(task for task in json.loads(self.run_script("--queue").stdout)["tasks"]
+                    if task["id"] == "TASK-015")
+
+    def move(self, task_id: str, status: str) -> dict:
+        return self.api.api_move(
+            task_id, self.api.MoveIn(to_section=self.pipeline.section_of(status), position=0))
+
+    def assert_start_requires_confirmation(self) -> None:
+        with self.assertRaises(self.api.HTTPException) as raised:
+            self.move("TASK-014", "development")
+        self.assertEqual("stall_confirm", raised.exception.detail["code"])
+        refused = self.run_script("TASK-015", "development")
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("--force", refused.stdout + refused.stderr)
+
+    def assert_can_start(self) -> None:
+        self.assertFalse(self.card().get("stalled", False))
+        self.assertFalse(self.queue_entry()["stalled"])
+        self.assertTrue(self.move("TASK-014", "development")["ok"])
+        started = self.run_script("TASK-015", "development")
+        self.assertEqual(0, started.returncode, started.stdout + started.stderr)
+        self.assertEqual("development", self.meta("TASK-015")["status"])
+
+    def test_release_stage_hides_marker_and_allows_start_through_release_tail(self) -> None:
+        self.configure_release_stages("ready_for_release", "release_notes", "to_release")
+
+        self.assertEqual(["TASK-013"], self.card()["blocked_by"])
+        self.assert_start_requires_confirmation()
+        for status in ("ready_for_release", "release_notes", "to_release"):
+            with self.subTest(status=status):
+                self.assertTrue(self.move("TASK-013", status)["ok"])
+                self.assertFalse(self.card().get("blocked_by"))
+                self.assertFalse(self.queue_entry()["stalled"])
+                stall = self.api.api_task("TASK-014")["stall"]
+                self.assertEqual(["TASK-013"], stall["blocked_by"])
+                self.assertTrue(stall["blocked_by_tasks"][0]["resolved"])
+                self.assertIn(self.pipeline.label_of(status), self.queue_entry()["stale_reason"])
+        backend_slice = {task["id"]: task for task in self.api.api_stalled()["tasks"]}
+        script_slice = json.loads(self.run_script("--stalled").stdout)["tasks"]
+        report = next(task for task in script_slice if task["id"] == "TASK-015")
+        self.assertTrue(report["stale"])
+        self.assertEqual(backend_slice["TASK-015"]["stale_reason"], report["stale_reason"])
+        self.assert_can_start()
+
+    def test_deploy_stage_releases_on_routes_with_or_without_release_stage(self) -> None:
+        self.configure_release_stages("ready_to_deploy")
+        self.assertTrue(self.move("TASK-013", "ready_to_deploy")["ok"])
+        self.assertFalse(self.card().get("blocked_by"))
+        self.assertFalse(self.queue_entry()["stalled"])
+
+        self.configure_release_stages("ready_to_deploy", "ready_for_release")
+        self.assert_can_start()
+
+    def test_live_second_blocker_keeps_marker_and_stands_in_the_way(self) -> None:
+        self.configure_release_stages("ready_for_release")
+        self.make("TASK-016", "Другой блокер", status="testing")
+        for task_id in ("TASK-014", "TASK-015"):
+            set_blocked_by(self.tasks, task_id, ["TASK-013", "TASK-016"])
+
+        self.move("TASK-013", "ready_for_release")
+
+        self.assertEqual(["TASK-016"], self.card()["blocked_by"])
+        self.assertTrue(self.queue_entry()["stalled"])
+        self.assert_start_requires_confirmation()
+
+    def test_wait_for_publication_holds_until_pause_is_removed(self) -> None:
+        self.configure_release_stages("ready_for_release", "ready_to_deploy")
+        reason = "Ждём публикации релиза с TASK-013"
+        self.api.api_update_task("TASK-014", self.api.TaskUpdateIn(paused=reason))
+        self.assertEqual(0, self.run_script("TASK-015", "--pause", reason).returncode)
+
+        for status in ("ready_for_release", "ready_to_deploy", "done"):
+            with self.subTest(status=status):
+                self.move("TASK-013", status)
+                self.assertEqual(reason, self.card()["paused"])
+                self.assertFalse(self.card().get("blocked_by"))
+                self.assertTrue(self.queue_entry()["stalled"])
+                self.assert_start_requires_confirmation()
+
+        self.api.api_update_task("TASK-014", self.api.TaskUpdateIn(paused=""))
+        self.assertEqual(0, self.run_script("TASK-015", "--resume").returncode)
+        self.assert_can_start()
+
+    def test_route_without_readiness_stages_waits_until_its_terminal_status(self) -> None:
+        self.assertTrue(self.card()["stalled"])
+        self.assertTrue(self.queue_entry()["stalled"])
+        self.assert_start_requires_confirmation()
+
+        self.move("TASK-013", "done")
+
+        self.assert_can_start()
+
+    def test_blocker_moved_back_to_testing_holds_again(self) -> None:
+        self.configure_release_stages("ready_for_release")
+        self.move("TASK-013", "ready_for_release")
+        self.assertFalse(self.card().get("blocked_by"))
+        self.assertFalse(self.queue_entry()["stalled"])
+
+        self.move("TASK-013", "testing")
+
+        self.assertEqual(["TASK-013"], self.card()["blocked_by"])
+        self.assertTrue(self.queue_entry()["stalled"])
+        self.assert_start_requires_confirmation()
 
 
 class ApiWiringTest(unittest.TestCase):
