@@ -48,6 +48,8 @@ UNBLOCK_TEXT = "блокировка снята: {ids}"
 # обязан показывать, что на него кто-то встал
 BLOCKS_TEXT = "блокирует {id}"
 UNBLOCKS_TEXT = "больше не блокирует {id}"
+DEPENDENCY_AVAILABLE_TEXT = "задача доступна после перехода {id} в «{status}»"
+DEPENDENCY_HELD_TEXT = "задача снова заблокирована после перехода {id} в «{status}»"
 PAUSE_TEXT = "пауза: {reason}"
 RESUME_TEXT = "пауза снята"
 TYPE_TEXT = "тип: {now} (было {was})"

@@ -9,7 +9,7 @@ from pathlib import Path
 from backend.board_parser import retail_entry
 from backend.notes import append_note, append_transition
 from backend.requirements import requirement_names, reset_confirmations
-from backend.stall import clear_stall, is_terminal
+from backend.stall import clear_stall, is_terminal, note_dependency_status_change
 from backend.statuses import Pipeline, load_pipeline
 from backend.task_parser import (find_task_file, parse_frontmatter, set_meta_fields,
                                  set_task_status)
@@ -312,7 +312,7 @@ def move_task(
     status = _status_for_section(cfg, to_section)
     result = {"ok": True, "task": task_id, "section": to_section, "status": status}
     if touch_status and status:
-        set_task_status(tasks_dir, task_id, status)
+        status_written = set_task_status(tasks_dir, task_id, status)
         # След перевода — первым: дальше в ту же секцию может лечь строка о
         # снятом подтверждении, и она объясняет уже случившийся переход.
         # Починка доски сюда не попадает (touch_status=False): она двигает
@@ -349,6 +349,8 @@ def move_task(
                 append_note(path, f"возврат в «{to_section}» — снято подтверждение: "
                                   f"{'; '.join(named)}")
                 result["unconfirmed"] = dropped
+        if status_written:
+            note_dependency_status_change(tasks_dir, pipeline, task_id, was_status, status)
 
     return result
 
