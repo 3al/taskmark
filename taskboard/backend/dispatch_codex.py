@@ -112,5 +112,5 @@ class Codex:
     def resume_thread(self, session: str) -> None:
         self._rpc("thread/resume", {"threadId": session})
 
-    def read(self, session: str) -> dict:
-        return self._rpc("thread/read", {"threadId": session, "includeTurns": True})["thread"]
+    def read(self, session: str, *, include_turns: bool = True) -> dict:
+        return self._rpc("thread/read", {"threadId": session, "includeTurns": include_turns})["thread"]

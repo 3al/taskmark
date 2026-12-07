@@ -92,10 +92,11 @@ class CodexFixture:
         else:
             thread["turns"].append({"id": turn_id, "status": status})
 
-    def read(self, session):
+    def read(self, session, *, include_turns=True):
         if session not in self.threads:
             raise dispatch_codex.Unavailable
-        return self.threads[session]
+        thread = self.threads[session]
+        return thread if include_turns else {**thread, "turns": []}
 
 
 class DispatchTest(unittest.TestCase):
@@ -475,6 +476,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
     @unittest.skipUnless(os.name == "nt", "Блокировка рабочего каталога на Windows")
     def test_confirmed_cleanup_resumes_unregistered_directory_after_restart(self):
         cwd, branch = self.confirmed_workspace()
+        session = self.command("status", "TASK-042")["dispatch"]["session_id"]
+        self.codex.threads[session]["status"] = {"type": "notLoaded"}
         self.command("cleanup", "TASK-042", source="reviewer")
         # Windows удерживает рабочий каталог до выхода дочернего процесса.
         with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
@@ -492,12 +495,63 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
 
         self.assertEqual(delayed["phase"], "cleaning")
-        self.assertIn("освобождения", delayed["detail"])
+        self.assertIn("Закройте приложение, которое её удерживает", delayed["detail"])
         self.assertIsNone(self.command("status", "TASK-042")["workspace"]["detail"])
         self.assertFalse(cwd.exists())
         self.assertEqual(self.git("branch", "--list", branch), "")
         self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
         self.assertTrue((self.tasks / "board.md").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Блокировка рабочего каталога на Windows")
+    def test_confirmed_cleanup_waits_for_codex_and_preserves_session_history(self):
+        cwd, branch = self.confirmed_workspace()
+        session = self.command("status", "TASK-042")["dispatch"]["session_id"]
+        self.request_run(text="Возьми TASK-041", task_id="TASK-041")
+        self.worker.tick()
+        another = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.command("cleanup", "TASK-042", source="reviewer")
+        # Имитация помощника Codex на границе ОС. Процесс освободит каталог,
+        # когда внешний клиент закончит работу с сессией.
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              cwd=cwd, stdin=subprocess.PIPE) as helper:
+            try:
+                self.worker.tick()
+                delayed = api.api_task("TASK-042")["workspace"]
+                self.assertEqual(delayed["phase"], "cleaning")
+                self.assertIn("Сессия Codex этой задачи ещё открыта", delayed["detail"])
+                self.assertIsNone(helper.poll())
+                self.assertTrue(cwd.is_dir())
+            finally:
+                helper.communicate(timeout=10)
+        self.codex.threads[session]["status"] = {"type": "notLoaded"}
+        self.worker.tick()
+
+        task = api.api_task("TASK-042")
+        self.assertEqual(task["workspace"]["session_id"], session)
+        self.assertIsNone(task["workspace"]["detail"])
+        self.assertIsNone(task["dispatch"])
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertEqual(self.request_run("status", task_id="TASK-041")["dispatch"], another)
+        self.assertEqual(self.codex.read(another["session_id"])["status"]["type"], "active")
+
+    def test_confirmed_cleanup_keeps_workspace_until_a_new_turn_finishes(self):
+        cwd, branch = self.confirmed_workspace()
+        session = self.command("status", "TASK-042")["dispatch"]["session_id"]
+        self.codex.turn(session, "new-turn", "inProgress")
+        self.command("cleanup", "TASK-042", source="reviewer")
+        self.worker.tick()
+
+        delayed = api.api_task("TASK-042")["workspace"]
+        self.assertEqual(delayed["phase"], "cleaning")
+        self.assertIn("завершения хода Codex", delayed["detail"])
+        self.assertTrue((cwd / "message.txt").is_file())
+        self.assertTrue(self.git("branch", "--list", branch))
+        self.codex.turn(session, "new-turn", "completed")
+        self.worker.tick()
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
 
     def test_delivery_conflict_is_resolved_by_executor_before_testing(self):
         session = self.launch()
