@@ -29,6 +29,11 @@ from backend.scaffold import (AGENTIC_TEMPLATES, COMMANDS_TEMPLATES,  # noqa: E4
 # поиск по одному слову утечку бы пропустил
 FEATURE_WORDS = {
     "vault": re.compile(r"волт|vault|внешн\w+\s+памят|таксоном", re.IGNORECASE),
+    "autonomy_enabled": re.compile(
+        r"\bdispatch\b|диспетчер|фонов\w+\s+поручени|выделенн\w+\s+"
+        r"рабоч\w+\s+(?:копи|папк)|поручени\w*\s+с\s+выделенн|\bautonomy\b",
+        re.IGNORECASE,
+    ),
     # Одного «merge request» мало: та же вещь пишется как «MR», «merge/pull
     # request», а способ её прочитать — как MCP или `glab`
     "review_sources": re.compile(r"\bMR\b|merge request|merge/pull request"
