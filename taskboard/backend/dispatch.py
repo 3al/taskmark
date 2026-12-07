@@ -65,6 +65,14 @@ class Store:
                     kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
                     UNIQUE(run_id, kind, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_replies (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                    question_id TEXT NOT NULL, question_version INTEGER NOT NULL,
+                    source TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    UNIQUE(run_id, question_version), UNIQUE(run_id, source, request_id)
+                );
                 CREATE TABLE IF NOT EXISTS dispatch_workspaces (
                     tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE,
                     branch TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
@@ -114,7 +122,77 @@ class Store:
                     WHERE run_id = ? ORDER BY id
                 """, (run["id"],))
                 run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
+                run["replies"] = [dict(reply) for reply in db.execute("""
+                    SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
+                """, (run["id"],))]
             return run
+
+    def accept_reply(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
+                     question_id: str, version: int, source: str, request_id: str, text: str,
+                     refusal: DispatchError | None) -> dict:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
+            """, (str(tasks_dir), task_id, run_id)).fetchone()
+            if not run or run["session_id"] != session_id or run["harness"] != "codex":
+                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+            previous = db.execute("""
+                SELECT * FROM dispatch_replies WHERE run_id = ? AND source = ? AND request_id = ?
+            """, (run_id, source, request_id)).fetchone()
+            if previous:
+                if (previous["question_id"], previous["question_version"], previous["text"]) != (question_id, version, text):
+                    raise DispatchError("Этот идентификатор уже использован для другого ответа.")
+                return dict(previous)
+            if refusal:
+                raise refusal
+            if (run["question_id"] != question_id or run["question_version"] != version
+                    or run["state"] in FINISHED_STATES):
+                raise DispatchError("Открытый вопрос уже изменился или закрыт.")
+            existing = db.execute("""
+                SELECT * FROM dispatch_replies WHERE run_id = ? AND question_version = ?
+            """, (run_id, version)).fetchone()
+            if existing:
+                return dict(existing)
+            reply = {"id": uuid4().hex, "run_id": run_id, "question_id": question_id,
+                     "question_version": version, "source": source, "request_id": request_id,
+                     "text": text, "state": "queued"}
+            db.execute("""
+                INSERT INTO dispatch_replies
+                    (id, run_id, question_id, question_version, source, request_id, text)
+                VALUES (:id, :run_id, :question_id, :question_version, :source, :request_id, :text)
+            """, reply)
+            return reply
+
+    def pending_replies(self, run_id: int) -> list[dict]:
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT * FROM dispatch_replies WHERE run_id = ? AND state IN ('queued', 'verifying')
+            """, (run_id,))]
+
+    def claim_reply(self, reply: dict) -> bool:
+        # После этого состояния выполняется максимум одна отправка, даже при
+        # падении процесса между записью и запросом к Codex.
+        with self.connection() as db:
+            return bool(db.execute(f"""
+                UPDATE dispatch_replies SET state = 'verifying'
+                WHERE id = :id AND state = 'queued' AND EXISTS (
+                    SELECT 1 FROM dispatch_runs WHERE id = :run_id AND NOT ({FINISHED})
+                    AND question_id = :question_id AND question_version = :question_version
+                )
+            """, reply).rowcount)
+
+    def set_reply_state(self, reply: dict, state: str) -> bool:
+        with self.connection() as db:
+            return bool(db.execute("""
+                UPDATE dispatch_replies SET state = ? WHERE id = ? AND state = 'verifying'
+            """, (state, reply["id"])).rowcount)
+
+    @staticmethod
+    def _expire_queued_replies(db, run_id: int) -> None:
+        db.execute("""
+            UPDATE dispatch_replies SET state = 'superseded' WHERE run_id = ? AND state = 'queued'
+        """, (run_id,))
 
     def active(self) -> list[dict]:
         if not self.path.is_file():
@@ -334,6 +412,7 @@ class Store:
                 return
             question_id = run["question_id"] or uuid4().hex
             version = self._event(db, run_id, "question", text, question_id, request_id or None)
+            self._expire_queued_replies(db, run_id)
             db.execute("""
                 UPDATE dispatch_runs SET question = ?, question_id = ?, question_version = ?
                 WHERE id = ?
@@ -346,6 +425,7 @@ class Store:
                 WHERE id = ? AND NOT ({FINISHED})
             """, (detail, run_id))
             if item.rowcount:
+                self._expire_queued_replies(db, run_id)
                 self._event(db, run_id, "blocked", detail)
 
     def worker_ready(self, run_id: int) -> bool:
@@ -369,6 +449,7 @@ class Store:
             """, (state, detail, run_id))
             if not item.rowcount:
                 return False
+            self._expire_queued_replies(db, run_id)
             self._event(db, run_id, state, detail)
             return True
 
@@ -380,6 +461,7 @@ class Store:
             """, (run_id, question_id, question_version))
             if not item.rowcount:
                 raise DispatchError("Открытый вопрос уже изменился.")
+            self._expire_queued_replies(db, run_id)
 
 
 store = Store(config.GLOBAL_DIR / "dispatch.sqlite3")
@@ -408,7 +490,7 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     if run is None:
         return {"dispatch": None, "workspace": work}
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
-        "request", "context", "constraints", "events",
+        "request", "context", "constraints", "events", "replies",
     )}}}
 
 
@@ -433,8 +515,25 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
                   pipeline: Pipeline | None = None) -> dict | None:
     try:
-        run = snapshot(store.find(tasks_dir.resolve(), task_id))
+        record = store.find(tasks_dir.resolve(), task_id, with_events=True)
+        run = snapshot(record)
         if not run or run["state"] != "ready":
+            if run and run["state"] not in FINISHED_STATES:
+                # Версия вопроса также задаёт место пары реплик в диалоге.
+                replies = {reply["question_version"]: reply for reply in record["replies"]}
+                dialogue = []
+                for event in record["events"]:
+                    if event["kind"] == "question":
+                        version = event["id"]
+                        dialogue.append({"kind": "question", "id": version, "text": event["text"]})
+                        if version in replies:
+                            reply = replies[version]
+                            dialogue.append({"kind": "reply", **{key: reply[key] for key in
+                                             ("id", "text", "state", "question_version")}})
+                # В старых базах открытый вопрос мог предшествовать журналу.
+                if run["question"] and not any(entry["id"] == run["question_version"] for entry in dialogue):
+                    dialogue.append({"kind": "question", "id": run["question_version"], "text": run["question"]})
+                run["dialogue"] = dialogue
             return run
         if task_status is None:
             task = parse_task(tasks_dir, task_id)
@@ -443,6 +542,29 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         return run if task_status == _review_status(pipeline) else None
     except (OSError, sqlite3.Error):
         return None
+
+
+def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: str,
+               question_id: str, version: int | None, source: str, request_id: str, text: str) -> dict:
+    if not (run_id and session_id and question_id and version):
+        raise DispatchError("Укажите поручение, сессию и актуальную версию вопроса.", 400)
+    if not (request_id.strip() and text.strip()) or source not in {"board", "lead", "telegram"}:
+        raise DispatchError("Укажите текст, источник и идентификатор запроса.", 400)
+    refusal = None
+    task = parse_task(tasks_dir, task_id)
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
+        refusal = DispatchError("Поручение закрыто или приостановлено.")
+    elif source == "board" and not enabled(tasks_dir):
+        refusal = DispatchError("Автономный режим Codex выключен.", 403)
+    reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
+                               source, request_id, text.strip(), refusal)
+    try:
+        process.ensure()
+    except OSError:
+        # Запись уже принята. Диспетчер доставит её, когда снова запустится.
+        pass
+    return {"reply": reply}
 
 
 def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
@@ -981,6 +1103,7 @@ class Worker:
         if not cwd or Path(cwd).resolve() not in valid:
             self._update_state(run, "reconcile", detail="Рабочая папка сессии изменилась.")
             return
+        self._deliver_replies(run, thread)
         turns = thread.get("turns") or []
         if not turns:
             self._update_state(run, "reconcile", detail="Сверяем запуск с сессией Codex.")
@@ -1021,6 +1144,37 @@ class Worker:
                 self.on_change()
         else:
             self._update_state(run, "idle", turn_id=turn["id"], detail=detail)
+
+    def _deliver_replies(self, run: dict, thread: dict) -> None:
+        for reply in self.store.pending_replies(run["id"]):
+            message = dispatch_codex.reply_input(reply)
+            if reply["state"] == "verifying":
+                if dispatch_codex.has_user_input(thread, message):
+                    if self.store.set_reply_state(reply, "delivered") and self.on_change is not None:
+                        self.on_change()
+                continue
+            status = (thread.get("status") or {}).get("type")
+            tasks_dir = Path(run["tasks_dir"])
+            task = parse_task(tasks_dir, run["task_id"])
+            pipeline = load_pipeline(config.load_project_config(tasks_dir))
+            if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
+                continue
+            if status == "notLoaded":
+                try:
+                    self.codex.resume_thread(run["session_id"])
+                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                    pass
+                continue
+            if status != "idle" or not self.store.claim_reply(reply):
+                continue
+            try:
+                self.codex.start_turn(run["session_id"], message)
+            except dispatch_codex.Rejected:
+                self.store.set_reply_state(reply, "failed")
+            except dispatch_codex.Unavailable:
+                pass  # Исход неизвестен. Сверяем запись, не отправляя второй раз.
+            if self.on_change is not None:
+                self.on_change()
 
     def _finish_stopped(self, run: dict, meta: dict, pipeline: Pipeline, outcome: str) -> bool:
         run_id = run["id"]

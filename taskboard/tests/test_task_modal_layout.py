@@ -114,7 +114,8 @@ class TaskIdIsCopyableTest(unittest.TestCase):
         self.button = (SRC / "components" / "CopyButton.jsx").read_text(encoding="utf-8")
 
     def test_id_has_its_own_copy_button(self) -> None:
-        m = re.search(r"\{taskId\}(.{0,400})", self.src, re.S)
+        # Номер в шапке — текст JSX, а taskId также передаётся дочерним блокам.
+        m = re.search(r"^\s*\{taskId\}(.{0,400})", self.src, re.M | re.S)
         self.assertIsNotNone(m, "номер задачи в шапке не найден")
 
         self.assertIn("CopyButton", m.group(1) if m else "",

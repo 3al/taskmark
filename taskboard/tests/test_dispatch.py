@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack, redirect_stdout
 from io import BytesIO, StringIO
 import json
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -80,6 +82,9 @@ class CodexFixture:
         turn_id = f"turn-{len(turns) + 1}" if turns else "first"
         if not self.suppress_turn:
             self.turn(session, turn_id, "inProgress")
+            self.threads[session]["turns"][-1]["items"] = [
+                {"type": "userMessage", "content": [{"type": "text", "text": prompt}]},
+            ]
         if self.lose_response:
             raise dispatch_codex.Unavailable
         return turn_id
@@ -1000,6 +1005,121 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                          question_version=question_version)
         self.assertIsNone(self.state()["question"])
         self.assertIn("Берём синий", api.api_task("TASK-042")["body"])
+
+    def open_reply_target(self, session, text="Какой цвет?", request_id="q1"):
+        question = self.request_run("question", text, session, request_id=request_id)["dispatch"]
+        return {key: question[key] for key in ("run_id", "session_id", "question_id", "question_version")}
+
+    def send_reply(self, target, request_id="reply-1", text="Берём синий"):
+        body = api.DispatchReplyIn(**target, request_id=request_id, text=text)
+        request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+        return api.api_dispatch_reply("TASK-042", body, request)["reply"]
+
+    def test_addressed_reply_is_persisted_before_delivery_and_only_once(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        with self.assertRaises(HTTPException):
+            self.send_reply({**target, "session_id": "another-session"})
+        registry.activate_project("второй")
+        with self.assertRaises(HTTPException):
+            self.send_reply(target)
+        registry.activate_project("проект")
+
+        accepted = self.send_reply(target)
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertEqual(accepted["state"], "queued")
+        self.assertEqual(accepted["source"], "board")
+        from_lead = self.command(
+            "reply", "TASK-042", "Берём зелёный", "--request-id", "reply-2",
+            "--run-id", str(target["run_id"]), "--executor-session-id", session,
+            "--question-id", target["question_id"], "--question-version", str(target["question_version"]),
+            source="lead-session",
+        )["reply"]
+        self.assertEqual(from_lead, accepted)
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.worker.tick()
+        delivered = self.send_reply(target)
+        self.assertEqual(delivered["id"], accepted["id"])
+        self.assertEqual(delivered["state"], "delivered")
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.request_run("status")["dispatch"]["replies"], [delivered])
+
+    def test_followup_preserves_dialogue_and_refuses_a_late_answer(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        self.send_reply(target)
+        self.worker.tick()
+        self.codex.turn(session, "turn-2", "completed")
+        followup = self.open_reply_target(session, "Какой оттенок?", "q2")
+        with self.assertRaises(HTTPException):
+            self.send_reply(target, request_id="late")
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        with self.assertRaises(HTTPException):
+            self.send_reply(followup, request_id="reply-2", text="Лазурный")
+        self.enable()
+        self.send_reply(followup, request_id="reply-2", text="Лазурный")
+        self.worker.tick()
+        self.worker.tick()
+        dialog = api.api_dispatch_state("TASK-042")["dispatch"]["dialogue"]
+        self.assertEqual([entry["text"] for entry in dialog],
+                         ["Какой цвет?", "Берём синий", "Какой оттенок?", "Лазурный"])
+        self.assertEqual([target for target, _ in self.codex.sent], [session, session, session])
+
+    def test_simultaneous_replies_claim_one_slot_and_resolve_prevents_late_delivery(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        barrier = Barrier(2, timeout=5)
+
+        def board():
+            barrier.wait()
+            return self.send_reply(target)
+
+        def lead():
+            barrier.wait()
+            return self.request_run(
+                "reply", "Берём зелёный", request_id="other-reply", run_id=target["run_id"],
+                executor_session_id=session, question_id=target["question_id"],
+                question_version=target["question_version"],
+            )["reply"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            board_reply, lead_reply = pool.submit(board), pool.submit(lead)
+            self.assertEqual(board_reply.result(), lead_reply.result())
+
+        decision = "В сессии выбрали голубой"
+        append_note(self.task("TASK-042", "development"), decision, "Codex")
+        self.request_run("resolve", decision, session, question_id=target["question_id"],
+                         question_version=target["question_version"])
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertEqual(self.request_run("status")["dispatch"]["replies"][0]["state"], "superseded")
+
+    def test_lost_reply_confirmation_requires_the_addressed_message(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        self.codex.lose_response = self.codex.suppress_turn = True
+        self.send_reply(target)
+        self.worker.tick()
+        self.codex.turn(session, "direct", "completed")
+        self.codex.threads[session]["turns"][-1]["items"] = [
+            {"type": "userMessage", "content": [{"type": "text", "text": "Берём синий"}]},
+        ]
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        restarted.tick()
+        self.assertEqual(self.send_reply(target)["state"], "verifying")
+        self.assertEqual(len(self.codex.sent), 2)
+        self.codex.threads[session]["turns"][-1]["items"].append(
+            {"type": "userMessage", "content": [{"type": "text", "text": self.codex.sent[-1][1]}]},
+        )
+        restarted.tick()
+        self.assertEqual(self.send_reply(target)["state"], "delivered")
+        self.assertEqual(len(self.codex.sent), 2)
 
     def test_lost_start_response_recovers_live_turn_without_resending(self):
         self.codex.lose_response = True

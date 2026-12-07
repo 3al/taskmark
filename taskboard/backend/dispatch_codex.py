@@ -26,6 +26,26 @@ class Rejected(Exception):
     """App Server вернул ошибку на конкретный запрос."""
 
 
+def reply_input(reply: dict) -> str:
+    # У turn/start нет обязательного ID входного сообщения, который можно
+    # сверить после потери подтверждения. Сохраняем ID попытки во входе хода.
+    return (
+        f"Адресный ответ Taskmark на вопрос {reply['question_id']}, версия {reply['question_version']} "
+        f"(попытка {reply['id']}).\n\n"
+        f"{reply['text']}"
+    )
+
+
+def has_user_input(thread: dict, message: str) -> bool:
+    return any(
+        item.get("type") == "userMessage" and any(
+            part.get("type") == "text" and part.get("text") == message for part in item.get("content", [])
+        )
+        for turn in thread.get("turns", [])
+        for item in turn.get("items", [])
+    )
+
+
 def codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 

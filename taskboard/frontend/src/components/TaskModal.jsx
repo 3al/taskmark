@@ -13,6 +13,7 @@ import { useListKeys } from '../listKeys'
 import { taskBody, taskCopyText } from '../taskText'
 import AssigneeField from './AssigneeField'
 import CopyButton from './CopyButton'
+import DispatchDialogue from './DispatchDialogue'
 import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
 import ReasonPrompt from './ReasonPrompt'
@@ -164,11 +165,14 @@ function DispatchSection({ label, heading, status, colors, children }) {
   )
 }
 
-function DispatchStatus({ run, showPath, reviewWorkspace }) {
+function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, autonomyEnabled }) {
   if (!run || run.state === 'paused' || run.state === 'closed') return null
   const canResume = run.harness === 'codex' && run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
+  const hasDialogue = canResume && Boolean(run.dialogue?.length)
+  const canReply = Boolean(autonomyEnabled && hasQuestion && canResume &&
+    run.run_id && run.question_id && run.question_version)
   const isReady = run.state === 'ready'
   const instructions = reviewWorkspace?.detail
   const cwd = reviewWorkspace?.cwd || (showPath ? run.cwd : null)
@@ -180,14 +184,16 @@ function DispatchStatus({ run, showPath, reviewWorkspace }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
-  const heading = hasQuestion ? (canAnswer ? 'Ответьте в Codex' : label) : DISPATCH_LABELS[run.state] || label
+  const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label) : DISPATCH_LABELS[run.state] || label
   const colors = hasQuestion ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
   return (
     <DispatchSection label={label} heading={heading} colors={colors}
                      status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
-      {run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
+      {hasDialogue
+        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} canReply={canReply} />
+        : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
       {isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
       )}
@@ -1244,7 +1250,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
         <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
           <div key={`${project}:${taskId}`} className="mb-4 grid max-w-[44rem] gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
-              reviewWorkspace={reviewWorkspace} />
+              reviewWorkspace={reviewWorkspace} taskId={taskId} project={project}
+              autonomyEnabled={autonomyEnabled ?? task?.dispatch_enabled} />
             {task?.workspace && !reviewWorkspace && (
               <WorkspaceStatus workspace={task.workspace} showSession={showWorkspaceSession} />
             )}
