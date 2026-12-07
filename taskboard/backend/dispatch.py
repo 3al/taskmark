@@ -412,11 +412,22 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     )}}}
 
 
+def _workspace_session(work: dict, run: dict | None) -> str | None:
+    if run and run["harness"] == "codex" and run["cwd"] == work["cwd"]:
+        return run["session_id"]
+    return None
+
+
 def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
     work = store.workspace(tasks_dir, task_id)
     if work is None:
         return None
-    return {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
+    result = {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
+    if work["phase"] in {"cleaning", "integrated"}:
+        session = _workspace_session(work, store.find(tasks_dir, task_id))
+        if session:
+            result["session_id"] = session
+    return result
 
 
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
@@ -1066,21 +1077,47 @@ class Worker:
         if self.on_change is not None:
             self.on_change()
 
+    def _cleanup_codex_status(self, work: dict) -> str | None:
+        session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
+        if not session:
+            return None
+        try:
+            thread = self.codex.read(session, include_turns=False)
+        except (dispatch_codex.Unavailable, dispatch_codex.Rejected):
+            return None
+        cwd = thread.get("cwd")
+        if cwd and Path(cwd).resolve() == Path(work["cwd"]):
+            return (thread.get("status") or {}).get("type")
+        return None
+
+    def _cleanup_accepted(self, work: dict) -> None:
+        # thread/read сохраняет исходную сессию и не подписывается на неё.
+        codex_status = self._cleanup_codex_status(work)
+        if codex_status == "active":
+            phase, detail = "cleaning", "Очистка ждёт завершения хода Codex в исходной сессии."
+        else:
+            try:
+                dispatch_git.cleanup(work)
+            except dispatch_git.CleanupPending as exc:
+                phase, detail = "cleaning", str(exc)
+                if codex_status == "idle":
+                    detail = ("Сессия Codex этой задачи ещё открыта. Если она удерживает рабочую папку, "
+                              "закройте подключение к ней. Очистка продолжится после освобождения папки.")
+            except (dispatch_git.WorkspaceError, OSError) as exc:
+                phase, detail = "integrated", str(exc)
+            else:
+                phase, detail = "integrated", None
+        if (phase, detail) != (work["phase"], work["detail"]):
+            if self.store.change_workspace(work, phase=phase, detail=detail) and self.on_change is not None:
+                self.on_change()
+
     def _integrate(self, work: dict) -> None:
         phase = work["phase"]
+        if phase == "cleaning":
+            self._cleanup_accepted(work)
+            return
         try:
-            if phase == "cleaning":
-                try:
-                    dispatch_git.cleanup(work)
-                except dispatch_git.CleanupPending as exc:
-                    if work["detail"] == str(exc):
-                        return
-                    self.store.change_workspace(work, detail=str(exc))
-                except (dispatch_git.WorkspaceError, OSError) as exc:
-                    self.store.change_workspace(work, phase="integrated", detail=str(exc))
-                else:
-                    self.store.change_workspace(work, phase="integrated", detail=None)
-            elif phase == "applying":
+            if phase == "applying":
                 if not self._on_review(work):
                     # Process can die between advancing Git and recording the commit.
                     root = Path(work["tasks_dir"]).parent

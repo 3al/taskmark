@@ -113,6 +113,29 @@ test('после сдачи в карточке видны проверки и �
 })
 
 test.each([
+  ['готовое поручение скрыто', null],
+  ['поручение закрыто', { state: 'closed', harness: 'codex', session_id: 'accepted-session' }],
+])('после очистки из карточки можно открыть историю сессии (%s)', async (_label, dispatch) => {
+  const cwd = 'D:\\work\\project\\task-folder'
+  const workspace = { phase: 'integrated', detail: null, cwd, session_id: 'accepted-session' }
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, workspace }),
+  }))
+  try {
+    open()
+    const panel = await screen.findByRole('region', { name: 'Рабочая копия задачи' })
+    expect(within(panel).queryByText(cwd)).toBeNull()
+    expect(within(panel).getByText(/из основной папки проекта/)).toBeTruthy()
+    fireEvent.click(within(panel).getByRole('button', { name: 'Скопировать /resume' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/resume accepted-session'))
+  } finally {
+    delete navigator.clipboard
+  }
+})
+
+test.each([
   ['прежний ответ API', 'delivered', true],
   ['ответ API с отдельной инструкцией', 'delivered', false],
   ['проверка подтверждена', 'confirmed', true],

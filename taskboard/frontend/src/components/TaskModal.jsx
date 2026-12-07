@@ -234,14 +234,24 @@ const WORKSPACE_LABELS = {
   discarded: 'Рабочая копия и временная ветка удалены',
 }
 
-function WorkspaceStatus({ workspace }) {
-  const { phase, detail, cwd } = workspace
+function WorkspaceStatus({ workspace, showSession }) {
+  const { phase, detail, cwd, session_id: session } = workspace
   return (
     <DispatchSection label="Рабочая копия задачи" heading={WORKSPACE_LABELS[phase] || 'Рабочая копия задачи'}
                      colors="border-zinc-700">
       {detail && <p className="whitespace-pre-wrap break-words text-zinc-300">{detail}</p>}
       {((phase !== 'integrated' && phase !== 'discarded') || detail) && (
         <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>
+      )}
+      {showSession && session && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <CopyButton text={`/resume ${session}`} title="Скопировать /resume"
+                      label="Скопировать /resume" className="border border-zinc-600" />
+          <span className="text-xs text-zinc-400">
+            Чтобы открыть историю, вставьте команду в Codex, запущенный из основной папки проекта.
+            Если Codex спросит, выберите текущую папку.
+          </span>
+        </div>
       )}
     </DispatchSection>
   )
@@ -582,6 +592,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
   }, [taskId, project])
 
   const trackDispatch = (autonomyEnabled ?? task?.dispatch_enabled) || Boolean(task?.dispatch || task?.workspace)
+  const dispatchRun = task?.dispatch
+  const showWorkspaceSession = !dispatchRun?.session_id || ['paused', 'closed'].includes(dispatchRun.state)
   const reviewWorkspace = task?.dispatch?.state === 'ready' &&
     ['delivered', 'confirmed'].includes(task?.workspace?.phase) ? task.workspace : null
   useEffect(() => {
@@ -1233,7 +1245,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
           <div key={`${project}:${taskId}`} className="mb-4 grid max-w-[44rem] gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
               reviewWorkspace={reviewWorkspace} />
-            {task?.workspace && !reviewWorkspace && <WorkspaceStatus workspace={task.workspace} />}
+            {task?.workspace && !reviewWorkspace && (
+              <WorkspaceStatus workspace={task.workspace} showSession={showWorkspaceSession} />
+            )}
           </div>
           <div className={`md-body ${style.mdTint}`}>
             {error && <div className="text-rose-400">{error}</div>}
