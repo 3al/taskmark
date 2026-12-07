@@ -3560,7 +3560,7 @@ def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
 
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
-    parser.add_argument("operation", choices=("start", "status", "question", "resolve", "checked",
+    parser.add_argument("operation", choices=("start", "status", "question", "resolve", "reply", "checked",
                                               "accept", "reconciled", "recheck", "prepare",
                                               "integrate", "delivered", "confirm", "cleanup", "gate",
                                               "cleanup_report"))
@@ -3569,6 +3569,8 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--question-id", default="")
     parser.add_argument("--question-version", type=int)
     parser.add_argument("--request-id", default="")
+    parser.add_argument("--run-id", type=int, help="запуск, которому адресован ответ")
+    parser.add_argument("--executor-session-id", default="", help="сессия исполнителя, которой адресован ответ")
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
     parser.add_argument("--constraints", default="", help="границы работы исполнителя")
@@ -3588,6 +3590,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     payload = json.dumps({"operation": args.operation, "tasks_dir": str(tasks_dir),
                           "session_id": session, "text": args.text, "question_id": args.question_id,
                           "question_version": args.question_version, "request_id": args.request_id,
+                          "run_id": args.run_id, "executor_session_id": args.executor_session_id,
                           "local": args.local, "context": args.context, "constraints": args.constraints,
                           "allowed_task_id": args.only_task})
     port = load_config(tasks_dir).get("port", 8765)

@@ -98,6 +98,68 @@ test('поручение показывает открытый вопрос и �
   }
 })
 
+test('карточка отправляет ответ в указанную сессию и восстанавливает историю с уточнением', async () => {
+  const firstQuestion = { kind: 'question', id: 11, text: 'Какой цвет используем?' }
+  const followup = { kind: 'question', id: 12, text: 'Какой оттенок?' }
+  let dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local',
+                   question: firstQuestion.text, question_id: 'q1', question_version: 11, dialogue: [firstQuestion] }
+  const sent = []
+  fetch.mockImplementation(async (url, options) => {
+    if (url === '/api/dispatch/TASK-001/reply?project=p') {
+      const request = JSON.parse(options.body)
+      sent.push(request)
+      const reply = { kind: 'reply', id: `a${sent.length}`, question_version: request.question_version,
+                      text: request.text, state: 'verifying' }
+      const delivered = { ...reply, state: 'delivered' }
+      dispatch = sent.length === 1
+        ? { ...dispatch, question: followup.text, question_version: 12,
+            dialogue: [firstQuestion, delivered, followup] }
+        : { ...dispatch, question: null, question_version: null, dialogue: [...dispatch.dialogue, delivered] }
+      return { ok: true, json: async () => ({ reply }) }
+    }
+    return { ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }) }
+  })
+
+  const view = open()
+  expect(await screen.findByText('session-local')).toBeTruthy()
+  const input = screen.getByRole('textbox', { name: 'Ваш ответ' })
+  fireEvent.change(input, { target: { value: 'Синий' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Ответить исполнителю' }))
+  expect(await screen.findByText('Сверяем доставку')).toBeTruthy()
+  expect(sent).toEqual([{ run_id: 7, session_id: 'session-local', question_id: 'q1',
+                          question_version: 11, text: 'Синий', request_id: expect.any(String) }])
+
+  expect(await screen.findByText('Какой оттенок?', {}, { timeout: 3500 })).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: 'Ваш ответ' }).value).toBe('')
+  fireEvent.change(screen.getByRole('textbox', { name: 'Ваш ответ' }), { target: { value: 'Лазурный' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Ответить исполнителю' }))
+  expect(await screen.findByText('Лазурный')).toBeTruthy()
+  expect(sent[1]).toMatchObject({ question_version: 12, session_id: 'session-local', text: 'Лазурный' })
+
+  view.unmount()
+  open()
+  expect(await screen.findByText('Какой оттенок?')).toBeTruthy()
+  expect(screen.getByText('Какой цвет используем?')).toBeTruthy()
+  expect(screen.getByText('Синий')).toBeTruthy()
+  expect(screen.getAllByText('Доставлено')).toHaveLength(2)
+  expect(screen.queryByRole('textbox', { name: 'Ваш ответ' })).toBeNull()
+  expect(screen.getAllByText('Агент')).toHaveLength(2)
+  expect(screen.getAllByText('Вы')).toHaveLength(2)
+})
+
+test('при выключенной автономности вопрос виден без формы ответа', async () => {
+  const dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local',
+                     question: 'Какой цвет используем?', question_id: 'q1', question_version: 11,
+                     dialogue: [{ kind: 'question', id: 11, text: 'Какой цвет используем?' }] }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: false }),
+  }))
+  open()
+  expect(await screen.findByText(dispatch.question)).toBeTruthy()
+  expect(screen.queryByRole('textbox', { name: 'Ваш ответ' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Ответить исполнителю' })).toBeNull()
+})
+
 test('после сдачи в карточке видны проверки и доступна исходная сессия исполнителя', async () => {
   const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local',
                      checks: 'Проверены запуск и восстановление', cwd: 'D:\\work\\project' }

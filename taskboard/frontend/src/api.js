@@ -51,6 +51,12 @@ export const api = {
   board: () => request('/api/board'),
   task: (id) => request(`/api/task/${id}`),
   dispatch: (id, project, signal) => request(`/api/dispatch/${encodeURIComponent(id)}?project=${encodeURIComponent(project || '')}`, { signal }),
+  dispatchReply: (id, project, payload) =>
+    request(`/api/dispatch/${encodeURIComponent(id)}/reply?project=${encodeURIComponent(project || '')}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Taskmark-Dispatch': 'board' },
+      body: JSON.stringify(payload),
+    }),
   brainstorm: (id, project, signal) =>
     request(`/api/brainstorm/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}`,
             { signal }),

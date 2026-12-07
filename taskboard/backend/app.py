@@ -1094,17 +1094,29 @@ def api_task(task_id: str) -> dict:
 class DispatchIn(BaseModel):
     tasks_dir: str
     session_id: str = Field(default="", max_length=128)
-    operation: Literal["start", "status", "question", "resolve", "checked", "accept", "reconciled",
+    operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
                        "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
                        "cleanup_report"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
     question_version: int | None = Field(default=None, gt=0)
     request_id: str = Field(default="", max_length=128)
+    run_id: int | None = Field(default=None, gt=0)
+    executor_session_id: str = Field(default="", max_length=128)
+    reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
+
+
+class DispatchReplyIn(BaseModel):
+    run_id: int = Field(gt=0)
+    session_id: str = Field(min_length=1, max_length=128)
+    question_id: str = Field(min_length=1, max_length=128)
+    question_version: int = Field(gt=0)
+    request_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=4000)
 
 
 @app.get("/api/dispatch/{task_id}")
@@ -1123,6 +1135,23 @@ def api_dispatch_accept(task_id: str, request: Request) -> dict:
     tasks_dir, _ = _ctx()
     try:
         result = dispatch.accept_workspace(tasks_dir, task_id)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    watcher.send("changed")
+    return result
+
+
+@app.post("/api/dispatch/{task_id}/reply")
+def api_dispatch_reply(task_id: str, body: DispatchReplyIn, request: Request) -> dict:
+    """Сохранить адресный ответ из карточки для доставки в сессию Codex."""
+    if request.headers.get("X-Taskmark-Dispatch") != "board":
+        raise HTTPException(403, "Этот ответ отправляется из карточки задачи.")
+    if not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
+        raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
+    tasks_dir, _ = _ctx()
+    try:
+        result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.session_id, body.question_id,
+                                     body.question_version, "board", body.request_id, body.text)
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     watcher.send("changed")
@@ -1151,6 +1180,12 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
+        if body.operation == "reply":
+            result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.executor_session_id,
+                                         body.question_id, body.question_version, body.reply_source,
+                                         body.request_id, body.text)
+            watcher.send("changed")
+            return result
         if body.operation == "gate":
             dispatch.check_handoff(tasks_dir, task_id, body.text)
             return {"ok": True}
