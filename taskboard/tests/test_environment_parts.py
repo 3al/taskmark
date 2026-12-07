@@ -58,6 +58,7 @@ class EnvironmentPartsTest(unittest.TestCase):
             "rules_agents": False, "rules_claude": False})
 
     def test_deployed_rules_keep_check_artifacts_and_processes_separate(self) -> None:
+        self.cfg["autonomy_enabled"] = True
         self._deploy({"codex": True})
 
         rules = (self.root / "AGENTS.md").read_text(encoding="utf-8")

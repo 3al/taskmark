@@ -305,9 +305,12 @@ def _migrate_pipeline(tasks_dir: Path, old: dict, new: dict,
         if _drop_empty_section(board_path, title):
             actions.append(f"Раздел «{title}» удалён из доски")
 
-    # Правила для агентов описывают жизненный цикл — они тоже должны поехать
-    for name in sync_rules(tasks_dir.parent, new):
-        actions.append(f"Секция правил обновлена в {name}")
+    # При изменении маршрута правила следуют за доской. Переключение
+    # возможностей окружения само по себе обрабатывает баннер обновления.
+    if old_pipe.statuses() != new_pipe.statuses() or old_pipe.actions() != new_pipe.actions():
+        rules_cfg = {**new, "autonomy_enabled": old.get("autonomy_enabled")}
+        for name in sync_rules(tasks_dir.parent, rules_cfg):
+            actions.append(f"Секция правил обновлена в {name}")
 
 
 def _move_section_tasks(tasks_dir: Path, board_path: Path, from_section: str,

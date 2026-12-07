@@ -3537,25 +3537,80 @@ def describe(tasks_dir: Path, task_id: str | None = None) -> dict:
                 stopping = [r for r in rest if r.get("mandatory")]
                 if stopping:
                     blocked[target] = stopping
+            if cfg.get("autonomy_enabled") is not True:
+                workspace = _workspace_guidance(Path(tasks_dir), task_id)
+                if workspace:
+                    out["workspace"] = workspace
         out["blocked"] = blocked
     return out
 
 
-def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
+def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
     import sqlite3
     from contextlib import closing
 
     path = Path.home() / ".taskboard" / "dispatch.sqlite3"
     if not path.is_file():
-        return False
+        return None
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            return db.execute("""
-                SELECT 1 FROM dispatch_workspaces WHERE tasks_dir = ? AND task_id = ?
-            """, (str(tasks_dir.resolve()), task_id)).fetchone() is not None
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT cwd, branch, phase FROM dispatch_workspaces
+                WHERE tasks_dir = ? AND task_id = ?
+            """, (str(tasks_dir.resolve()), task_id.upper())).fetchone()
+            return dict(row) if row else None
     except sqlite3.Error as exc:
         # У диспетчера до появления рабочих копий этой таблицы нет.
-        return "no such table" not in str(exc)
+        if "no such table" not in str(exc):
+            raise
+        return None
+
+
+def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
+    import sqlite3
+
+    try:
+        return _read_workspace(tasks_dir, task_id) is not None
+    except sqlite3.Error:
+        # При недоступной базе проверку перехода всё равно выполняет сервер.
+        return True
+
+
+def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
+    """Подсказки для уже выделенной копии после отключения автономности."""
+    import sqlite3
+
+    try:
+        workspace = _read_workspace(tasks_dir, task_id)
+    except sqlite3.Error:
+        return None
+    if not workspace:
+        return None
+
+    phase = workspace["phase"]
+    task_id = task_id.upper()
+    if phase in {"delivered", "confirmed"}:
+        cleanup = (f"После перевода на следующий этап выполните "
+                   f'`py tasks/set_status.py dispatch cleanup {task_id}`.')
+        guidance = cleanup
+        if phase == "delivered":
+            guidance = (
+                "Коммит уже записан при сдаче. После явного подтверждения человека "
+                "в основной папке отметьте подтверждение этапа, если оно настроено, "
+                f'и выполните `py tasks/set_status.py dispatch confirm {task_id} "слова человека"`. '
+                f"{cleanup}"
+            )
+    elif phase in {"working", "preparing", "prepared", "publishing", "published", "ready", "blocked"}:
+        guidance = (
+            "Продолжайте в указанной папке и ветке по инструкциям исходной сессии из карточки. "
+            "Если задача на проверке без подготовленной рабочей версии, верните её через fix-task. "
+            f"При возврате на доработку до интеграции используйте "
+            f"`py tasks/set_status.py dispatch start {task_id} --local`."
+        )
+    else:
+        return None
+    return {**workspace, "guidance": guidance}
 
 
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:

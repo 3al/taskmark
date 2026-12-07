@@ -22,9 +22,16 @@ from fastapi import HTTPException, Request
 
 from backend import app as api, config, dispatch, dispatch_codex, dispatch_git, registry
 from backend.notes import append_note
+from backend.statuses import PRESETS
 
 
 STATUS_SCRIPT = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
+DISPATCH_SKILLS = {
+    "start-task": "Поручение с выделенной папкой",
+    "fix-task": "dispatch start",
+    "handoff-task": "dispatch prepare",
+    "finalize-task": "dispatch confirm",
+}
 
 
 @unittest.skipUnless(os.name == "nt", "Процессы удерживают рабочие каталоги на Windows")
@@ -202,6 +209,80 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(result.code, 0)
         return stdout.getvalue()
 
+    def test_local_environment_preserves_release_and_assignee(self):
+        release = next(preset for preset in PRESETS if preset["name"] == "С релизами")
+        api.api_save_config(api.ConfigIn(updates={
+            "pipeline": release["pipeline"], "actions": release["actions"],
+            "integration_branch": "dev", "assignee_statuses": ["testing"],
+        }))
+        root = self.tasks.parent
+        for harness, rules in (("claude", "CLAUDE.md"), ("codex", "AGENTS.md"),
+                               ("opencode", "AGENTS.md")):
+            with self.subTest(harness=harness):
+                api.api_scaffold(api.ScaffoldIn(harnesses={harness: True}, parts=[
+                    "board", "skills", "rules", "commands",
+                ]))
+                rules_text = (root / rules).read_text(encoding="utf-8")
+                self.assertNotIn("dispatch ", rules_text)
+                self.assertNotIn("выделенной рабочей копии", rules_text)
+                self.assertIn("Состояние обычной задачи", rules_text)
+                self.assertIn("integration_branch", rules_text)
+                for skill, cue in DISPATCH_SKILLS.items():
+                    path = root / f".{harness}" / "skills" / skill / "SKILL.md"
+                    content = path.read_text(encoding="utf-8")
+                    self.assertNotIn(cue, content)
+                    if skill in {"start-task", "fix-task", "finalize-task"}:
+                        self.assertIn("integration_branch", content)
+                    if skill in {"handoff-task", "finalize-task"}:
+                        self.assertIn('--assignee "Имя"', content)
+                if harness == "opencode":
+                    for skill in DISPATCH_SKILLS:
+                        command = root / ".opencode" / "commands" / f"{skill}.md"
+                        self.assertIn(skill, command.read_text(encoding="utf-8"))
+        targets = json.loads(self.run_script("--targets", "TASK-042", source=""))
+        testing = next(stage for stage in targets["pipeline"] if stage["key"] == "testing")
+        self.assertTrue(testing["assignee"])
+        self.assertEqual(targets["integration_branch"], "dev")
+        self.assertNotIn("workspace", targets)
+
+    def test_switching_autonomy_offers_updates_in_both_directions(self):
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(harnesses={"claude": True, "codex": True, "opencode": True}))
+        root = self.tasks.parent
+        rules = ("AGENTS.md", "CLAUDE.md")
+        skills = tuple(f"{prefix}{skill}" for prefix in ("", "codex/") for skill in DISPATCH_SKILLS)
+        expected = {("rules", name) for name in rules} | {("skills", name) for name in skills}
+
+        def banner():
+            return {(item["part"], item["name"]) for item in api.api_agentic_stale()["items"]
+                    if item["part"] in {"rules", "skills"}}
+
+        def task_instructions():
+            files = [root / name for name in rules]
+            files.extend(root / f".{harness}" / "skills" / skill / "SKILL.md"
+                         for harness in ("claude", "codex") for skill in DISPATCH_SKILLS)
+            return [file.read_text(encoding="utf-8") for file in files]
+
+        self.assertEqual(banner(), set())
+        initial = task_instructions()
+        self.assertTrue(all("<!-- autonomy -->" in text for text in initial))
+        self.assertFalse(any("<!-- release -->" in text for text in initial))
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                before = task_instructions()
+                api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": enabled}))
+                report = api.api_board()["report"]
+                codes = {item["code"] for item in report["degraded"]}
+                self.assertTrue({"outdated_rules", "outdated_skills"} <= codes, codes)
+                self.assertEqual(banner(), expected)
+                self.assertEqual(task_instructions(), before)
+                for part, name in sorted(expected):
+                    api.api_agentic_resolve(api.ResolveIn(part=part, name=name, action="template"))
+                for text in task_instructions():
+                    self.assertEqual("<!-- autonomy -->" in text, enabled)
+                self.assertEqual(banner(), set())
+        self.assertEqual(task_instructions(), initial)
+
     def test_project_opt_in_starts_one_worker_and_restarts(self):
         self.assertFalse(api.api_get_config()["autonomy_enabled"])
         dispatch.process.reconcile()
@@ -292,12 +373,20 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
     def test_delivery_checks_current_base_and_keeps_workspace_until_human_confirmation(self):
         session = self.launch()
+        exclude = self.tasks.parent / ".git" / "info" / "exclude"
+        with exclude.open("a", encoding="utf-8") as file:
+            file.write("/AGENTS.md\n/.codex/\n")
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        api.api_scaffold(api.ScaffoldIn(parts=["skills", "rules"]))
         self.task("TASK-042", "development")
         (self.tasks / "board.md").write_text(
             "## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n\n"
             "## Testing\n\n_(нет)_\n\n## Done\n\n_(нет)_\n", encoding="utf-8"
         )
-        cwd = Path(self.state()["cwd"])
+        cwd = Path(self.request_run("status")["workspace"]["cwd"])
+        targets = json.loads(self.run_script("--targets", "TASK-042", source=session))
+        self.assertEqual(targets["workspace"]["cwd"], str(cwd))
         (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
         (self.tasks.parent / "upstream.txt").write_text("из dev\n", encoding="utf-8")
         self.git("add", "upstream.txt")
@@ -307,6 +396,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         with self.assertRaises(HTTPException):
             self.request_run("integrate", source=session)
         self.request_run("checked", "Объединённый результат проверен", source=session)
+        self.assertEqual(self.git("status", "--short", "--untracked-files=all"), "")
         self.request_run("integrate", source=session)
         self.assertEqual(self.git("show", "dev:message.txt"), "правка задачи")
         self.assertEqual(self.task_status("TASK-042"), "development")
@@ -320,21 +410,25 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
-        self.assertEqual(self.state()["state"], "ready")
         status = self.request_run("status")
         report = "Объединённый результат проверен\nБилд в build/imagelib"
-        self.assertEqual(self.state()["checks"], report)
+        self.assertEqual(status["dispatch"]["state"], "ready")
         self.assertEqual(status["dispatch"]["checks"], report)
         self.assertEqual(status["dispatch"]["events"][-1]["text"], report)
         self.assertEqual(status["workspace"]["detail"], "Билд в build/imagelib")
         self.assertTrue(cwd.exists())
         local = self.command("start", "TASK-041", "--local", source="other-chat")
-        self.assertEqual((Path(local["cwd"]) / "message.txt").read_text(encoding="utf-8"), "правка задачи\n")
+        self.assertEqual(local, {"route": "local"})
+        self.assertEqual((self.tasks.parent / "message.txt").read_text(encoding="utf-8"), "правка задачи\n")
         with self.assertRaisesRegex(HTTPException, "подтвердите в чате"):
             self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
-        self.request_run("confirm", "Проверил в билде", source="reviewer")
+        targets = json.loads(self.run_script("--targets", "TASK-042", source="reviewer"))
+        self.assertIn("dispatch confirm TASK-042", targets["workspace"]["guidance"])
+        self.command("confirm", "TASK-042", "Проверил в билде", source="reviewer")
         self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
-        self.request_run("cleanup", source="reviewer")
+        targets = json.loads(self.run_script("--targets", "TASK-042", source="reviewer"))
+        self.assertIn("dispatch cleanup TASK-042", targets["workspace"]["guidance"])
+        self.command("cleanup", "TASK-042", source="reviewer")
         self.worker.tick()
         self.assertFalse(cwd.exists())
 
