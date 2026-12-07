@@ -211,6 +211,8 @@ python3 tasks/set_status.py --assignees
    этого проекта и проверь запуск. Зафиксируй фактическое место и способ
    проверки через `py tasks/set_status.py dispatch delivered TASK-NNN "где и как проверить"`.
    При сбое оставь задачу в работе и сообщи причину.
+5. Сохрани итог для ведущего через
+   `py tasks/set_status.py dispatch result TASK-NNN "что сделано и что осталось проверить"`.
 
 Для этих команд на macOS/Linux используй `python3`, при отсутствии `py`
 на Windows — `python`.

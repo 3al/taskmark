@@ -1080,6 +1080,8 @@ HOOK_REGISTRATIONS = {
          "script": "permission-notify.py", "async": True, "timeout": 5},
         {"event": "UserPromptSubmit", "matcher": "*",
          "script": "permission-notify.py", "async": True, "timeout": 5},
+        {"event": "UserPromptSubmit", "matcher": "*",
+         "script": "dispatch-inbox.py", "timeout": 5},
         {"event": "Stop", "matcher": "*",
          "script": "permission-notify.py", "async": True, "timeout": 5},
         # Таймаут `Interrupt` у Codex не больше трёх секунд: больший он

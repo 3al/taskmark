@@ -106,7 +106,7 @@ class Codex:
             if "method" in message or message.get("id") != request_id:
                 continue
             if "error" in message:
-                raise Rejected(method)
+                raise Rejected(message["error"].get("message") or method)
             return message["result"]
         raise Unavailable
 
@@ -128,6 +128,11 @@ class Codex:
     def start_turn(self, session: str, prompt: str) -> str:
         return self._rpc("turn/start", {"threadId": session,
                           "input": [{"type": "text", "text": prompt}]})["turn"]["id"]
+
+    def send_event(self, session: str, payload: str) -> str:
+        return self._rpc("turn/start", {"threadId": session, "input": [],
+                         "toolOutput": {"namespace": "taskmark", "name": "taskmark_event",
+                                        "output": payload}})["turn"]["id"]
 
     def resume_thread(self, session: str) -> None:
         self._rpc("thread/resume", {"threadId": session})

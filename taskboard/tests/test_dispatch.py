@@ -75,6 +75,7 @@ class CodexFixture:
     def __init__(self):
         self.threads = {}
         self.sent = []
+        self.notifications = []
         self.lose_response = False
         self.suppress_turn = False
 
@@ -109,6 +110,22 @@ class CodexFixture:
             raise dispatch_codex.Unavailable
         thread = self.threads[session]
         return thread if include_turns else {**thread, "turns": []}
+
+    def resume_thread(self, session):
+        self.threads[session]["status"] = {"type": "idle"}
+
+    def send_event(self, session, payload):
+        self.notifications.append((session, payload))
+        turn_id = f"notice-{len(self.notifications)}"
+        self.turn(session, turn_id, "inProgress")
+        self.threads[session]["turns"][-1]["items"] = [
+            {"type": "functionCallOutput", "namespace": "taskmark", "name": "taskmark_event",
+             "output": payload},
+            {"type": "agentMessage", "text": "Я получил событие Taskmark."},
+        ]
+        if self.lose_response:
+            raise dispatch_codex.Unavailable
+        return turn_id
 
 
 class DispatchTest(unittest.TestCase):
@@ -1281,6 +1298,150 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertIsNone(self.state())
         self.assertIsNone(api.api_dispatch_state("TASK-042")["dispatch"])
         self.assertEqual(self.request_run("status")["dispatch"]["state"], "ready")
+
+    def test_lead_delivery_reconciles_lost_confirmation_and_uses_inbox_when_unloaded(self):
+        session = self.launch()
+        self.codex.threads["sender"] = {"cwd": str(self.tasks.parent), "turns": [], "status": {"type": "idle"}}
+        question = self.open_reply_target(session)
+        self.codex.lose_response = True
+        self.worker.tick()
+        self.assertEqual(len(self.codex.notifications), 1)
+        lead, payload = self.codex.notifications[0]
+        self.assertEqual(lead, "sender")
+        self.assertIn(f'"id": {question["question_version"]}', payload)
+        self.assertNotIn("Какой цвет?", json.dumps(self.command("inbox", source="other"), ensure_ascii=False))
+
+        self.codex.lose_response = False
+        self.codex.turn("sender", "notice-1", "completed")
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        restarted.tick()
+        self.assertEqual(self.command("inbox")["events"], [])
+        self.assertEqual(len(self.codex.notifications), 1)
+
+        self.codex.threads["sender"]["status"] = {"type": "notLoaded"}
+        next_question = self.open_reply_target(session, "Какой оттенок?", "q2")
+        restarted.tick()
+        events = self.command("inbox")["events"]
+        self.assertEqual([(item["id"], item["text"]) for item in events],
+                         [(next_question["question_version"], "Какой оттенок?")])
+        self.command("seen", "TASK-042", "--event-id", str(events[0]["id"]))
+        self.assertEqual(self.command("inbox")["events"], [])
+
+    def test_lead_handoff_and_board_reply_stay_with_the_original_chat(self):
+        session = self.launch()
+        with self.assertRaisesRegex(HTTPException, "уже выполняется TASK-042"):
+            self.request_run(source="another", task_id="TASK-041")
+        question = self.open_reply_target(session)
+        accepted = self.send_reply(question)
+        self.assertEqual(accepted["source"], "board")
+        inbox = self.command("inbox")["events"]
+        reply = next(event for event in inbox if event["kind"] == "reply")
+        self.assertEqual((reply["source"], reply["text"], reply["question_version"]),
+                         ("board", accepted["text"], question["question_version"]))
+        for event in inbox:
+            self.command("seen", "TASK-042", "--event-id", str(event["id"]))
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.worker.tick()
+        append_note(self.task("TASK-042", "development"), accepted["text"], "Codex")
+        self.request_run("resolve", accepted["text"], session, question_id=question["question_id"],
+                         question_version=question["question_version"])
+        self.command("result", "TASK-042", "Обновлён парсер", source=session)
+        self.command("checked", "TASK-042", "Проверки прошли\nЗапустите рабочую версию", source=session)
+        self.codex.turn(session, "turn-2", "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        ready, = self.command("inbox")["events"]
+        self.assertEqual(ready["kind"], "ready")
+        self.assertIn("Обновлён парсер", ready["text"])
+        self.assertIn("Запустите рабочую версию", ready["text"])
+        self.assertTrue(ready["card"].endswith("TASK-042-fixture.md"))
+        with self.assertRaisesRegex(HTTPException, "отсутствует во входящих"):
+            self.request_run("seen", source="another", event_id=ready["id"])
+        self.request_run(source="another", task_id="TASK-041")
+        self.worker.tick()
+        another_session = self.request_run("status", source="another", task_id="TASK-041")["dispatch"]["session_id"]
+        self.command("blocked", "TASK-041", "Не хватает вводных данных", "--request-id", "blocked-1",
+                     source=another_session)
+        second, = self.command("inbox", source="another")["events"]
+        self.assertEqual((second["task_id"], second["kind"]), ("TASK-041", "blocked"))
+        self.assertEqual(self.command("inbox")["events"], [ready])
+
+    def test_lead_status_reads_saved_summary_and_queues_a_fresh_one_once(self):
+        session = self.launch()
+        first = self.command("refresh", "TASK-042", "--request-id", "refresh-1")["action"]
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        repeat = self.command("refresh", "TASK-042", "--request-id", "refresh-2")["action"]
+        self.assertEqual(first["id"], repeat["id"])
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["lead_action"]["state"], "queued")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.command("summary", "TASK-042", "Парсер готов, проверяю доставку",
+                     "--request-id", first["id"], source=session)
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["summary"]["text"],
+                         "Парсер готов, проверяю доставку")
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.command("inbox")["events"][0]["kind"], "summary")
+
+    def test_lead_resumes_interrupted_turn_and_returns_review_in_the_same_workspace(self):
+        session = self.launch()
+        original = self.command("status", "TASK-042")["dispatch"]
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        resume = self.command("resume", "TASK-042", "--request-id", "resume-1")["action"]
+        self.worker.tick()
+        self.assertEqual(self.command("resume", "TASK-042", "--request-id", "resume-1")["action"]["id"],
+                         resume["id"])
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.assertEqual(len(self.codex.threads), 1)
+
+        self.task("TASK-042", "development")
+        self.command("checked", "TASK-042", "Проверки прошли", source=session)
+        self.codex.turn(session, "turn-2", "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        self.command("return", "TASK-042", "Проверь повторную сдачу", "--request-id", "return-1")
+        self.worker.tick()
+        state = self.command("status", "TASK-042")["dispatch"]
+        self.assertEqual((state["run_id"], state["session_id"], state["cwd"]),
+                         (original["run_id"], session, original["cwd"]))
+        self.assertEqual(state["state"], "running")
+        self.assertIn("Проверь повторную сдачу", self.codex.sent[-1][1])
+        self.task("TASK-042", "development")
+        self.command("result", "TASK-042", "Замечания исправлены", source=session)
+        self.command("checked", "TASK-042", "Повторные проверки прошли", source=session)
+        self.codex.turn(session, "turn-3", "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        results = [event for event in self.command("inbox")["events"] if event["kind"] == "ready"]
+        self.assertEqual(len(results), 2)
+        self.assertIn("Замечания исправлены", results[-1]["text"])
+        self.assertNotEqual(results[0]["id"], results[1]["id"])
+
+    def test_lead_resumes_failed_turn_once_even_when_confirmation_is_lost(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        original = self.command("status", "TASK-042")["dispatch"]
+        self.codex.turn(session, "first", "failed")
+        self.worker.tick()
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["state"], "failed")
+        action = ("resume", "TASK-042", "--request-id", "after-limit")
+        accepted = self.command(*action)["action"]
+        self.codex.lose_response = True
+        self.worker.tick()
+        self.assertEqual(self.command(*action)["action"]["state"], "verifying")
+        restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        restarted.tick()
+        repeat = self.command(*action)
+        self.assertEqual((repeat["action"]["id"], repeat["action"]["turn_id"]), (accepted["id"], "turn-2"))
+        for key in ("run_id", "source_session_id", "session_id", "cwd"):
+            self.assertEqual(repeat["dispatch"][key], original[key])
+        self.assertEqual(len(self.codex.threads), 1)
+        self.assertEqual(len(self.codex.sent), 2)
 
     def test_pause_frees_checkout_after_turn_and_preserves_session_for_existing_database(self):
         session = self.launch()

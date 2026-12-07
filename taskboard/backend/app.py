@@ -1096,12 +1096,14 @@ class DispatchIn(BaseModel):
     session_id: str = Field(default="", max_length=128)
     operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
                        "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
-                       "cleanup_report"] = "start"
+                       "cleanup_report", "inbox", "seen", "refresh", "resume", "return",
+                       "summary", "result", "blocked"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
     question_version: int | None = Field(default=None, gt=0)
     request_id: str = Field(default="", max_length=128)
     run_id: int | None = Field(default=None, gt=0)
+    event_id: int | None = Field(default=None, gt=0)
     executor_session_id: str = Field(default="", max_length=128)
     reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
@@ -1165,7 +1167,7 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
     if (not request.client or request.client.host not in loopback
             or request.url.hostname not in loopback or request.headers.get("X-Taskmark-Dispatch") != "local"):
         raise HTTPException(403, "Поручение принимается от локального скрипта задач.")
-    if not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
+    if not (body.operation == "inbox" and task_id == "inbox") and not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
         raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
     tasks_dir = Path(body.tasks_dir).resolve()
     if not registry.find_project(tasks_dir):
@@ -1180,6 +1182,12 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
+        if body.operation in dispatch.LEAD_ACTIONS or body.operation in {"inbox", "seen"}:
+            result = dispatch.lead_command(tasks_dir, task_id, body.session_id, body.operation,
+                                           body.text, body.request_id, body.event_id)
+            if body.operation in dispatch.LEAD_ACTIONS:
+                watcher.send("changed")
+            return result
         if body.operation == "reply":
             result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.executor_session_id,
                                          body.question_id, body.question_version, body.reply_source,

@@ -3618,13 +3618,15 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("operation", choices=("start", "status", "question", "resolve", "reply", "checked",
                                               "accept", "reconciled", "recheck", "prepare",
                                               "integrate", "delivered", "confirm", "cleanup", "gate",
-                                              "cleanup_report"))
-    parser.add_argument("task_id")
+                                              "cleanup_report", "inbox", "seen", "refresh", "resume",
+                                              "return", "summary", "result", "blocked"))
+    parser.add_argument("task_id", nargs="?")
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--question-id", default="")
     parser.add_argument("--question-version", type=int)
     parser.add_argument("--request-id", default="")
     parser.add_argument("--run-id", type=int, help="запуск, которому адресован ответ")
+    parser.add_argument("--event-id", type=int, help="прочитанное событие ведущего чата")
     parser.add_argument("--executor-session-id", default="", help="сессия исполнителя, которой адресован ответ")
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
@@ -3640,12 +3642,17 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     if standalone and not session:
         print(json.dumps({"route": "local"}))
         return 0
-    if not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id):
+    if args.operation == "inbox":
+        if args.task_id:
+            parser.error("входящие читаются для ведущего чата целиком")
+        args.task_id = "inbox"
+    elif not args.task_id or not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id):
         parser.error("укажите номер задачи TASK-NNN")
     payload = json.dumps({"operation": args.operation, "tasks_dir": str(tasks_dir),
                           "session_id": session, "text": args.text, "question_id": args.question_id,
                           "question_version": args.question_version, "request_id": args.request_id,
-                          "run_id": args.run_id, "executor_session_id": args.executor_session_id,
+                          "run_id": args.run_id, "event_id": args.event_id,
+                          "executor_session_id": args.executor_session_id,
                           "local": args.local, "context": args.context, "constraints": args.constraints,
                           "allowed_task_id": args.only_task})
     port = load_config(tasks_dir).get("port", 8765)
@@ -3653,7 +3660,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                       data=payload.encode("utf-8"), method="POST",
                       headers={"Content-Type": "application/json", "X-Taskmark-Dispatch": "local"})
     try:
-        timeout = 90 if args.operation in {"prepare", "integrate", "delivered"} else 5
+        timeout = {"prepare": 90, "integrate": 90, "delivered": 90, "inbox": 2}.get(args.operation, 5)
         with urlopen(request, timeout=timeout) as response:
             if not quiet:
                 print(response.read().decode("utf-8"))
