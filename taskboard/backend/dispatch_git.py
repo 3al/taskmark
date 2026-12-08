@@ -274,12 +274,7 @@ def cleanup(work: dict) -> None:
                                   work["review_tree"], current_tree).stdout.partition("\0")[0]
                     reason += f" Например, {changed!r}."
                 raise WorkspaceError(reason)
-            status = git(cwd, "status", "--porcelain", "-z", "--no-renames",
-                         "--untracked-files=normal", "--ignored=matching").stdout
-            # Git for Windows может показать junction на репозиторий карточек
-            # даже с исключающим pathspec. Исключаем только проверенную ссылку.
-            shared_entries = {f"!! {shared.name}", f"!! {shared.name}/"} if _shared_link(shared, tasks_dir) else set()
-            files = [entry for entry in status.split("\0") if entry and entry not in shared_entries]
+            files = _local_status(cwd, shared, has_shared_link=_shared_link(shared, tasks_dir))
             ignored = next((entry[3:] for entry in files if entry.startswith("!! ")), None)
             if ignored is not None:
                 raise WorkspaceError(f"Рабочая папка сохранена: в ней есть локальные игнорируемые файлы, "
@@ -355,6 +350,15 @@ def _shared_link(path: Path, tasks_dir: Path) -> bool:
     return True
 
 
+def _local_status(cwd: Path, shared: Path, *, has_shared_link: bool) -> list[str]:
+    status = git(cwd, "status", "--porcelain", "-z", "--no-renames",
+                 "--untracked-files=normal", "--ignored=matching").stdout
+    # Git for Windows может показать junction на репозиторий карточек
+    # даже с исключающим pathspec. Исключаем только проверенную ссылку.
+    shared_entries = {f"!! {shared.name}", f"!! {shared.name}/"} if has_shared_link else set()
+    return [entry for entry in status.split("\0") if entry and entry not in shared_entries]
+
+
 def discard_cancelled(work: dict) -> None:
     """Удалить артефакты рабочей копии после схода задачи с маршрута."""
     tasks_dir = Path(work["tasks_dir"])
@@ -378,9 +382,8 @@ def discard_cancelled(work: dict) -> None:
             raise WorkspaceError("Ветка или регистрация рабочей папки изменилась.")
         shared = cwd / tasks_dir.name
         has_link = _shared_link(shared, tasks_dir)
-        files = value(cwd, "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
-                      ":(exclude,top,literal)" + tasks_dir.name).splitlines()
-        if any(line.startswith("!!") for line in files):
+        files = _local_status(cwd, shared, has_shared_link=has_link)
+        if any(line.startswith("!! ") for line in files):
             raise UnsavedWorkspace("В рабочей папке остались локальные игнорируемые файлы.")
         candidate = work["integration_commit"]
         if (has_link and candidate and (saved or tip == work["source_commit"])

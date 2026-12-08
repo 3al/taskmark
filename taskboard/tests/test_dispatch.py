@@ -1519,29 +1519,43 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         )
         self.run_script("TASK-042", "cancelled", "--reason", "Проверка отмены", "--via", "finalize-task")
 
+    def reproduce_ignored_shared_junction(self, cwd):
+        if os.name == "nt":
+            self.git("init", cwd=self.tasks)
+            shared = cwd / "tasks"
+            self.assertEqual(shared.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+            self.assertEqual(shared.resolve(), self.tasks)
+            self.assertIn("!! tasks/", self.git("status", "--porcelain", "--ignored", cwd=cwd).splitlines())
+
     def test_cancelled_workspace_waits_for_completed_turn_then_cleans_up_after_restart(self):
         session = self.launch()
         workspace = self.request_run("status")["workspace"]
         cwd = Path(workspace["cwd"])
+        self.reproduce_ignored_shared_junction(cwd)
+        run_id = self.state()["run_id"]
         self.cancel_fixture()
+        task = self.tasks / "TASK-042-fixture.md"
+        cancelled_card = task.read_bytes()
         self.worker.tick()
         self.assertTrue(cwd.is_dir())
         self.codex.turn(session, "first", "interrupted")
         dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
         state = self.request_run("status")
         self.assertEqual(state["workspace"]["phase"], "discarded")
+        self.assertEqual(state["dispatch"]["run_id"], run_id)
         self.assertEqual(state["dispatch"]["session_id"], session)
         self.assertEqual(state["dispatch"]["state"], "closed")
         self.assertEqual([event["kind"] for event in state["dispatch"]["events"]], ["closed"])
         self.assertFalse(cwd.exists())
         self.assertEqual(self.git("branch", "--list", workspace["branch"]), "")
-        self.assertTrue((self.tasks / "TASK-042-fixture.md").is_file())
+        self.assertEqual(task.read_bytes(), cancelled_card)
         self.assertTrue((self.tasks / "board.md").is_file())
 
     def test_cancelled_workspace_preserves_files_and_unsaved_commits_then_retries(self):
         session = self.launch()
         workspace = self.request_run("status")["workspace"]
         cwd = Path(workspace["cwd"])
+        self.reproduce_ignored_shared_junction(cwd)
         path = cwd / "message.txt"
         path.write_text("локальная правка\n", encoding="utf-8")
         self.cancel_fixture()
@@ -1572,10 +1586,13 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertIn("игнорируемые", self.request_run("status")["workspace"]["detail"])
             self.assertIn("Архив ещё требует разбора", self.request_run("status")["workspace"]["detail"])
             self.assertEqual(local.read_text(encoding="utf-8"), "локальный файл")
+            tip = self.git("rev-parse", "HEAD", cwd=cwd)
+            self.assertEqual(self.git("rev-parse", workspace["branch"]), tip)
+            self.assertEqual((cwd / "tasks").resolve(), self.tasks)
             local.unlink()
             self.worker.tick()
             self.assertIn("коммиты", self.request_run("status")["workspace"]["detail"])
-            tip = self.git("rev-parse", "HEAD", cwd=cwd)
+            self.assertEqual(self.git("rev-parse", workspace["branch"]), tip)
             self.git("branch", "keep-task-result", tip)
             self.worker.tick()
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
@@ -1770,6 +1787,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.task("TASK-042", "development")
         workspace = self.request_run("status")["workspace"]
         cwd = Path(workspace["cwd"])
+        self.reproduce_ignored_shared_junction(cwd)
         (cwd / "message.txt").write_text("сохранено в dev\n", encoding="utf-8")
         self.request_run("prepare", source=session)
         self.request_run("checked", "Проверено", source=session)
@@ -1783,6 +1801,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(self.git("show", "dev:message.txt"), "сохранено в dev")
         self.assertIn(commit, (self.tasks / "TASK-042-fixture.md").read_text(encoding="utf-8"))
         self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", workspace["branch"]), "")
+
     def test_testing_without_checks_or_completed_turn_is_not_ready(self):
         session = self.launch()
         self.task("TASK-042", "testing")
