@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 from subprocess import Popen
 import subprocess
@@ -16,6 +17,7 @@ from time import monotonic
 from uuid import uuid4
 
 from backend import config, dispatch_codex, dispatch_git, registry
+from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
 from backend.requirements import confirm_requirements
@@ -30,6 +32,7 @@ FINISHED = f"state IN {FINISHED_STATES}"
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
 LEAD_ACTIONS = {"refresh", "resume", "return"}
+TASK_ID = re.compile(r"TASK-[0-9]{3,}")
 
 
 class DispatchError(Exception):
@@ -95,8 +98,25 @@ class Store:
                     turn_id TEXT,
                     UNIQUE(run_id, kind, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_queues (
+                    id INTEGER PRIMARY KEY,
+                    tasks_dir TEXT NOT NULL, source_session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                    mode TEXT NOT NULL, task_ids TEXT NOT NULL, max_tasks INTEGER,
+                    request TEXT NOT NULL, context TEXT NOT NULL, constraints TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'active', detail TEXT,
+                    candidate TEXT, proposal_id INTEGER, approved INTEGER NOT NULL DEFAULT 0,
+                    current_run INTEGER REFERENCES dispatch_runs(id), stop_turn TEXT,
+                    UNIQUE(tasks_dir, source_session_id, request_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_queue_per_project
+                    ON dispatch_queues(tasks_dir) WHERE state <> 'finished';
+                CREATE TABLE IF NOT EXISTS dispatch_queue_commands (
+                    queue_id INTEGER NOT NULL REFERENCES dispatch_queues(id),
+                    request_id TEXT NOT NULL, command TEXT NOT NULL,
+                    PRIMARY KEY (queue_id, request_id)
+                );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 4:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -115,7 +135,25 @@ class Store:
                     db.execute("ALTER TABLE dispatch_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'development'")
                     db.execute("ALTER TABLE dispatch_runs ADD COLUMN resolution TEXT")
                     db.execute("ALTER TABLE dispatch_runs ADD COLUMN prior_turn_id TEXT")
-                    db.execute("PRAGMA user_version = 3")
+                if version < 4:
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN queue_id INTEGER REFERENCES dispatch_queues(id)")
+                    db.execute("CREATE INDEX dispatch_runs_queue ON dispatch_runs(queue_id, id)")
+                    db.execute("""
+                        CREATE TABLE dispatch_events_new (
+                            id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES dispatch_runs(id),
+                            kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
+                            queue_id INTEGER REFERENCES dispatch_queues(id), task_id TEXT,
+                            UNIQUE(run_id, kind, request_id),
+                            CHECK ((run_id IS NULL) <> (queue_id IS NULL))
+                        )
+                    """)
+                    db.execute("""
+                        INSERT INTO dispatch_events_new (id, run_id, kind, text, question_id, request_id)
+                        SELECT id, run_id, kind, text, question_id, request_id FROM dispatch_events
+                    """)
+                    db.execute("DROP TABLE dispatch_events")
+                    db.execute("ALTER TABLE dispatch_events_new RENAME TO dispatch_events")
+                    db.execute("PRAGMA user_version = 4")
                 db.commit()
             yield db
 
@@ -261,14 +299,21 @@ class Store:
             existing = self._active_in(db, tasks_dir, task_id)
             if existing:
                 return existing
-            item = db.execute("""
-                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
-                                           request, context, constraints, state, session_id, kind)
-                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, ?)
-            """, (str(tasks_dir), task_id, work["cwd"], source, text, context, constraints,
-                  "running" if local else "queued", source if local else None,
-                  "local" if local else "development"))
-            return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
+            if self._open_queue(db, tasks_dir):
+                raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
+            return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local)
+
+    @staticmethod
+    def _enqueue(db, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
+                 constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None) -> dict:
+        item = db.execute("""
+            INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+                                       request, context, constraints, state, session_id, kind, queue_id)
+            VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (str(tasks_dir), task_id, work["cwd"], source, text, context, constraints,
+              "running" if local else "queued", source if local else None,
+              "local" if local else "development", queue_id))
+        return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
 
     @staticmethod
     def _workspace(db, tasks_dir: Path, task_id: str) -> dict | None:
@@ -289,18 +334,12 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             work = self._workspace(db, tasks_dir, task_id)
             if work is None:
-                configured = config.load_project_config(tasks_dir).get("integration_branch")
-                key = f"{task_id}-{uuid4().hex[:12]}"
-                cwd, target, base = dispatch_git.plan(tasks_dir, (configured or "").strip(), key)
-                db.execute("""
-                    INSERT INTO dispatch_workspaces (tasks_dir, task_id, cwd, branch, base, target)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
+                self._reserve_workspace(db, tasks_dir, task_id)
                 # После аварии повтор узнает выданные Git-ветку и путь.
                 db.commit()
                 db.execute("BEGIN IMMEDIATE")
                 work = self._workspace(db, tasks_dir, task_id)
-            if work["phase"] not in DELIVERY_PHASES | {"working", "ready", "blocked"}:
+            if work["phase"] not in DELIVERY_PHASES | STARTABLE_WORKSPACES:
                 raise DispatchError("Задача уже ожидает или завершила интеграцию.")
             if work["phase"] in {"ready", "blocked", "delivered", "confirmed"}:
                 base = ((work["integration_commit"] or work["base"]) if work["phase"] == "delivered"
@@ -312,6 +351,17 @@ class Store:
                 """, (base, str(tasks_dir), task_id))
             dispatch_git.provision(work)
             return work
+
+    @staticmethod
+    def _reserve_workspace(db, tasks_dir: Path, task_id: str) -> dict:
+        configured = config.load_project_config(tasks_dir).get("integration_branch")
+        key = f"{task_id}-{uuid4().hex[:12]}"
+        cwd, target, base = dispatch_git.plan(tasks_dir, (configured or "").strip(), key)
+        db.execute("""
+            INSERT INTO dispatch_workspaces (tasks_dir, task_id, cwd, branch, base, target)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
+        return Store._workspace(db, tasks_dir, task_id)
 
     def change_workspace(self, work: dict, **fields) -> bool:
         assignments = ", ".join(f"{key} = ?" for key in fields)
@@ -425,14 +475,20 @@ class Store:
     def _lead_events(db, where: str, args: tuple) -> list[dict]:
         return [dict(row) for row in db.execute(f"""
             SELECT event.id, event.run_id, event.kind, event.text, event.question_id,
-                   run.source_session_id, run.session_id, run.tasks_dir, run.task_id, run.cwd,
+                   COALESCE(run.source_session_id, queue.source_session_id) AS source_session_id,
+                   run.session_id, COALESCE(run.tasks_dir, queue.tasks_dir) AS tasks_dir,
+                   COALESCE(run.task_id, event.task_id, 'queue') AS task_id, run.cwd,
+                   COALESCE(event.queue_id, run.queue_id) AS queue_id,
                    delivery.state AS delivery,
                    reply.source AS reply_source, reply.state AS reply_state,
                    reply.question_version AS reply_version
             FROM dispatch_lead_delivery delivery JOIN dispatch_events event ON event.id = delivery.event_id
-            JOIN dispatch_runs run ON run.id = event.run_id
+            LEFT JOIN dispatch_runs run ON run.id = event.run_id
+            LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
             LEFT JOIN dispatch_replies reply ON event.kind = 'reply' AND reply.id = event.request_id
             WHERE ({where}) AND (event.kind <> 'question' OR event.id = run.question_version)
+                AND (event.kind <> 'queue_proposal' OR
+                     (queue.proposal_id = event.id AND queue.approved = 0 AND queue.state = 'active'))
             ORDER BY event.id
         """, args)]
 
@@ -448,7 +504,9 @@ class Store:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             events = self._lead_events(db, """
-                run.tasks_dir = ? AND run.source_session_id = ? AND delivery.state IN ('queued', 'inbox')
+                COALESCE(run.tasks_dir, queue.tasks_dir) = ?
+                AND COALESCE(run.source_session_id, queue.source_session_id) = ?
+                AND delivery.state IN ('queued', 'inbox')
             """, (str(tasks_dir), source))
             db.executemany("UPDATE dispatch_lead_delivery SET state = 'inbox' WHERE event_id = ?",
                            ((event["id"],) for event in events))
@@ -465,12 +523,272 @@ class Store:
             item = db.execute("""
                 UPDATE dispatch_lead_delivery SET state = 'seen' WHERE event_id = ?
                 AND state IN ('inbox', 'seen') AND event_id IN (
-                    SELECT event.id FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
-                    WHERE run.tasks_dir = ? AND run.task_id = ? AND run.source_session_id = ?
+                    SELECT event.id FROM dispatch_events event
+                    LEFT JOIN dispatch_runs run ON run.id = event.run_id
+                    LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
+                    WHERE COALESCE(run.tasks_dir, queue.tasks_dir) = ?
+                    AND COALESCE(run.task_id, event.task_id, 'queue') = ?
+                    AND COALESCE(run.source_session_id, queue.source_session_id) = ?
                 )
             """, (event_id, str(tasks_dir), task_id, source))
             if not item.rowcount:
                 raise DispatchError("Событие отсутствует во входящих этого ведущего чата.", 404)
+
+    @staticmethod
+    def _queue_event(db, queue_id: int, kind: str, text: str, task_id: str | None = None) -> int:
+        event = db.execute("""
+            INSERT INTO dispatch_events (queue_id, kind, text, task_id) VALUES (?, ?, ?, ?)
+        """, (queue_id, kind, text, task_id))
+        db.execute("INSERT INTO dispatch_lead_delivery (event_id) VALUES (?)", (event.lastrowid,))
+        return event.lastrowid
+
+    @staticmethod
+    def _queue_history(db, queue_id: int) -> list:
+        return db.execute("""
+            SELECT * FROM dispatch_runs WHERE queue_id = ? AND resolution IS NOT 'queue_invalidated' ORDER BY id
+        """, (queue_id,)).fetchall()
+
+    @staticmethod
+    def _queue_view(db, queue) -> dict:
+        history = Store._queue_history(db, queue["id"])
+        current = history[-1] if history and history[-1]["id"] == queue["current_run"] else None
+        proposal = None
+        state = queue["state"]
+        if state == "active" and queue["proposal_id"] and not queue["approved"]:
+            proposal = {"id": queue["proposal_id"], "task_id": queue["candidate"]}
+            state = "confirming"
+        return {
+            "id": queue["id"], "mode": queue["mode"], "state": state, "detail": queue["detail"],
+            "max_tasks": queue["max_tasks"], "allowed_task_ids": json.loads(queue["task_ids"]),
+            "started": sum(run["state"] != "queued" for run in history), "proposal": proposal,
+            "current": {"task_id": current["task_id"], **snapshot(current)} if current else None,
+        }
+
+    @staticmethod
+    def _open_queue(db, tasks_dir: Path):
+        return db.execute("""
+            SELECT * FROM dispatch_queues WHERE tasks_dir = ? AND state <> 'finished'
+        """, (str(tasks_dir),)).fetchone()
+
+    def start_queue(self, tasks_dir: Path, source: str, request_id: str, mode: str, task_ids: list[str],
+                    max_tasks: int | None, text: str, context: str, constraints: str) -> dict:
+        scope = json.dumps(task_ids)
+        arguments = (mode, scope, max_tasks, text, context, constraints)
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue = db.execute("""
+                SELECT * FROM dispatch_queues WHERE tasks_dir = ? AND source_session_id = ? AND request_id = ?
+            """, (str(tasks_dir), source, request_id)).fetchone()
+            if queue:
+                if arguments != tuple(queue[key] for key in
+                                      ("mode", "task_ids", "max_tasks", "request", "context", "constraints")):
+                    raise DispatchError("Этот идентификатор уже использован для другого запроса.")
+                return self._queue_view(db, queue)
+            if self._open_queue(db, tasks_dir):
+                raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
+            if not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+                raise DispatchError("Включите автономность и откройте Codex в доверенной папке проекта.")
+            item = db.execute("""
+                INSERT INTO dispatch_queues (tasks_dir, source_session_id, request_id,
+                                             mode, task_ids, max_tasks, request, context, constraints)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (str(tasks_dir), source, request_id, *arguments))
+            return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?",
+                                                   (item.lastrowid,)).fetchone())
+
+    def queue_control(self, tasks_dir: Path, source: str, operation: str, queue_id: int | None,
+                      request_id: str, proposal_id: int | None, run_id: int | None,
+                      turn_id: str) -> dict | None:
+        if not self.path.is_file() and operation == "status":
+            return None
+        command = json.dumps((operation, proposal_id, run_id, turn_id))
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue = db.execute("""
+                SELECT * FROM dispatch_queues WHERE tasks_dir = ? AND source_session_id = ?
+                    AND (? IS NULL OR id = ?) ORDER BY id DESC LIMIT 1
+            """, (str(tasks_dir), source, queue_id, queue_id)).fetchone()
+            if operation == "status":
+                return self._queue_view(db, queue) if queue else None
+            if not queue:
+                raise DispatchError("Проход доступен в исходном ведущем чате выбранного проекта.", 404)
+            previous = db.execute("""
+                SELECT command FROM dispatch_queue_commands WHERE queue_id = ? AND request_id = ?
+            """, (queue_id, request_id)).fetchone()
+            if previous:
+                if previous["command"] != command:
+                    raise DispatchError("Этот идентификатор уже использован для другого запроса.")
+                return self._queue_view(db, queue)
+            if queue["state"] == "finished":
+                raise DispatchError("Проход завершён. Для новой выдачи нужно новое поручение.")
+            if operation == "approve":
+                if (queue["state"] != "active" or not proposal_id or proposal_id != queue["proposal_id"]
+                        or queue["approved"]):
+                    raise DispatchError("Предложение уже изменилось. Проверьте текущее состояние прохода.")
+                db.execute("UPDATE dispatch_queues SET approved = 1 WHERE id = ?", (queue_id,))
+            elif operation == "stop":
+                run = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (queue["current_run"],)).fetchone()
+                if (not run or run["id"] != run_id or run["state"] not in {"running", "input"}
+                        or not turn_id or run["turn_id"] != turn_id):
+                    raise DispatchError("Указанный ход уже изменился или завершился. Проверьте состояние прохода.")
+                db.execute("""
+                    UPDATE dispatch_queues SET state = 'paused', stop_turn = ?, detail = ? WHERE id = ?
+                """, (run["turn_id"], f"Остановка хода {run['task_id']} запрошена.", queue_id))
+            elif operation in {"pause", "resume"}:
+                if operation == "resume" and queue["stop_turn"]:
+                    raise DispatchError("Дождитесь подтверждения остановки хода.")
+                state = "paused" if operation == "pause" else "active"
+                if queue["state"] != state:
+                    db.execute("""
+                        UPDATE dispatch_queues SET state = ?, detail = NULL, candidate = NULL,
+                            proposal_id = NULL, approved = 0 WHERE id = ?
+                    """, (state, queue_id))
+            elif operation == "finish":
+                if queue["stop_turn"]:
+                    raise DispatchError("Дождитесь подтверждения остановки хода.")
+                self._finish_queue(db, queue_id, "Проход завершён по команде ведущего.")
+                db.execute("""
+                    UPDATE dispatch_runs SET state = 'closed', resolution = 'queue_invalidated'
+                    WHERE id = ? AND state = 'queued'
+                """, (queue["current_run"],))
+            else:
+                raise DispatchError("Неизвестная команда прохода.", 400)
+            db.execute("INSERT INTO dispatch_queue_commands VALUES (?, ?, ?)", (queue_id, request_id, command))
+            return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?", (queue_id,)).fetchone())
+
+    @staticmethod
+    def _finish_queue(db, queue_id: int, detail: str) -> None:
+        db.execute("""
+            UPDATE dispatch_queues SET state = 'finished', detail = ?, current_run = NULL,
+                candidate = NULL, proposal_id = NULL, approved = 0 WHERE id = ?
+        """, (detail, queue_id))
+        Store._queue_event(db, queue_id, "queue_finished", detail)
+
+    def active_queues(self) -> list[int]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [row["id"] for row in db.execute("SELECT id FROM dispatch_queues WHERE state <> 'finished'")]
+
+    def advance_queue(self, queue_id: int) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue = db.execute("SELECT * FROM dispatch_queues WHERE id = ?", (queue_id,)).fetchone()
+            if queue["state"] == "finished":
+                return
+            tasks_dir = Path(queue["tasks_dir"])
+            history = self._queue_history(db, queue_id)
+            current = history[-1] if history and history[-1]["id"] == queue["current_run"] else None
+            if current and current["state"] != "ready":
+                if queue["state"] == "active" and current["state"] in {"failed", "paused", "closed"}:
+                    detail = f"Выдача приостановлена. {current['task_id']} ждёт решения ведущего."
+                    db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?",
+                               (detail, queue_id))
+                    self._queue_event(db, queue_id, "queue_paused", detail, current["task_id"])
+                return
+            if queue["max_tasks"] is not None and len(history) >= queue["max_tasks"]:
+                self._finish_queue(db, queue_id, "Проход завершён. Достигнут предел запусков.")
+                return
+            if queue["state"] == "paused":
+                return
+            if current:
+                db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
+            if not registry.find_project(tasks_dir) or not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+                detail = "Выдача приостановлена. Проверьте регистрацию проекта, автономность и доверие в Codex."
+                db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?",
+                           (detail, queue_id))
+                self._queue_event(db, queue_id, "queue_paused", detail)
+                return
+            if self._project_busy(db, tasks_dir):
+                return
+            candidate = _queue_candidate(db, queue, history)
+            if not candidate:
+                self._finish_queue(db, queue_id, "Проход завершён. В To Do нет доступных задач в заданных границах.")
+                return
+            task_id, title = candidate
+            if queue["mode"] == "confirm":
+                if queue["candidate"] != task_id:
+                    proposal = self._queue_event(db, queue_id, "queue_proposal",
+                                                 f"Подтвердите запуск {task_id} · {title}.", task_id)
+                    db.execute("""
+                        UPDATE dispatch_queues SET candidate = ?, proposal_id = ?, approved = 0 WHERE id = ?
+                    """, (task_id, proposal, queue_id))
+                    return
+                if not queue["approved"]:
+                    return
+            try:
+                work = self._workspace(db, tasks_dir, task_id)
+                if work and work["phase"] not in STARTABLE_WORKSPACES:
+                    return  # Сохранённая копия ещё нужна другой операции.
+                work = work or self._reserve_workspace(db, tasks_dir, task_id)
+            except (OSError, dispatch_git.WorkspaceError) as exc:
+                detail = f"Выдача приостановлена. Не удалось выделить рабочую папку {task_id}. {exc}"
+                db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?", (detail, queue_id))
+                self._queue_event(db, queue_id, "queue_paused", detail, task_id)
+                return
+            scope = f"В этом поручении разрешена только задача {task_id}. Передай её на индивидуальную проверку."
+            run = self._enqueue(db, tasks_dir, task_id, queue["source_session_id"], f"Возьми {task_id}.",
+                                queue["context"], f"{scope}\n{queue['constraints']}".strip(), work, queue_id=queue_id)
+            db.execute("""
+                UPDATE dispatch_queues SET current_run = ?, candidate = NULL, proposal_id = NULL, approved = 0
+                WHERE id = ?
+            """, (run["id"], queue_id))
+
+    @staticmethod
+    def _project_busy(db, tasks_dir: Path) -> bool:
+        return db.execute(f"""
+            SELECT 1 FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND NOT ({FINISHED})
+                AND kind <> 'discard' LIMIT 1
+        """, (str(tasks_dir), str(tasks_dir.parent))).fetchone() is not None
+
+    def check_queue_launch(self, run: dict, session: str | None = None) -> bool:
+        """Сверить выбор, а с открытой сессией зафиксировать отправку до RPC."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue = db.execute("SELECT * FROM dispatch_queues WHERE id = ?", (run["queue_id"],)).fetchone()
+            if queue["current_run"] != run["id"]:
+                return False
+            if queue["state"] == "paused":
+                if session:
+                    db.execute("UPDATE dispatch_runs SET session_id = ? WHERE id = ? AND state = 'queued'",
+                               (session, run["id"]))
+                return False
+            tasks_dir = Path(queue["tasks_dir"])
+            history = [item for item in self._queue_history(db, queue["id"]) if item["id"] != run["id"]]
+            try:
+                candidate = _queue_candidate(db, queue, history) if enabled(tasks_dir) else None
+            except (OSError, UnicodeError):
+                return False  # Следующий тик перечитает очередь, не выдавая задачу вслепую.
+            if not candidate or candidate[0] != run["task_id"]:
+                db.execute("""
+                    UPDATE dispatch_runs SET state = 'closed', resolution = 'queue_invalidated'
+                    WHERE id = ? AND state = 'queued'
+                """, (run["id"],))
+                db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue["id"],))
+                return False
+            if session:
+                changed = db.execute("""
+                    UPDATE dispatch_runs SET state = 'starting', session_id = ?, detail = NULL
+                    WHERE id = ? AND state = 'queued'
+                """, (session, run["id"]))
+                return bool(changed.rowcount)
+            return True
+
+    def queue_stop_target(self, run: dict) -> str | None:
+        with self.connection() as db:
+            target = db.execute("""
+                SELECT stop_turn FROM dispatch_queues WHERE id = ? AND current_run = ?
+            """, (run["queue_id"], run["id"])).fetchone()
+            return target["stop_turn"] if target else None
+
+    def finish_queue_stop(self, run: dict, target: str, detail: str) -> None:
+        with self.connection() as db:
+            changed = db.execute("""
+                UPDATE dispatch_queues SET stop_turn = NULL, detail = ?
+                WHERE id = ? AND current_run = ? AND stop_turn = ?
+            """, (detail, run["queue_id"], run["id"], target))
+            if changed.rowcount:
+                self._queue_event(db, run["queue_id"], "queue_paused", detail, run["task_id"])
 
     def queue_lead_action(self, run: dict, kind: str, text: str, request_id: str, stage: str,
                           pipeline: Pipeline) -> dict:
@@ -665,6 +983,7 @@ DELIVERY_PHASES = {
     "delivery_staging", "delivery_opening", "delivery_conflict", "prepared", "publishing", "published",
     "delivered", "confirmed",
 }
+STARTABLE_WORKSPACES = {"working", "ready", "blocked", "delivered", "confirmed"}
 
 
 def snapshot(run: dict | None) -> dict | None:
@@ -675,7 +994,7 @@ def snapshot(run: dict | None) -> dict | None:
         state = "waiting"
     return {"state": state, "run_id": run["id"], **{key: run[key] for key in (
         "harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
-        "question", "checks", "detail",
+        "question", "checks", "detail", "turn_id",
     )}}
 
 
@@ -691,10 +1010,13 @@ def status(tasks_dir: Path, task_id: str) -> dict:
 
 
 def lead_payload(event: dict) -> dict:
-    card = find_task_file(Path(event["tasks_dir"]), event["task_id"])
+    card = (find_task_file(Path(event["tasks_dir"]), event["task_id"])
+            if TASK_ID.fullmatch(event["task_id"]) else None)
     payload = {key: event[key] for key in
                ("id", "run_id", "kind", "text", "tasks_dir", "task_id", "cwd", "session_id")}
     payload["card"] = str(card) if card else None
+    if event["queue_id"] is not None:
+        payload["queue_id"] = event["queue_id"]
     if event["kind"] == "question":
         payload.update(question_id=event["question_id"], question_version=event["id"])
     elif event["kind"] == "reply":
@@ -834,13 +1156,15 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
 
 
 def _task_for_start(tasks_dir: Path, task_id: str, *, returning: bool = False,
-                    pipeline: Pipeline | None = None) -> dict:
+                    pipeline: Pipeline | None = None, queue_db: sqlite3.Connection | None = None) -> dict:
     task = parse_task(tasks_dir, task_id)
     if not task or task["meta"].get("id") != task_id:
         raise DispatchError(f"Задача {task_id} не найдена.", 404)
     pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
     meta = task["meta"]
-    allowed = {pipeline.action("pick"), pipeline.action("start")}
+    allowed = {pipeline.action("pick")}
+    if queue_db is None:
+        allowed.add(pipeline.action("start"))
     if returning:
         allowed.add(_review_status(pipeline))
     if meta.get("status") not in allowed:
@@ -848,13 +1172,71 @@ def _task_for_start(tasks_dir: Path, task_id: str, *, returning: bool = False,
     stalled = stall_details(tasks_dir, meta, pipeline)
     for blocker in stalled["blocked_by_tasks"]:
         if blocker["cancelled"]:
+            if queue_db is not None:
+                raise DispatchError(f"Проверьте задачу {task_id} после отмены {blocker['id']}.")
             continue
-        work = store.workspace(tasks_dir, blocker["id"])
+        work = (store.workspace(tasks_dir, blocker["id"]) if queue_db is None
+                else Store._workspace(queue_db, tasks_dir, blocker["id"]))
         if work and work["phase"] not in {"published", "delivered", "confirmed", "integrated", "cleaning"}:
             raise DispatchError(f"Задача {task_id} ждёт интеграции {blocker['id']}.")
     if stalled["stalled"] and not stalled["stale"]:
         raise DispatchError(f"Задача {task_id} на паузе или ждёт снятия блокировки.")
     return task
+
+
+def _queue_candidate(db, queue, history) -> tuple[str, str] | None:
+    tasks_dir = Path(queue["tasks_dir"])
+    cfg = config.load_project_config(tasks_dir)
+    pipeline = load_pipeline(cfg)
+    allowed = set(json.loads(queue["task_ids"]))
+    launched = {run["task_id"] for run in history}
+    try:
+        board = parse_board(tasks_dir / cfg["board_file"], pipeline)
+    except FileNotFoundError:
+        return None
+    column = next((column for column in board["columns"] if column["status"] == pipeline.action("pick")), None)
+    if column is None:
+        return None
+    for group in column["groups"]:
+        for entry in group["tasks"]:
+            task_id = entry["id"]
+            if task_id in launched or (allowed and task_id not in allowed):
+                continue
+            try:
+                task = _task_for_start(tasks_dir, task_id, pipeline=pipeline, queue_db=db)
+            except DispatchError:
+                continue
+            return task_id, task["meta"].get("title") or entry["title"]
+    return None
+
+
+def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: str = "",
+                  queue_id: int | None = None, mode: str | None = None, all_tasks: bool = False,
+                  allowed_task_ids: list[str] | None = None, max_tasks: int | None = None,
+                  proposal_id: int | None = None, run_id: int | None = None, turn_id: str = "",
+                  text: str = "", context: str = "", constraints: str = "") -> dict:
+    if not source.strip():
+        raise DispatchError("Откройте ведущий чат Codex в папке проекта.", 403)
+    if operation != "status" and not request_id.strip():
+        raise DispatchError("Укажите идентификатор запроса.", 400)
+    if operation == "start":
+        ids = sorted(set(allowed_task_ids or ()))
+        if all_tasks == bool(ids) or any(not TASK_ID.fullmatch(task_id) for task_id in ids):
+            raise DispatchError("Разрешите всю To Do или явно укажите допустимые номера задач.", 400)
+        if not mode or not text.strip() or (mode == "once" and max_tasks not in {None, 1}):
+            raise DispatchError("Укажите режим и текст поручения. Для одной задачи предел равен одному.", 400)
+        queue = store.start_queue(tasks_dir, source, request_id, mode, ids, 1 if mode == "once" else max_tasks,
+                                  text, context, constraints)
+    else:
+        if operation != "status" and queue_id is None:
+            raise DispatchError("Укажите номер прохода из его текущего состояния.", 400)
+        queue = store.queue_control(tasks_dir, source, operation, queue_id, request_id, proposal_id, run_id, turn_id)
+    if operation != "status":
+        try:
+            process.ensure()
+        except OSError as exc:
+            raise DispatchError("Запрос сохранён. Локальный диспетчер недоступен.", 503) from exc
+    return {"queue": queue}
 
 
 def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool = False,
@@ -864,6 +1246,10 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     run = store.active_in(tasks_dir, task_id)
     work = store.workspace(tasks_dir, task_id)
     if run is None:
+        if store.path.is_file():
+            with store.connection() as db:
+                if store._open_queue(db, tasks_dir):
+                    raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
         if work is None and not enabled(tasks_dir):
             return {"route": "local"}
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
@@ -886,6 +1272,8 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
                 raise DispatchError("Рабочая папка сохранена. Диспетчер недоступен.", 503) from exc
             return {"route": "local", "cwd": work["cwd"], "branch": work["branch"]}
         return {"route": "local"}  # Поручение, выданное до появления рабочих копий.
+    if run["queue_id"] is not None and run["source_session_id"] != source:
+        raise DispatchError("Задача уже выдана ведущему чату прохода по очереди.")
     try:
         process.ensure()
     except OSError as exc:
@@ -1268,6 +1656,12 @@ class Worker:
                 self._start(run)
             else:
                 self._observe(run)
+        for queue_id in self.store.active_queues():
+            try:
+                self.store.advance_queue(queue_id)
+            except (OSError, UnicodeError):
+                # Файлы очереди могли меняться. Другие проекты продолжат работу.
+                continue
         self._deliver_lead_events()
         for work in self.store.idle_workspaces():
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
@@ -1307,11 +1701,16 @@ class Worker:
         cwd = Path(run["cwd"])
         tasks_dir = Path(run["tasks_dir"])
         conflict = run["kind"] == "conflict"
+        from_queue = run["queue_id"] is not None
+        if from_queue and not self.store.check_queue_launch(run):
+            return
         work = self.store.workspace(tasks_dir, run["task_id"])
         try:
             if not registry.find_project(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
                 raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
-            if work:
+            if from_queue:
+                self.store.prepare_workspace(tasks_dir, run["task_id"])
+            elif work:
                 dispatch_git.verify(work)
             if run["kind"] == "discard":
                 if not work or work["phase"] != "discard_blocked" or not _is_offramp(work):
@@ -1319,7 +1718,7 @@ class Worker:
             elif conflict:
                 if not work or work["phase"] != "resolving" or not self._on_review(work):
                     raise DispatchError("Карточка больше не ждёт разрешения конфликта.")
-            else:
+            elif not from_queue:
                 _task_for_start(tasks_dir, run["task_id"])
             session = run["session_id"]
             if session:
@@ -1327,6 +1726,11 @@ class Worker:
                     self.codex.resume_thread(session)
             else:
                 session = self.codex.start_thread(cwd)
+        except OSError as exc:
+            if not from_queue:
+                raise
+            self._fail(run, str(exc))
+            return
         except (DispatchError, dispatch_git.WorkspaceError) as exc:
             self._fail(run, str(exc))
             return
@@ -1335,7 +1739,11 @@ class Worker:
             return
         # Запись до отправки сохраняет инвариант при выключении процесса и при
         # потере ответа. Восстановление читается только через thread/read.
-        self.store.update(run_id, state="starting", session_id=session, detail=None)
+        if from_queue:
+            if not self.store.check_queue_launch(run, session):
+                return
+        else:
+            self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
             turn_id = self.codex.start_turn(session, _prompt(run))
         except dispatch_codex.Rejected:
@@ -1374,6 +1782,8 @@ class Worker:
             if action and action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail="Рабочая папка сессии Codex изменилась.")
             self._update_state(run, "reconcile", detail="Рабочая папка сессии изменилась.")
+            return
+        if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
             return
         self._deliver_replies(run, thread)
         if self._deliver_lead_action(run, thread):
@@ -1419,6 +1829,30 @@ class Worker:
         else:
             self._update_state(run, "idle", turn_id=turn["id"], detail=detail)
 
+    def _interrupt_queue_turn(self, run: dict, thread: dict) -> bool:
+        target = self.store.queue_stop_target(run)
+        if not target:
+            return False
+        turns = thread.get("turns") or []
+        latest = turns[-1] if turns else {}
+        status = (thread.get("status") or {}).get("type")
+        if latest.get("id") != target or latest.get("status") != "inProgress":
+            detail = (f"Ход {run['task_id']} прерван." if latest.get("status") == "interrupted"
+                      and latest.get("id") == target else f"Адресованный ход {run['task_id']} уже завершился.")
+            self.store.finish_queue_stop(run, target, detail)
+            return False
+        if status != "active":
+            return True  # Ещё нельзя подтвердить состояние конкретного хода.
+        try:
+            self.codex.interrupt(run["session_id"], target)
+        except dispatch_codex.Unavailable:
+            return True  # При повторе сверяем тот же ход.
+        except dispatch_codex.Rejected as exc:
+            self.store.finish_queue_stop(run, target, f"Codex отклонил остановку {run['task_id']}. {exc}")
+        else:
+            self.store.finish_queue_stop(run, target, f"Codex принял остановку {run['task_id']}.")
+        return True
+
     def _deliver_lead_events(self) -> None:
         for event in self.store.pending_lead_events():
             lead = event["source_session_id"]
@@ -1455,6 +1889,12 @@ class Worker:
                 "сделанное, проверки, рабочую версию и пошаговую приёмку. "
                 "Решения и приёмку записывай только после ответа пользователя."
             )
+            if event["kind"].startswith("queue_"):
+                payload["instruction"] = (
+                    "Это событие прохода по очереди. Сверь проект и номер прохода командой dispatch queue status. "
+                    "Покажи текущее состояние. При актуальном предложении попроси пользователя подтвердить "
+                    "указанную карточку. Сам не подтверждай запуск по событию."
+                )
             try:
                 self.codex.send_event(lead, json.dumps(payload, ensure_ascii=False))
             except dispatch_codex.Rejected:
@@ -1601,8 +2041,9 @@ class Worker:
                         self._fail(run, str(exc))
                         return True
                     return self.store.worker_ready(run_id)
-            elif (work is None or work["phase"] in {"delivered", "confirmed", "cleaning", "integrated"}
-                  or (work["phase"] not in DELIVERY_PHASES and work["review_tree"])):
+            elif ((work and work["phase"] in {"delivered", "confirmed", "cleaning", "integrated"})
+                  or (run["queue_id"] is None and
+                      (work is None or (work["phase"] not in DELIVERY_PHASES and work["review_tree"])))):
                 if work and work["phase"] == "working":
                     self.store.change_workspace(work, phase="ready", detail=None)
                 if self.store.worker_ready(run_id):
@@ -1740,7 +2181,8 @@ class Process:
 
     def reconcile(self) -> None:
         tasks_dirs = {project["tasks_dir"] for project in registry.list_projects().get("projects", [])}
-        if (any(enabled(Path(tasks_dir)) for tasks_dir in tasks_dirs) or store.active() or store.pending_workspaces()
+        if (any(enabled(Path(tasks_dir)) for tasks_dir in tasks_dirs) or store.active() or store.active_queues()
+                or store.pending_workspaces()
                 or store.pending_lead_events()
                 or any(work["tasks_dir"] in tasks_dirs for work in store.idle_workspaces())):
             self.ensure()

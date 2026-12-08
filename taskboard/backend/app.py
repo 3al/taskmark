@@ -1121,6 +1121,46 @@ class DispatchReplyIn(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
 
+class DispatchQueueIn(BaseModel):
+    tasks_dir: str
+    session_id: str = Field(min_length=1, max_length=128)
+    operation: Literal["start", "status", "approve", "pause", "resume", "stop", "finish"]
+    request_id: str = Field(default="", max_length=128)
+    queue_id: int | None = Field(default=None, gt=0)
+    mode: Literal["once", "automatic", "confirm"] | None = None
+    all_tasks: bool = False
+    allowed_task_ids: list[str] = Field(default_factory=list)
+    max_tasks: int | None = Field(default=None, gt=0, le=2_147_483_647)
+    proposal_id: int | None = Field(default=None, gt=0)
+    run_id: int | None = Field(default=None, gt=0)
+    turn_id: str = Field(default="", max_length=128)
+    text: str = Field(default="", max_length=4000)
+    context: str = Field(default="", max_length=4000)
+    constraints: str = Field(default="", max_length=4000)
+
+
+def _dispatch_project(path: str, request: Request) -> Path:
+    loopback = {"127.0.0.1", "::1", "localhost"}
+    if (not request.client or request.client.host not in loopback
+            or request.url.hostname not in loopback or request.headers.get("X-Taskmark-Dispatch") != "local"):
+        raise HTTPException(403, "Поручение принимается от локального скрипта задач.")
+    tasks_dir = Path(path).resolve()
+    if not registry.find_project(tasks_dir):
+        raise HTTPException(404, "Папка задач не зарегистрирована в Taskmark.")
+    return tasks_dir
+
+
+@app.post("/api/dispatch/queue/control")
+def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
+    """Запустить или настроить ограниченный проход Codex по живой очереди проекта."""
+    tasks_dir = _dispatch_project(body.tasks_dir, request)
+    try:
+        return dispatch.queue_command(tasks_dir, body.session_id, body.operation,
+                                      **body.model_dump(exclude={"tasks_dir", "session_id", "operation"}))
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
 @app.get("/api/dispatch/{task_id}")
 def api_dispatch_state(task_id: str) -> dict:
     """Текущее состояние поручения и открытый вопрос в карточке."""
@@ -1163,15 +1203,10 @@ def api_dispatch_reply(task_id: str, body: DispatchReplyIn, request: Request) ->
 @app.post("/api/dispatch/{task_id}")
 def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> dict:
     """Принять явное поручение Codex или обновление от сессии-исполнителя."""
-    loopback = {"127.0.0.1", "::1", "localhost"}
-    if (not request.client or request.client.host not in loopback
-            or request.url.hostname not in loopback or request.headers.get("X-Taskmark-Dispatch") != "local"):
-        raise HTTPException(403, "Поручение принимается от локального скрипта задач.")
-    if not (body.operation == "inbox" and task_id == "inbox") and not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
+    tasks_dir = _dispatch_project(body.tasks_dir, request)
+    special = (body.operation, task_id) in {("inbox", "inbox"), ("seen", "queue")}
+    if not special and not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
         raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
-    tasks_dir = Path(body.tasks_dir).resolve()
-    if not registry.find_project(tasks_dir):
-        raise HTTPException(404, "Папка задач не зарегистрирована в Taskmark.")
     try:
         if body.operation == "start":
             result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,

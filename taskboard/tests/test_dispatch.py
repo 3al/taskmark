@@ -78,6 +78,7 @@ class CodexFixture:
         self.notifications = []
         self.lose_response = False
         self.suppress_turn = False
+        self.interruptions = []
 
     def start_thread(self, cwd):
         session = f"session-{len(self.threads) + 1}"
@@ -113,6 +114,10 @@ class CodexFixture:
 
     def resume_thread(self, session):
         self.threads[session]["status"] = {"type": "idle"}
+
+    def interrupt(self, session, turn_id):
+        self.interruptions.append((session, turn_id))
+        self.turn(session, turn_id, "interrupted")
 
     def send_event(self, session, payload):
         self.notifications.append((session, payload))
@@ -192,6 +197,192 @@ class DispatchTest(unittest.TestCase):
     def enable(self):
         return api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": True}))
 
+    def queue_board(self, *task_ids, tasks=None):
+        (tasks or self.tasks).joinpath("board.md").write_text(
+            "## To Do\n\n" + "".join(f"- {task_id} · [Проверка]({task_id}-fixture.md)\n"
+                                      for task_id in task_ids)
+            + "\n## Development\n\n_(нет)_\n\n## Testing\n\n_(нет)_\n\n## Done\n\n_(нет)_\n",
+            encoding="utf-8",
+        )
+
+    def queue_command(self, operation, *, tasks=None, source="sender", **fields):
+        request = Request({**self.request.scope, "path": "/api/dispatch/queue/control"})
+        return api.api_dispatch_queue(api.DispatchQueueIn(
+            tasks_dir=str(tasks or self.tasks), session_id=source, operation=operation, **fields,
+        ), request)["queue"]
+
+    def start_queue(self, mode="automatic", tasks=None, source="sender", **fields):
+        self.enable()
+        return self.queue_command("start", tasks=tasks, source=source, mode=mode,
+                                  request_id="start", text="Разбери очередь", **fields)
+
+    def tick_queue(self):
+        for _ in range(3):
+            self.worker.tick()
+
+    def queue_handoff(self, task_id, filename):
+        current = self.request_run("status", task_id=task_id)
+        session = current["dispatch"]["session_id"]
+        cwd = Path(current["workspace"]["cwd"])
+        self.run_script(task_id, "development", "--via", "start-task", source=session)
+        (cwd / filename).write_text(task_id, encoding="utf-8")
+        for operation, detail in [("prepare", ""), ("checked", "Проверено"), ("integrate", ""),
+                                  ("delivered", "Рабочая версия в интеграционной папке")]:
+            self.request_run(operation, detail, source=session, task_id=task_id)
+        self.run_script(task_id, "testing", "--via", "handoff-task", source=session)
+        return session, cwd
+
+    def test_queue_once_uses_first_eligible_and_ends_on_handoff(self):
+        self.task("TASK-043", extra="paused: ждём\n")
+        self.queue_board("TASK-043", "TASK-041", "TASK-042")
+        self.enable()
+        queue = self.command("queue", "start", "Возьми следующую", "--mode", "once",
+                             "--all", "--request-id", "once")["queue"]
+        self.tick_queue()
+        self.assertIsNone(self.request_run("status", task_id="TASK-043")["dispatch"])
+        session, _ = self.queue_handoff("TASK-041", "first.txt")
+        self.tick_queue()
+        self.assertIsNone(self.request_run("status")["dispatch"])
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        final = self.queue_command("status")
+        self.assertEqual((final["id"], final["state"], final["started"]), (queue["id"], "finished", 1))
+        self.assertIsNone(self.request_run("status")["dispatch"])
+        repeated = self.command("queue", "start", "Возьми следующую", "--mode", "once",
+                                "--all", "--request-id", "once")["queue"]
+        self.assertEqual(repeated["id"], queue["id"])
+
+    def test_queue_reads_new_cards_and_reports_separate_handoffs_before_finishing(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        first_session, first = self.queue_handoff("TASK-042", "first.txt")
+        self.queue_board("TASK-041")
+        self.codex.turn(first_session, "first", "completed")
+        self.tick_queue()
+        second_session, second = self.queue_handoff("TASK-041", "second.txt")
+        self.assertNotEqual(first, second)
+        self.assertEqual((second / "first.txt").read_text(encoding="utf-8"), "TASK-042")
+        self.assertFalse((first / "second.txt").exists())
+        self.assertEqual(self.git("diff", "--name-only", "dev~1", "dev"), "second.txt")
+        self.assertEqual(self.git("diff", "--name-only", "dev~2", "dev~1"), "first.txt")
+        self.codex.turn(second_session, "first", "completed")
+        self.tick_queue()
+        self.assertEqual(self.queue_command("status")["state"], "finished")
+        inbox = self.command("inbox")["events"]
+        self.assertEqual([event["task_id"] for event in inbox if event["kind"] == "ready"],
+                         ["TASK-042", "TASK-041"])
+        completed = next(event for event in inbox if event["kind"] == "queue_finished")
+        self.command("seen", "queue", "--event-id", str(completed["id"]))
+        self.assertNotIn(completed["id"], [event["id"] for event in self.command("inbox")["events"]])
+        self.request_run("confirm", "Первую проверил", source="reviewer")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+        self.assertEqual(self.request_run("status", task_id="TASK-041")["workspace"]["phase"], "delivered")
+        self.task("TASK-044")
+        self.queue_board("TASK-044")
+        self.tick_queue()
+        self.assertIsNone(self.request_run("status", task_id="TASK-044")["dispatch"])
+
+    def test_queue_skips_outside_scope_and_stops_at_limit(self):
+        self.task("TASK-043")
+        self.queue_board("TASK-042", "TASK-041", "TASK-043")
+        self.start_queue(allowed_task_ids=["TASK-041", "TASK-043"], max_tasks=1)
+        self.tick_queue()
+        self.assertIsNone(self.request_run("status")["dispatch"])
+        session, _ = self.queue_handoff("TASK-041", "only.txt")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        self.assertEqual(self.queue_command("status")["state"], "finished")
+        self.assertIsNone(self.request_run("status", task_id="TASK-043")["dispatch"])
+
+    def test_queue_approval_is_rechecked_and_other_project_can_run(self):
+        self.queue_board("TASK-042", "TASK-041")
+        plan = self.start_queue("confirm", all_tasks=True)
+        self.tick_queue()
+        first = self.queue_command("status")["proposal"]
+        self.assertEqual(first["task_id"], "TASK-042")
+        self.assertIsNone(self.request_run("status")["dispatch"])
+        inbox = self.command("inbox")["events"]
+        proposal = next(event for event in inbox if event["kind"] == "queue_proposal")
+        self.assertEqual((proposal["id"], proposal["queue_id"]), (first["id"], plan["id"]))
+        self.command("seen", proposal["task_id"], "--event-id", str(proposal["id"]))
+        config.save_project_config(self.second, {"autonomy_enabled": True})
+        (self.second / "TASK-051-fixture.md").write_text(
+            "---\nid: TASK-051\nstatus: todo\n---\n", encoding="utf-8",
+        )
+        self.queue_board("TASK-051", tasks=self.second)
+        self.start_queue("once", self.second, "second-lead", all_tasks=True)
+        self.queue_board("TASK-041", "TASK-042")
+        self.queue_command("approve", queue_id=plan["id"], proposal_id=first["id"], request_id="old")
+        self.tick_queue()
+        proposal = self.queue_command("status")["proposal"]
+        self.assertEqual(proposal["task_id"], "TASK-041")
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        other = api.api_dispatch_request("TASK-051", api.DispatchIn(
+            tasks_dir=str(self.second), operation="status",
+        ), self.request)
+        self.assertEqual(other["dispatch"]["state"], "running")
+        with self.assertRaises(HTTPException):
+            self.queue_command("approve", source="another-chat", queue_id=plan["id"],
+                               proposal_id=proposal["id"], request_id="unauthorized")
+        self.queue_command("approve", queue_id=plan["id"], proposal_id=proposal["id"], request_id="yes")
+        self.queue_command("approve", queue_id=plan["id"], proposal_id=proposal["id"], request_id="yes")
+        self.tick_queue()
+        session = self.request_run("status", task_id="TASK-041")["dispatch"]["session_id"]
+        self.request_run("question", "Нужен ответ", task_id="TASK-041", source=session)
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        self.assertIsNone(self.request_run("status")["dispatch"])
+
+    def test_queue_rechecks_order_after_opening_executor_session(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(all_tasks=True)
+        self.worker.tick()
+        original_start = self.codex.start_thread
+
+        def reorder(cwd):
+            self.queue_board("TASK-041", "TASK-042")
+            return original_start(cwd)
+
+        with patch.object(self.codex, "start_thread", side_effect=reorder):
+            self.worker.tick()
+        self.assertEqual(self.codex.sent, [])
+        self.tick_queue()
+        self.assertEqual(self.request_run("status", task_id="TASK-041")["dispatch"]["state"], "running")
+        self.assertEqual(self.queue_command("status")["started"], 1)
+
+    def test_queue_pause_survives_restart_and_stop_targets_only_current_turn(self):
+        self.queue_board("TASK-042", "TASK-041")
+        plan = self.start_queue(all_tasks=True)
+        self.tick_queue()
+        session, first = self.queue_handoff("TASK-042", "first.txt")
+        self.queue_command("pause", queue_id=plan["id"], request_id="pause")
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.assertEqual(self.codex.threads[session]["turns"][-1]["status"], "inProgress")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        self.assertEqual(self.queue_command("status")["state"], "paused")
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        self.queue_command("resume", queue_id=plan["id"], request_id="resume")
+        self.tick_queue()
+        run = self.request_run("status", task_id="TASK-041")["dispatch"]
+        (Path(run["cwd"]) / "work.txt").write_text("правка", encoding="utf-8")
+        with self.assertRaises(HTTPException):
+            self.queue_command("stop", queue_id=plan["id"], run_id=run["run_id"], turn_id="устаревший",
+                               request_id="old-stop")
+        self.queue_command("stop", queue_id=plan["id"], run_id=run["run_id"], turn_id=run["turn_id"],
+                           request_id="stop")
+        self.tick_queue()
+        self.assertEqual(self.codex.interruptions, [(run["session_id"], "first")])
+        self.assertTrue((Path(run["cwd"]) / "work.txt").is_file())
+        self.assertTrue((first / "first.txt").is_file())
+        self.assertEqual(self.queue_command("status")["state"], "paused")
+        self.request_run("resume", request_id="resume-turn", task_id="TASK-041")
+        self.tick_queue()
+        resumed = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.assertEqual((resumed["state"], resumed["session_id"], resumed["cwd"]),
+                         ("running", run["session_id"], run["cwd"]))
+
     def state(self):
         return api.api_task("TASK-042")["dispatch"]
 
@@ -209,8 +400,11 @@ class DispatchTest(unittest.TestCase):
 
         def send(request, timeout):
             task_id = request.full_url.rsplit("/", 1)[-1]
-            body = api.DispatchIn(**json.loads(request.data))
-            result = api.api_dispatch_request(task_id, body, self.request)
+            data = json.loads(request.data)
+            if request.full_url.endswith("/queue/control"):
+                result = api.api_dispatch_queue(api.DispatchQueueIn(**data), self.request)
+            else:
+                result = api.api_dispatch_request(task_id, api.DispatchIn(**data), self.request)
             return BytesIO(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
         with ExitStack() as context:
@@ -1457,6 +1651,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             """)
             for column in ("kind", "resolution", "prior_turn_id"):
                 db.execute(f"ALTER TABLE dispatch_runs DROP COLUMN {column}")
+            db.execute("DROP INDEX dispatch_runs_queue")
+            db.execute("ALTER TABLE dispatch_runs DROP COLUMN queue_id")
             db.execute("PRAGMA user_version = 1")
 
         self.task("TASK-042", "development", extra="paused: Ждём решение\n")
