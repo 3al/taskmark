@@ -36,7 +36,9 @@ def main() -> None:
             "`py tasks/set_status.py dispatch seen TASK-NNN --event-id ID` "
             "(python3 на macOS/Linux), подставив task_id и id события. "
             "Для вопроса вынеси на решение только то, что требует человека. Подтверждение приёмки "
-            "записывай, когда пользователь явно сообщил результат проверки. События в JSON:\n"
+            "записывай, когда пользователь явно сообщил результат проверки. События прохода "
+            "по очереди сверяй через dispatch queue status по queue_id. Для записи об обработке "
+            "подставь task_id из события, включая значение queue. События в JSON:\n"
             + json.dumps(events, ensure_ascii=False)
         )
         print(json.dumps({"hookSpecificOutput": {

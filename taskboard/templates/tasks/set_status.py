@@ -3614,6 +3614,8 @@ def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
 
 
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
+    if argv[:1] == ["queue"]:
+        return _dispatch_queue(argv[1:])
     parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
     parser.add_argument("operation", choices=("start", "status", "question", "resolve", "reply", "checked",
                                               "accept", "reconciled", "recheck", "prepare",
@@ -3646,21 +3648,53 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         if args.task_id:
             parser.error("входящие читаются для ведущего чата целиком")
         args.task_id = "inbox"
-    elif not args.task_id or not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id):
+    elif (args.operation, args.task_id) != ("seen", "queue") and (
+            not args.task_id or not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id)):
         parser.error("укажите номер задачи TASK-NNN")
-    payload = json.dumps({"operation": args.operation, "tasks_dir": str(tasks_dir),
-                          "session_id": session, "text": args.text, "question_id": args.question_id,
-                          "question_version": args.question_version, "request_id": args.request_id,
-                          "run_id": args.run_id, "event_id": args.event_id,
-                          "executor_session_id": args.executor_session_id,
-                          "local": args.local, "context": args.context, "constraints": args.constraints,
-                          "allowed_task_id": args.only_task})
+    payload = {"operation": args.operation, "session_id": session, "text": args.text,
+               "question_id": args.question_id, "question_version": args.question_version,
+               "request_id": args.request_id, "run_id": args.run_id, "event_id": args.event_id,
+               "executor_session_id": args.executor_session_id,
+               "local": args.local, "context": args.context, "constraints": args.constraints,
+               "allowed_task_id": args.only_task}
+    return _dispatch_http(tasks_dir, args.task_id, payload, quiet=quiet, standalone=standalone)
+
+
+def _dispatch_queue(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Ограниченный проход Codex по живой очереди")
+    parser.add_argument("operation", choices=("start", "status", "approve", "pause", "resume", "stop", "finish"))
+    parser.add_argument("text", nargs="?", default="")
+    parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
+    parser.add_argument("--mode", choices=("once", "automatic", "confirm"))
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--all", action="store_true", dest="all_tasks", help="вся живая To Do")
+    scope.add_argument("--only-task", action="append", dest="allowed_task_ids", default=[],
+                       help="разрешённый номер задачи, можно повторять")
+    parser.add_argument("--limit", type=int, dest="max_tasks", help="предел числа запусков")
+    parser.add_argument("--request-id", default="")
+    parser.add_argument("--queue-id", type=int)
+    parser.add_argument("--proposal-id", type=int)
+    parser.add_argument("--run-id", type=int)
+    parser.add_argument("--turn-id", default="")
+    parser.add_argument("--context", default="")
+    parser.add_argument("--constraints", default="")
+    payload = vars(parser.parse_args(argv))
+    tasks_dir = payload.pop("tasks_dir").resolve()
+    session = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+    if not session:
+        parser.error("откройте ведущий чат Codex в папке проекта")
+    payload["session_id"] = session
+    return _dispatch_http(tasks_dir, "queue/control", payload)
+
+
+def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
+                   quiet: bool = False, standalone: bool = False) -> int:
     port = load_config(tasks_dir).get("port", 8765)
-    request = Request(f"http://127.0.0.1:{port}/api/dispatch/{args.task_id}",
-                      data=payload.encode("utf-8"), method="POST",
+    request = Request(f"http://127.0.0.1:{port}/api/dispatch/{route}",
+                      data=json.dumps({**payload, "tasks_dir": str(tasks_dir)}).encode("utf-8"), method="POST",
                       headers={"Content-Type": "application/json", "X-Taskmark-Dispatch": "local"})
     try:
-        timeout = {"prepare": 90, "integrate": 90, "delivered": 90, "inbox": 2}.get(args.operation, 5)
+        timeout = {"prepare": 90, "integrate": 90, "delivered": 90, "inbox": 2}.get(payload["operation"], 5)
         with urlopen(request, timeout=timeout) as response:
             if not quiet:
                 print(response.read().decode("utf-8"))
@@ -3674,7 +3708,10 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         if standalone:
             print(json.dumps({"route": "local"}))
             return 0
-        print("[ERROR] Ответ Taskmark не получен. Проверьте поручение в карточке задачи.", file=sys.stderr)
+        clue = "Сверьте состояние исходным запросом с тем же ID." if route == "queue/control" else (
+            "Проверьте поручение в карточке задачи."
+        )
+        print(f"[ERROR] Ответ Taskmark не получен. {clue}", file=sys.stderr)
         return 1
     return 0
 
