@@ -761,6 +761,11 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
     if from_section:
         _tidy_section(lines, from_section)
 
+    # Диспетчер может закрыть поручение, увидев новый статус карточки.
+    transition_agent = _one_line(agent)
+    if transition_agent and from_status != status:
+        transition_agent = f"{transition_agent}, {_agent_note_labels(tasks_dir, task_id)}"
+
     board_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     if not _set_frontmatter_status(task_file, status):
@@ -791,11 +796,10 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
     cleared = clear_stall(tasks_dir, task_id, agent) if is_terminal(pipeline, status) else None
 
     # След перевода — первым: дальше в ту же секцию может лечь строка о снятом
-    # подтверждении, и она объясняет уже случившийся переход. Подпись строки —
-    # источник, а не модель: модель уточняет его в скобках, но и без неё видно,
-    # что переход прошёл через инструмент
+    # подтверждении, и она объясняет уже случившийся переход. Подпись начинает
+    # источник, а в скобках уточняются модель и метки агента.
     add_transition(tasks_dir, task_id, _label_of(pipeline, from_status),
-                   _label_of(pipeline, status), agent, manual=bool(manual))
+                   _label_of(pipeline, status), transition_agent, manual=bool(manual))
 
     # Причина ручного хода — отдельной строкой: подпись говорит, что переход
     # прошёл мимо скилла, а «почему» знает только тот, кто так решил
@@ -1088,7 +1092,7 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
                          "из текущей сессии, а не из соседней строки комментариев"}
 
     if annotate_agent:
-        agent = _agent_note_author(tasks_dir, task_id, agent)
+        agent = f"{agent} ({_agent_note_labels(tasks_dir, task_id)})"
     note = f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · {agent} · {text}"
 
     lines = _rename_legacy_notes(path.read_text(encoding="utf-8").splitlines())
@@ -3594,7 +3598,7 @@ def _agent_note_role(tasks_dir: Path, task_id: str) -> str:
             SELECT session_id, source_session_id, kind, state FROM dispatch_runs
             WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
         """, tasks_dir, task_id)
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         # Комментарий доступен и при недоступном хранилище поручений.
         return ""
     # Завершённые состояния совпадают с FINISHED_STATES в backend/dispatch.py.
@@ -3607,14 +3611,13 @@ def _agent_note_role(tasks_dir: Path, task_id: str) -> str:
     return ""
 
 
-def _agent_note_author(tasks_dir: Path, task_id: str, agent: str) -> str:
+def _agent_note_labels(tasks_dir: Path, task_id: str) -> str:
     tasks_dir = tasks_dir.resolve()
     # Режим проекта читается отдельно от поручения, как в backend/dispatch.py.
     project = _stored_project_config(tasks_dir)
     mode = "включён" if project.get("autonomy_enabled") is True else "выключен"
     role = _agent_note_role(tasks_dir, task_id)
-    labels = ", ".join(filter(None, (role, f"автономный режим {mode}")))
-    return f"{agent} ({labels})"
+    return ", ".join(filter(None, (role, f"автономный режим {mode}")))
 
 
 def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
