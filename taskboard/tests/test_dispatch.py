@@ -420,6 +420,45 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(result.code, 0)
         return stdout.getvalue()
 
+    def test_agent_notes_distinguish_dispatch_roles_for_same_model(self):
+        executor = self.launch()
+        self.queue_board("TASK-042")
+        self.run_script("TASK-042", "--note", "поручил", "--agent", "Codex", source="sender")
+        self.run_script("TASK-042", "development", "--via", "start-task",
+                        "--note", "начал работу", "--agent", "Codex", source=executor)
+
+        card = self.tasks / "TASK-042-fixture.md"
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
+        self.assertIn(" · Codex (ведущий, автономный режим включён) · поручил\n", notes)
+        self.assertIn(" · Codex (исполнитель, автономный режим включён) · начал работу\n", notes)
+        self.assertIn(" · скрипт (Codex) · To Do → Development\n", notes)
+
+    def test_agent_notes_keep_role_and_capture_mode_after_switch(self):
+        executor = self.launch()
+        self.run_script("TASK-042", "--note", "до переключения", "--agent", "Codex", source=executor)
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.run_script("TASK-042", "--note", "после переключения", "--agent", "Codex", source=executor)
+
+        card = self.tasks / "TASK-042-fixture.md"
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
+        self.assertIn(" · Codex (исполнитель, автономный режим включён) · до переключения\n", notes)
+        self.assertIn(" · Codex (исполнитель, автономный режим выключен) · после переключения\n", notes)
+
+    def test_agent_notes_outside_dispatch_show_only_project_mode(self):
+        executor = self.launch()
+        for enabled, label in ((True, "включён"), (False, "выключен")):
+            with self.subTest(enabled=enabled):
+                api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": enabled}))
+                self.run_script("TASK-042", "--note", "другой чат", "--agent", "Codex", source="other")
+                self.run_script("TASK-041", "--note", "другая задача", "--agent", "Codex", source=executor)
+
+                with_run = self.tasks / "TASK-042-fixture.md"
+                without_run = self.tasks / "TASK-041-fixture.md"
+                self.assertIn(f" · Codex (автономный режим {label}) · другой чат\n",
+                              with_run.read_text(encoding="utf-8"))
+                self.assertIn(f" · Codex (автономный режим {label}) · другая задача\n",
+                              without_run.read_text(encoding="utf-8"))
+
     def test_local_environment_preserves_release_and_assignee(self):
         release = next(preset for preset in PRESETS if preset["name"] == "С релизами")
         api.api_save_config(api.ConfigIn(updates={

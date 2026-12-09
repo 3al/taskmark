@@ -244,6 +244,15 @@ class NoteCliTest(NotesFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(self._notes(path)[0], NOTE_LINE)
 
+    def test_cli_preserves_existing_notes(self) -> None:
+        old = "- **2026-07-30 01:26** · Codex · существующий комментарий"
+        body = task_from_template("TASK-001", "Тестовая").replace(
+            "## Комментарии\n", f"## Комментарии\n\n{old}\n", 1)
+        path = self._task(body=body)
+        result = self._run("TASK-001", "--note", "новый комментарий", "--agent", "Codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._notes(path)[0], old)
+
     def test_cli_note_without_agent_fails(self) -> None:
         self._task()
         result = self._run("TASK-001", "--note", "без модели")
