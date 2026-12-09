@@ -423,6 +423,12 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+def _stored_project_config(tasks_dir: Path) -> dict:
+    project = _read_json(tasks_dir.parent / "taskboard" / "config.json")
+    project.update(_read_json(tasks_dir / ".taskboard.json"))
+    return project
+
+
 def load_config(tasks_dir: Path) -> dict:
     """Дефолты → глобальный конфиг → per-project переопределения.
 
@@ -431,8 +437,7 @@ def load_config(tasks_dir: Path) -> dict:
     """
     cfg = dict(DEFAULTS)
     cfg.update(_read_json(Path.home() / ".taskboard" / "config.json"))
-    cfg.update(_read_json(tasks_dir.parent / "taskboard" / "config.json"))
-    cfg.update(_read_json(tasks_dir / ".taskboard.json"))
+    cfg.update(_stored_project_config(tasks_dir))
     return cfg
 
 
@@ -1060,11 +1065,12 @@ def _insert_notes_section(lines: list[str]) -> list[str]:
 
 
 def add_note(tasks_dir: Path, task_id: str, text: str,
-             agent: str | None = None) -> dict:
+             agent: str | None = None, *, annotate_agent: bool = False) -> dict:
     """Дописать комментарий в конец секции «Комментарии».
 
     agent обязателен: модель — единственное, чего скрипт про агента не знает,
     а копирование её из соседней строки как раз и делает историю ложной.
+    annotate_agent добавляет метки к явному комментарию из --note.
     """
     tasks_dir = Path(tasks_dir)
     path = find_task_file(tasks_dir, task_id)
@@ -1081,6 +1087,8 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
                 "error": "Не указана модель: добавьте --agent \"Модель\". Имя берётся "
                          "из текущей сессии, а не из соседней строки комментариев"}
 
+    if annotate_agent:
+        agent = _agent_note_author(tasks_dir, task_id, agent)
     note = f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · {agent} · {text}"
 
     lines = _rename_legacy_notes(path.read_text(encoding="utf-8").splitlines())
@@ -3545,7 +3553,7 @@ def describe(tasks_dir: Path, task_id: str | None = None) -> dict:
     return out
 
 
-def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
+def _read_dispatch_row(query: str, tasks_dir: Path, task_id: str) -> dict | None:
     import sqlite3
     from contextlib import closing
 
@@ -3555,16 +3563,58 @@ def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute("""
-                SELECT cwd, branch, phase FROM dispatch_workspaces
-                WHERE tasks_dir = ? AND task_id = ?
-            """, (str(tasks_dir.resolve()), task_id.upper())).fetchone()
+            row = db.execute(query, (str(tasks_dir.resolve()), task_id.upper())).fetchone()
             return dict(row) if row else None
     except sqlite3.Error as exc:
-        # У диспетчера до появления рабочих копий этой таблицы нет.
+        # У диспетчера прежней версии таблицы может не быть.
         if "no such table" not in str(exc):
             raise
         return None
+
+
+def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
+    return _read_dispatch_row("""
+        SELECT cwd, branch, phase FROM dispatch_workspaces
+        WHERE tasks_dir = ? AND task_id = ?
+    """, tasks_dir, task_id)
+
+
+def _dispatch_session() -> str:
+    return os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+
+
+def _agent_note_role(tasks_dir: Path, task_id: str) -> str:
+    import sqlite3
+
+    session = _dispatch_session()
+    if not session:
+        return ""
+    try:
+        run = _read_dispatch_row("""
+            SELECT session_id, source_session_id, kind, state FROM dispatch_runs
+            WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+        """, tasks_dir, task_id)
+    except sqlite3.Error:
+        # Комментарий доступен и при недоступном хранилище поручений.
+        return ""
+    # Завершённые состояния совпадают с FINISHED_STATES в backend/dispatch.py.
+    if not run or run["kind"] == "local" or run["state"] in ("ready", "failed", "paused", "closed"):
+        return ""
+    if session == run["session_id"]:
+        return "исполнитель"
+    if session == run["source_session_id"]:
+        return "ведущий"
+    return ""
+
+
+def _agent_note_author(tasks_dir: Path, task_id: str, agent: str) -> str:
+    tasks_dir = tasks_dir.resolve()
+    # Режим проекта читается отдельно от поручения, как в backend/dispatch.py.
+    project = _stored_project_config(tasks_dir)
+    mode = "включён" if project.get("autonomy_enabled") is True else "выключен"
+    role = _agent_note_role(tasks_dir, task_id)
+    labels = ", ".join(filter(None, (role, f"автономный режим {mode}")))
+    return f"{agent} ({labels})"
 
 
 def _managed_workspace(tasks_dir: Path, task_id: str) -> bool:
@@ -3637,9 +3687,8 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     args = parser.parse_args(argv)
     tasks_dir = args.tasks_dir.resolve()
-    session = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
-    project = _read_json(tasks_dir.parent / "taskboard" / "config.json")
-    project.update(_read_json(tasks_dir / ".taskboard.json"))
+    session = _dispatch_session()
+    project = _stored_project_config(tasks_dir)
     standalone = args.operation == "start" and project.get("autonomy_enabled") is not True
     if standalone and not session:
         print(json.dumps({"route": "local"}))
@@ -3680,7 +3729,7 @@ def _dispatch_queue(argv: list[str]) -> int:
     parser.add_argument("--constraints", default="")
     payload = vars(parser.parse_args(argv))
     tasks_dir = payload.pop("tasks_dir").resolve()
-    session = os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID")
+    session = _dispatch_session()
     if not session:
         parser.error("откройте ведущий чат Codex в папке проекта")
     payload["session_id"] = session
@@ -4234,7 +4283,7 @@ def main() -> None:
     if args.note is not None and not args.status:
         if not args.task_id:
             parser.error("нужен TASK-NNN для --note")
-        result = add_note(tasks_dir, args.task_id, args.note, agent=args.agent)
+        result = add_note(tasks_dir, args.task_id, args.note, agent=args.agent, annotate_agent=True)
         if not result.get("ok"):
             print(f"[ERROR] {result.get('error')}", file=sys.stderr)
             sys.exit(1)
@@ -4270,7 +4319,7 @@ def main() -> None:
 
     # Переход состоялся — теперь можно записать комментарий о нём
     if args.note is not None:
-        note = add_note(tasks_dir, args.task_id, args.note, agent=args.agent)
+        note = add_note(tasks_dir, args.task_id, args.note, agent=args.agent, annotate_agent=True)
         if note.get("ok"):
             print(f"[OK] {note['task']}: комментарий записан в «{NOTES_SECTION}»")
             print(note["note"])
