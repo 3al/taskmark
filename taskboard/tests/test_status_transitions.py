@@ -167,7 +167,7 @@ class ScriptTest(TaskCase):
 
         self.assertTrue(result.get("ok"), result.get("error"))
         self.assertEqual(self.transitions(path),
-                         [("скрипт (Claude Opus 5)", "Development", "Testing")])
+                         [("скрипт (Claude Opus 5, автономный режим выключен)", "Development", "Testing")])
 
     def test_without_agent_source_stays(self) -> None:
         """Модель не передали — источник всё равно виден: он не про модель."""

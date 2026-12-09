@@ -431,7 +431,7 @@ class DispatchTest(unittest.TestCase):
         notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
         self.assertIn(" · Codex (ведущий, автономный режим включён) · поручил\n", notes)
         self.assertIn(" · Codex (исполнитель, автономный режим включён) · начал работу\n", notes)
-        self.assertIn(" · скрипт (Codex) · To Do → Development\n", notes)
+        self.assertIn(" · скрипт (Codex, исполнитель, автономный режим включён) · To Do → Development\n", notes)
 
     def test_agent_notes_keep_role_and_capture_mode_after_switch(self):
         executor = self.launch()
@@ -458,6 +458,46 @@ class DispatchTest(unittest.TestCase):
                               with_run.read_text(encoding="utf-8"))
                 self.assertIn(f" · Codex (автономный режим {label}) · другая задача\n",
                               without_run.read_text(encoding="utf-8"))
+
+    def test_agent_transitions_keep_script_source_roles_and_mode(self):
+        executor = self.launch()
+        self.queue_board("TASK-042")
+        model = "Codex (GPT-6)"
+        self.run_script("TASK-042", "development", "--via", "start-task", "--agent", model)
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.run_script("TASK-042", "todo", "--agent", model, source=executor)
+
+        card = self.tasks / "TASK-042-fixture.md"
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
+        self.assertIn(f" · скрипт ({model}, ведущий, автономный режим включён) · To Do → Development\n", notes)
+        self.assertIn(f" · скрипт ({model}, исполнитель, автономный режим выключен) · Development → To Do\n", notes)
+
+    def test_agent_transition_outside_dispatch_keeps_script_source_and_mode(self):
+        self.enable()
+        self.queue_board("TASK-042")
+        self.run_script("TASK-042", "development", "--via", "start-task", "--agent", "Codex")
+
+        card = self.tasks / "TASK-042-fixture.md"
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
+        self.assertIn(" · скрипт (Codex, автономный режим включён) · To Do → Development\n", notes)
+
+    def test_board_move_preserves_legacy_transition_and_uses_board_source(self):
+        self.enable()
+        self.queue_board("TASK-042")
+        board = self.tasks / "board.md"
+        board.write_text("## Backlog\n\n_(нет)_\n\n" + board.read_text(encoding="utf-8"), encoding="utf-8")
+        card = self.tasks / "TASK-042-fixture.md"
+        old = "- **2026-07-30 01:26** · скрипт (Codex (GPT-6)) · Backlog → To Do"
+        with card.open("a", encoding="utf-8") as file:
+            file.write(f"\n{old}\n")
+
+        result = api.api_move("TASK-042", api.MoveIn(to_section="Development"))
+
+        self.assertTrue(result["ok"])
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1].strip().splitlines()
+        self.assertEqual(len(notes), 2)
+        self.assertEqual(notes[0], old)
+        self.assertTrue(notes[1].endswith(" · доска · To Do → Development"), notes[1])
 
     def test_local_environment_preserves_release_and_assignee(self):
         release = next(preset for preset in PRESETS if preset["name"] == "С релизами")

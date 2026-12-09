@@ -136,7 +136,7 @@ class ManualSignatureTest(Project):
         line = next(ln for ln in self.notes(path).splitlines() if "→" in ln)
         self.assertIn("вручную", line)
 
-    def test_skill_move_is_signed_as_before(self) -> None:
+    def test_skill_move_uses_script_source(self) -> None:
         path = self.make("TASK-002", status="development", section="## Development")
 
         self.mod.set_status(self.tasks, "TASK-002", "testing",
@@ -144,7 +144,7 @@ class ManualSignatureTest(Project):
 
         line = next(ln for ln in self.notes(path).splitlines() if "→" in ln)
         self.assertNotIn("вручную", line)
-        self.assertIn("скрипт (Модель)", line)
+        self.assertIn("скрипт (Модель, автономный режим выключен)", line)
 
     def test_manual_signature_is_still_a_transition(self) -> None:
         """Разбор перевода новую подпись принимает — иначе строка не покрасится."""
