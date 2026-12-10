@@ -1217,10 +1217,13 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
-        if body.operation in dispatch.LEAD_ACTIONS or body.operation in {"inbox", "seen"}:
-            result = dispatch.lead_command(tasks_dir, task_id, body.session_id, body.operation,
+        operation = body.operation
+        if body.event_id:
+            operation = {"resume": "recover", "question": "recover-question"}.get(operation, operation)
+        if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:
+            result = dispatch.lead_command(tasks_dir, task_id, body.session_id, operation,
                                            body.text, body.request_id, body.event_id)
-            if body.operation in dispatch.LEAD_ACTIONS:
+            if operation in dispatch.LEAD_ACTIONS:
                 watcher.send("changed")
             return result
         if body.operation == "reply":

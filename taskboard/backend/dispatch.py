@@ -31,7 +31,22 @@ FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
-LEAD_ACTIONS = {"refresh", "resume", "return"}
+LEAD_ACTIONS = {"refresh", "resume", "return", "recover", "recover-question"}
+RECOVERY_PREFIX = "recovery_"
+RECOVERY = {
+    "approval": ("Codex ждёт решения по разрешению.", "Откройте сессию исполнителя и ответьте на запрос разрешения в Codex."),
+    "input": ("Codex ждёт ввода на активном ходе.", "Откройте сессию исполнителя и ответьте на запрос Codex."),
+    "interrupted": ("Ход Codex прерван. Причина прерывания не подтверждена.", ""),
+    "declined": ("В ходе Codex отклонено действие.", ""),
+    "failed": ("Ход Codex завершился ошибкой.", ""),
+    "unfinished": ("Ход Codex завершился без сдачи задачи.", ""),
+    "limit": ("Исчерпан лимит Codex.", "Когда лимит станет доступен, попросите ведущего продолжить задачу."),
+    "busy": ("Сессия исполнителя занята другим подключением.", "Закройте подключение к сессии исполнителя и попросите ведущего продолжить задачу."),
+    "unavailable": ("Сессия исполнителя недоступна для сверки.", "Ведущий сверит исходный ход при восстановлении связи."),
+    "uncertain": ("Codex не подтвердил запуск нового хода.", "Откройте исходную сессию исполнителя и проверьте её историю."),
+    "stopped": ("Ход остановлен по команде пользователя.", "Попросите ведущего продолжить задачу, когда будете готовы."),
+}
+RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
 TASK_ID = re.compile(r"TASK-[0-9]{3,}")
 
 
@@ -116,7 +131,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 5:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -153,7 +168,15 @@ class Store:
                     """)
                     db.execute("DROP TABLE dispatch_events")
                     db.execute("ALTER TABLE dispatch_events_new RENAME TO dispatch_events")
-                    db.execute("PRAGMA user_version = 4")
+                if version < 5:
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN recovery_event INTEGER")
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN manual_stop_turn TEXT")
+                    db.execute("""
+                        UPDATE dispatch_runs SET manual_stop_turn = (
+                            SELECT stop_turn FROM dispatch_queues WHERE current_run = dispatch_runs.id
+                        ) WHERE id IN (SELECT current_run FROM dispatch_queues WHERE stop_turn IS NOT NULL)
+                    """)
+                    db.execute("PRAGMA user_version = 5")
                 db.commit()
             yield db
 
@@ -183,6 +206,7 @@ class Store:
                     WHERE run_id = ? ORDER BY rowid DESC LIMIT 1
                 """, (run["id"],)).fetchone()
                 run["lead_action"] = dict(action) if action else None
+                run["recovery"] = self._recovery_view(db, run)
             return run
 
     def accept_reply(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
@@ -227,7 +251,9 @@ class Store:
     def pending_replies(self, run_id: int) -> list[dict]:
         with self.connection() as db:
             return [dict(row) for row in db.execute("""
-                SELECT * FROM dispatch_replies WHERE run_id = ? AND state IN ('queued', 'verifying')
+                SELECT reply.*, question.kind AS question_kind, question.text AS question_text
+                FROM dispatch_replies reply LEFT JOIN dispatch_events question ON question.id = reply.question_version
+                WHERE reply.run_id = ? AND reply.state IN ('queued', 'verifying')
             """, (run_id,))]
 
     def claim_reply(self, reply: dict) -> bool:
@@ -239,6 +265,7 @@ class Store:
                 WHERE id = :id AND state = 'queued' AND EXISTS (
                     SELECT 1 FROM dispatch_runs WHERE id = :run_id AND NOT ({FINISHED})
                     AND question_id = :question_id AND question_version = :question_version
+                    AND (COALESCE(:question_kind, '') <> 'recovery_question' OR manual_stop_turn IS NOT turn_id)
                 )
             """, reply).rowcount)
 
@@ -259,18 +286,26 @@ class Store:
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT * FROM dispatch_runs WHERE NOT ({FINISHED}) ORDER BY id
+                SELECT run.*, event.kind AS recovery_kind, EXISTS(
+                    SELECT 1 FROM dispatch_queues queue WHERE queue.id = run.queue_id
+                        AND queue.current_run = run.id AND queue.state <> 'finished'
+                ) AS in_open_queue
+                FROM dispatch_runs run LEFT JOIN dispatch_events event ON event.id = run.recovery_event
+                WHERE NOT (run.{FINISHED}) ORDER BY run.id
             """)]
 
-    def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool]]:
+    def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool, bool]]:
         if not self.path.is_file():
             return {}
         with self.connection() as db:
-            return {row["task_id"]: (row["state"], bool(row["has_question"])) for row in db.execute(f"""
-                SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question
+            return {row["task_id"]: (row["state"], bool(row["has_question"]), bool(row["has_recovery"]))
+                    for row in db.execute(f"""
+                SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
+                       recovery_event IS NOT NULL AND NOT ({FINISHED}) AS has_recovery
                 FROM dispatch_runs
                 WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
-                  AND (state IN ('ready', 'running') OR (question_id IS NOT NULL AND NOT ({FINISHED})))
+                  AND (state IN ('ready', 'running') OR
+                       ((question_id IS NOT NULL OR recovery_event IS NOT NULL) AND NOT ({FINISHED})))
             """, (str(tasks_dir),))}
 
     @staticmethod
@@ -463,7 +498,7 @@ class Store:
             INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id)
             VALUES (?, ?, ?, ?, ?)
         """, (run_id, kind, text, question_id, request_id)).lastrowid
-        if kind in LEAD_EVENTS:
+        if kind in LEAD_EVENTS or kind.startswith(RECOVERY_PREFIX):
             db.execute("""
                 INSERT INTO dispatch_lead_delivery (event_id)
                 SELECT ? FROM dispatch_runs WHERE id = ? AND source_session_id IS NOT NULL
@@ -486,7 +521,9 @@ class Store:
             LEFT JOIN dispatch_runs run ON run.id = event.run_id
             LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
             LEFT JOIN dispatch_replies reply ON event.kind = 'reply' AND reply.id = event.request_id
-            WHERE ({where}) AND (event.kind <> 'question' OR event.id = run.question_version)
+            WHERE ({where}) AND (event.kind NOT IN ('question', 'recovery_question') OR event.id = run.question_version)
+                AND (event.kind NOT GLOB 'recovery_*' OR event.kind = 'recovery_question'
+                     OR (event.id = run.recovery_event AND NOT (run.{FINISHED})))
                 AND (event.kind <> 'queue_proposal' OR
                      (queue.proposal_id = event.id AND queue.approved = 0 AND queue.state = 'active'))
             ORDER BY event.id
@@ -517,6 +554,63 @@ class Store:
             item = db.execute("UPDATE dispatch_lead_delivery SET state = ? WHERE event_id = ? AND state = ?",
                               (after, event_id, before))
             return bool(item.rowcount)
+
+    @staticmethod
+    def _recovery_view(db, run) -> dict | None:
+        if not run["recovery_event"] or run["state"] in FINISHED_STATES:
+            return None
+        event = db.execute("""
+            SELECT event.id, event.kind, event.text, delivery.state AS delivery
+            FROM dispatch_events event LEFT JOIN dispatch_lead_delivery delivery ON delivery.event_id = event.id
+            WHERE event.id = ?
+        """, (run["recovery_event"],)).fetchone()
+        reason = event["kind"].removeprefix(RECOVERY_PREFIX)
+        next_step = RECOVERY[reason][1]
+        owner = "lead"
+        if run["question_id"]:
+            owner, next_step = "human", "Ответьте на открытый вопрос в карточке или ведущем чате."
+        elif reason in {"approval", "input", "limit", "busy", "uncertain", "stopped"}:
+            owner = "human"
+        elif event["delivery"] == "inbox":
+            owner, next_step = "human", "Откройте исходный ведущий чат и попросите разобрать остановку."
+        elif not next_step:
+            next_step = "Ведущий разбирает, как продолжить поручение."
+        return {"id": event["id"], "reason": reason, "text": event["text"], "owner": owner, "next_step": next_step}
+
+    @staticmethod
+    def _check_recovery(db, run, event_id: int, reasons: set[str]) -> None:
+        if (not event_id or event_id != run["recovery_event"] or run["state"] in FINISHED_STATES
+                or (run["manual_stop_turn"] and run["manual_stop_turn"] == run["turn_id"])):
+            raise DispatchError("Сверьте актуальную остановку. Ход, остановленный пользователем, ждёт его команды.")
+        recovery = Store._recovery_view(db, run)
+        queue = db.execute("""
+            SELECT 1 FROM dispatch_queues WHERE id = ? AND current_run = ? AND state <> 'finished' AND stop_turn IS NULL
+        """, (run["queue_id"], run["id"])).fetchone()
+        if not queue or recovery["reason"] not in reasons:
+            raise DispatchError("Для этой остановки сначала выполните условие, указанное в карточке.")
+
+    def record_recovery(self, run: dict, turn_id: str, reason: str, state: str) -> bool:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("""
+                SELECT * FROM dispatch_runs WHERE id = ?
+            """, (run["id"],)).fetchone()
+            if not current or current["state"] in FINISHED_STATES:
+                return False
+            if current["manual_stop_turn"] == turn_id and state == "idle":
+                reason, state = "stopped", "idle"
+            kind = RECOVERY_PREFIX + reason
+            detail = RECOVERY[reason][0]
+            event = db.execute("""
+                SELECT id FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
+            """, (run["id"], kind, turn_id)).fetchone()
+            event_id = event["id"] if event else self._event(db, run["id"], kind, detail, request_id=turn_id)
+            if (current["recovery_event"], current["state"], current["detail"]) == (event_id, state, detail):
+                return False
+            db.execute("""
+                UPDATE dispatch_runs SET state = ?, turn_id = ?, recovery_event = ?, detail = ? WHERE id = ?
+            """, (state, turn_id, event_id, detail, run["id"]))
+            return True
 
     def seen_lead_event(self, tasks_dir: Path, task_id: str, source: str, event_id: int) -> None:
         with self.connection() as db:
@@ -561,7 +655,8 @@ class Store:
             "id": queue["id"], "mode": queue["mode"], "state": state, "detail": queue["detail"],
             "max_tasks": queue["max_tasks"], "allowed_task_ids": json.loads(queue["task_ids"]),
             "started": sum(run["state"] != "queued" for run in history), "proposal": proposal,
-            "current": {"task_id": current["task_id"], **snapshot(current)} if current else None,
+            "current": ({"task_id": current["task_id"], **snapshot(current),
+                         "recovery": Store._recovery_view(db, current)} if current else None),
         }
 
     @staticmethod
@@ -634,6 +729,7 @@ class Store:
                 db.execute("""
                     UPDATE dispatch_queues SET state = 'paused', stop_turn = ?, detail = ? WHERE id = ?
                 """, (run["turn_id"], f"Остановка хода {run['task_id']} запрошена.", queue_id))
+                db.execute("UPDATE dispatch_runs SET manual_stop_turn = ? WHERE id = ?", (turn_id, run_id))
             elif operation in {"pause", "resume"}:
                 if operation == "resume" and queue["stop_turn"]:
                     raise DispatchError("Дождитесь подтверждения остановки хода.")
@@ -686,10 +782,10 @@ class Store:
                                (detail, queue_id))
                     self._queue_event(db, queue_id, "queue_paused", detail, current["task_id"])
                 return
+            if queue["state"] == "paused":
+                return
             if queue["max_tasks"] is not None and len(history) >= queue["max_tasks"]:
                 self._finish_queue(db, queue_id, "Проход завершён. Достигнут предел запусков.")
-                return
-            if queue["state"] == "paused":
                 return
             if current:
                 db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
@@ -791,7 +887,7 @@ class Store:
                 self._queue_event(db, run["queue_id"], "queue_paused", detail, run["task_id"])
 
     def queue_lead_action(self, run: dict, kind: str, text: str, request_id: str, stage: str,
-                          pipeline: Pipeline) -> dict:
+                          pipeline: Pipeline, event_id: int | None = None) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             latest = db.execute("""
@@ -809,6 +905,14 @@ class Store:
                 if previous["text"] != text:
                     raise DispatchError("Этот идентификатор уже использован для другого запроса.")
                 return dict(previous)
+            if kind == "recover":
+                self._check_recovery(db, run, event_id, RECOVERABLE)
+                if run["question_id"]:
+                    raise DispatchError("Сначала ответьте на открытый вопрос.")
+                if db.execute("""
+                    SELECT 1 FROM dispatch_lead_actions WHERE run_id = ? AND kind = 'recover' LIMIT 1
+                """, (run["id"],)).fetchone():
+                    raise DispatchError("Ведущий уже пытался восстановить поручение. Согласуйте следующий шаг с человеком.")
             pending = db.execute(f"""
                 SELECT {fields} FROM dispatch_lead_actions WHERE run_id = ?
                 AND (state IN ('queued', 'verifying') OR (kind = 'refresh' AND state = 'started'))
@@ -820,7 +924,7 @@ class Store:
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
             if kind == "return" and (run["state"] != "ready" or stage != _review_status(pipeline)):
                 raise DispatchError("Замечания можно передать после сдачи задачи на проверку.")
-            if kind == "resume" and (run["state"] in {"ready", "closed", "paused"}
+            if kind in {"resume", "recover"} and (run["state"] in {"ready", "closed", "paused"}
                                      or stage not in {pipeline.action("start"), pipeline.action("pick")}):
                 raise DispatchError("Возобновить можно прерванное или действующее поручение на рабочем этапе.")
             if kind == "refresh" and run["state"] in FINISHED_STATES:
@@ -879,26 +983,33 @@ class Store:
             """, (run_id, action_id, text)).fetchone():
                 raise DispatchError("Запрос сводки отсутствует или уже обработан.")
 
-    def open_question(self, run_id: int, text: str, request_id: str = "") -> None:
+    def open_question(self, run_id: int, text: str, request_id: str = "", *, recovery_id: int | None = None) -> None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute(f"""
-                SELECT question, question_id FROM dispatch_runs WHERE id = ? AND NOT ({FINISHED})
+                SELECT * FROM dispatch_runs WHERE id = ? AND NOT ({FINISHED})
             """, (run_id,)).fetchone()
             if run is None:
                 raise DispatchError("Поручение уже завершено.")
+            kind = "recovery_question" if recovery_id is not None else "question"
             if request_id:
                 previous = db.execute("""
-                    SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'question' AND request_id = ?
-                """, (run_id, request_id)).fetchone()
+                    SELECT text FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
+                """, (run_id, kind, request_id)).fetchone()
                 if previous is not None:
                     if previous["text"] != text:
                         raise DispatchError("Этот идентификатор уже использован для другого вопроса.")
                     return
             elif run["question"] == text:
                 return
+            if recovery_id is not None:
+                self._check_recovery(db, run, recovery_id, RECOVERABLE)
+                if db.execute("""
+                    SELECT 1 FROM dispatch_lead_actions WHERE run_id = ? AND state IN ('queued', 'verifying', 'started')
+                """, (run_id,)).fetchone():
+                    raise DispatchError("Для поручения уже отправляется инструкция ведущего.")
             question_id = run["question_id"] or uuid4().hex
-            version = self._event(db, run_id, "question", text, question_id, request_id or None)
+            version = self._event(db, run_id, kind, text, question_id, request_id or None)
             self._expire_queued_replies(db, run_id)
             db.execute("""
                 UPDATE dispatch_runs SET question = ?, question_id = ?, question_version = ?
@@ -1004,7 +1115,7 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     if run is None:
         return {"dispatch": None, "workspace": work}
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
-        "request", "context", "constraints", "events", "replies", "lead_action",
+        "request", "context", "constraints", "events", "replies", "lead_action", "recovery",
     )}, "summary": next((event for event in reversed(run["events"]) if event["kind"] == "summary"), None),
         "result": next((event for event in reversed(run["events"]) if event["kind"] == "ready"), None)}}
 
@@ -1017,11 +1128,30 @@ def lead_payload(event: dict) -> dict:
     payload["card"] = str(card) if card else None
     if event["queue_id"] is not None:
         payload["queue_id"] = event["queue_id"]
-    if event["kind"] == "question":
+    if event["kind"] in {"question", "recovery_question"}:
+        payload["kind"] = "question"
         payload.update(question_id=event["question_id"], question_version=event["id"])
     elif event["kind"] == "reply":
         payload.update(source=event["reply_source"], state=event["reply_state"],
                        question_version=event["reply_version"])
+    elif event["kind"].startswith(RECOVERY_PREFIX):
+        task_id, event_id = event["task_id"], event["id"]
+        payload["instruction"] = (
+            "Разбери остановку как ведущий. Сверь dispatch status задачи и dispatch queue status, "
+            "сравни ID остановки и поручения, прочитай согласованные границы. "
+            "На активном запросе Codex, при исчерпанном лимите, занятой сессии, явной остановке "
+            "или неизвестном исходе отправки сообщи условие продолжения, не запускай новый ход. "
+            "Если остановка допускает восстановление и у тебя есть безопасный следующий шаг, выполни "
+            f'dispatch resume {task_id} "конкретная инструкция" '
+            f'--event-id {event_id} --request-id recovery-{event_id}. '
+            "Не повторяй отклонённое или потенциально отклонённое действие и не обходи проверку разрешений. "
+            "Если для следующего шага нужен человек, сохрани конкретный вопрос с вариантами через "
+            f'dispatch question {task_id} "вопрос и варианты" '
+            f'--event-id {event_id} --request-id recovery-question-{event_id}. '
+            "Сообщи человеку следующий шаг и как ответить. "
+            "Для этих команд используй py tasks/set_status.py (python3 на macOS и Linux). "
+            "Пауза выдачи снимается только по отдельной команде пользователя."
+        )
     return payload
 
 
@@ -1041,25 +1171,47 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         raise DispatchError("Команда доступна в исходном ведущем чате поручения.", 403)
     if not run["session_id"]:
         raise DispatchError("Сессия исполнителя ещё не открылась. Проверьте состояние поручения.")
-    if not request_id.strip() or (operation == "return" and not text.strip()):
-        raise DispatchError("Укажите идентификатор запроса, а при возврате также замечания.", 400)
+    if not request_id.strip() or (operation in {"return", "recover", "recover-question"} and not text.strip()):
+        raise DispatchError("Укажите идентификатор запроса и текст инструкции, замечаний или вопроса.", 400)
+    if operation in {"recover", "recover-question"}:
+        if not event_id:
+            raise DispatchError("Укажите идентификатор остановки.", 400)
+        if not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+            raise DispatchError("Для восстановления нужны автономность и доверие Codex к папке проекта.", 403)
     task = parse_task(tasks_dir, task_id)
     if not task or stall_of(task["meta"])["paused"]:
         raise DispatchError("Карточка отсутствует или задача на паузе.")
     pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    stage = task["meta"].get("status", "")
+    if operation == "recover-question" and stage not in {pipeline.action("start"), pipeline.action("pick")}:
+        raise DispatchError("Разобрать остановку можно только у поручения на рабочем этапе.")
     with _delivery_lock:
         work = store.workspace(tasks_dir, task_id)
         if not work or not Path(run["cwd"]).is_dir() or work["cwd"] != run["cwd"]:
             raise DispatchError("Исходная рабочая папка исполнителя недоступна.")
         if operation == "return" and work["phase"] in {"confirmed", "cleaning", "integrated"}:
             raise DispatchError("Рабочая версия уже принята.")
-        action = store.queue_lead_action(run, operation, text.strip(), request_id.strip(),
-                                         task["meta"].get("status", ""), pipeline)
+        if operation == "recover-question":
+            record = store.find(tasks_dir, task_id, with_events=True)
+            recovery = next((event for event in record["events"] if event["id"] == event_id
+                             and event["kind"].removeprefix(RECOVERY_PREFIX) in RECOVERABLE), None)
+            if not recovery:
+                raise DispatchError("Остановка отсутствует в этом поручении.")
+            prompt = (f"{tasks_dir.parent.name} · {task_id}\n{recovery['text']}\n\n{text.strip()}\n\n"
+                      "Ответьте в карточке или в исходном ведущем чате.")
+            store.open_question(run["id"], prompt, f"{event_id}:{request_id.strip()}", recovery_id=event_id)
+            action = None
+        else:
+            action = store.queue_lead_action(
+                run, operation, text.strip(), f"recovery:{event_id}" if operation == "recover" else request_id.strip(),
+                stage, pipeline, event_id,
+            )
     try:
         process.ensure()
     except OSError:
         pass  # Запрос сохранён и доступен после восстановления диспетчера.
-    return {"action": action, **status(tasks_dir, task_id)}
+    result = status(tasks_dir, task_id)
+    return {"action": action, **result} if action else result
 
 
 def _workspace_session(work: dict, run: dict | None) -> str | None:
@@ -1087,11 +1239,12 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         run = snapshot(record)
         if not run or run["state"] != "ready":
             if run and run["state"] not in FINISHED_STATES:
+                run["recovery"] = record["recovery"]
                 # Версия вопроса также задаёт место пары реплик в диалоге.
                 replies = {reply["question_version"]: reply for reply in record["replies"]}
                 dialogue = []
                 for event in record["events"]:
-                    if event["kind"] == "question":
+                    if event["kind"] in {"question", "recovery_question"}:
                         version = event["id"]
                         dialogue.append({"kind": "question", "id": version, "text": event["text"]})
                         if version in replies:
@@ -1146,11 +1299,13 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
     for column in board["columns"]:
         for group in column["groups"]:
             for task in group["tasks"]:
-                state, has_question = markers.get(task["id"], (None, False))
+                state, has_question, has_recovery = markers.get(task["id"], (None, False, False))
                 if state == "running":
                     task["dispatch_running"] = True
                 if has_question:
                     task["dispatch_question"] = True
+                elif has_recovery:
+                    task["dispatch_recovery"] = True
                 if state == "ready" and column["status"] == review:
                     task["dispatch_ready"] = True
 
@@ -1754,8 +1909,14 @@ class Worker:
             self._update_state(run, "running", turn_id=turn_id)
 
     def _update_state(self, run: dict, state: str, **fields) -> None:
+        if state == "running":
+            fields["recovery_event"] = None
         updated = self.store.update(run["id"], state=state, **fields)
-        if updated and (state == "running") != (run["state"] == "running") and self.on_change is not None:
+        if (updated and (state == "running") != (run["state"] == "running") and self.on_change is not None):
+            self.on_change()
+
+    def _record_recovery(self, run: dict, turn_id: str, reason: str, state: str = "idle") -> None:
+        if self.store.record_recovery(run, turn_id, reason, state) and self.on_change is not None:
             self.on_change()
 
     def _observe(self, run: dict) -> None:
@@ -1766,13 +1927,20 @@ class Worker:
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail=f"Codex не открыл исходную сессию. {exc}")
-            self._update_state(run, "reconcile", detail="Codex не открыл исходную сессию.")
+            if run["in_open_queue"] and run["turn_id"]:
+                reason = "busy" if "active writer" in str(exc).casefold() else "unavailable"
+                self._record_recovery(run, run["turn_id"], reason, "reconcile")
+            else:
+                self._update_state(run, "reconcile", detail="Codex не открыл исходную сессию.")
             return
         except dispatch_codex.Unavailable:
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] in {"resume", "return"}:
                 self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
-            self._update_state(run, "reconcile", detail="Ждём доступа к сессии Codex.")
+            if run["in_open_queue"] and run["turn_id"] and not run["recovery_event"]:
+                self._record_recovery(run, run["turn_id"], "unavailable", "reconcile")
+            elif not run["recovery_event"]:
+                self._update_state(run, "reconcile", detail="Ждём доступа к сессии Codex.")
             return
         cwd = thread.get("cwd")
         project_cwd = Path(run["tasks_dir"]).parent
@@ -1801,7 +1969,11 @@ class Worker:
         if status.get("type") == "active":
             flags = status.get("activeFlags") or []
             waiting = "waitingOnUserInput" in flags or "waitingOnApproval" in flags
-            self._update_state(run, "input" if waiting else "running", turn_id=turn["id"], detail=None)
+            if waiting and run["in_open_queue"]:
+                reason = "approval" if "waitingOnApproval" in flags else "input"
+                self._record_recovery(run, turn["id"], reason, "input")
+            else:
+                self._update_state(run, "input" if waiting else "running", turn_id=turn["id"], detail=None)
             return
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
@@ -1819,6 +1991,22 @@ class Worker:
                 self.on_change()
             return
         detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
+        if (run["in_open_queue"] and status.get("type") in {"idle", "notLoaded"}
+                and outcome in {"failed", "interrupted", "completed"}):
+            if run["turn_id"] == turn["id"] and run["recovery_kind"] == "recovery_busy":
+                return  # Подключившийся человек освобождает сессию или продолжает исходный ход.
+            if run["question_id"] and outcome == "completed" and not run["recovery_event"]:
+                self._update_state(run, "idle", turn_id=turn["id"], detail=None)
+                return
+            error = turn.get("error") or {}
+            if error.get("codexErrorInfo") == "usageLimitExceeded":
+                reason = "limit"
+            elif any(item.get("status") == "declined" for item in turn.get("items", ())):
+                reason = "declined"
+            else:
+                reason = "unfinished" if outcome == "completed" else outcome
+            self._record_recovery(run, turn["id"], reason)
+            return
         if outcome == "inProgress":
             self._update_state(run, "reconcile", detail="Сверяем незавершённый ход Codex.")
         elif run["kind"] == "conflict" and not run["question_id"]:
@@ -1857,12 +2045,16 @@ class Worker:
         for event in self.store.pending_lead_events():
             lead = event["source_session_id"]
             state = event["delivery"]
+            recovery = (event["kind"].startswith(RECOVERY_PREFIX)
+                        and event["kind"] != "recovery_question")
             try:
                 thread = self.codex.read(lead)
             except dispatch_codex.Rejected:
-                self.store.move_lead_event(event["id"], "queued", "inbox")
+                self._lead_inbox(event)
                 continue
             except dispatch_codex.Unavailable:
+                if recovery and state == "queued":
+                    self._lead_inbox(event)
                 continue  # Входящие доступны и без локального App Server.
             status = (thread.get("status") or {}).get("type")
             if state == "verifying":
@@ -1872,23 +2064,33 @@ class Worker:
                         and item.get("text") for item in turn.get("items", ())):
                     self.store.move_lead_event(event["id"], state, "seen")
                 elif status in {"idle", "notLoaded"} and (not turn or turn.get("status") != "inProgress"):
-                    self.store.move_lead_event(event["id"], state, "inbox")
-                continue
-            if status == "notLoaded":
-                self.store.move_lead_event(event["id"], state, "inbox")
+                    self._lead_inbox(event)
                 continue
             cwd = thread.get("cwd")
-            if status != "idle" or not cwd or not Path(cwd).resolve().is_relative_to(Path(event["tasks_dir"]).parent):
+            in_project = cwd and Path(cwd).resolve().is_relative_to(Path(event["tasks_dir"]).parent)
+            if status == "notLoaded" and recovery and in_project:
+                try:
+                    self.codex.resume_thread(lead)
+                    thread = self.codex.read(lead)
+                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                    self._lead_inbox(event)
+                    continue
+                status = (thread.get("status") or {}).get("type")
+                in_project = thread.get("cwd") == cwd
+            if status in {"notLoaded", "systemError"} or (recovery and not in_project):
+                self._lead_inbox(event)
+                continue
+            if status != "idle" or not in_project:
                 continue
             if not self.store.move_lead_event(event["id"], state, "verifying"):
                 continue
             payload = lead_payload(event)
-            payload["instruction"] = (
+            payload.setdefault("instruction", (
                 "Это запись Taskmark для ведущего чата. Сверь её с поручением и сообщи пользователю. "
                 "Для вопроса вынеси на решение только то, что требует человека. Для сдачи укажи карточку, "
                 "сделанное, проверки, рабочую версию и пошаговую приёмку. "
                 "Решения и приёмку записывай только после ответа пользователя."
-            )
+            ))
             if event["kind"].startswith("queue_"):
                 payload["instruction"] = (
                     "Это событие прохода по очереди. Сверь проект и номер прохода командой dispatch queue status. "
@@ -1898,9 +2100,13 @@ class Worker:
             try:
                 self.codex.send_event(lead, json.dumps(payload, ensure_ascii=False))
             except dispatch_codex.Rejected:
-                self.store.move_lead_event(event["id"], "verifying", "inbox")
+                self._lead_inbox({**event, "delivery": "verifying"})
             except dispatch_codex.Unavailable:
                 pass  # Исход асинхронно сверяется по записи в исходной сессии.
+
+    def _lead_inbox(self, event: dict) -> None:
+        if self.store.move_lead_event(event["id"], event["delivery"], "inbox") and self.on_change is not None:
+            self.on_change()
 
     @staticmethod
     def _find_lead_event(thread: dict, event: dict) -> dict | None:
@@ -1930,6 +2136,12 @@ class Worker:
         elif action["kind"] == "return":
             instruction = ("Пользователь вернул задачу с проверки. Примени скилл fix-task в этой сессии "
                            "и исходной рабочей папке. Замечания пользователя:\n" + action["text"])
+        elif action["kind"] == "recover":
+            instruction = (
+                "Ведущий поручает продолжить работу в согласованных границах. Сверь карточку и имеющиеся правки. "
+                "Не повторяй отклонённое или потенциально отклонённое действие и не обходи запрос разрешения. "
+                "Инструкция ведущего:\n" + action["text"]
+            )
         else:
             instruction = ("Пользователь просит продолжить прерванную работу в этой сессии. "
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
@@ -1951,7 +2163,13 @@ class Worker:
                             if dispatch_codex.has_user_input({"turns": [turn]}, message))
                 self.store.update_lead_action(action, "started", turn["id"])
                 return False
-            self._update_state(run, "reconcile", detail="Сверяем продолжение с исходной сессией Codex.")
+            if kind == "recover" and latest.get("id") and latest["id"] != run["turn_id"]:
+                self.store.update_lead_action(action, "observing", latest["id"])
+                return False
+            if kind == "recover" and status in {"idle", "notLoaded"}:
+                self._record_recovery(run, run["turn_id"], "uncertain", "reconcile")
+            else:
+                self._update_state(run, "reconcile", detail="Сверяем продолжение с исходной сессией Codex.")
             return True
         if state == "started":
             if status not in {"idle", "notLoaded"}:
@@ -1962,14 +2180,26 @@ class Worker:
             else:
                 self.store.update_lead_action(action, "completed", action["turn_id"])
             return False
+        if kind == "recover" and (run["recovery_event"] != int(action["request_id"].removeprefix("recovery:"))
+                                  or run["manual_stop_turn"] == run["turn_id"]
+                                  or latest.get("id") != run["turn_id"]):
+            self.store.update_lead_action(action, "failed", detail="Исходный ход изменился. Сверьте состояние поручения.")
+            return False
         if status == "active":
-            if kind == "resume":
+            if kind in {"resume", "recover"}:
                 self.store.update_lead_action(action, "observing", latest.get("id"))
             return False
         if self.store.pending_replies(run["id"]):
             return True
         if status not in {"idle", "notLoaded"} or latest.get("status") == "inProgress":
             return False
+        if kind == "recover":
+            tasks_dir = Path(run["tasks_dir"])
+            task = parse_task(tasks_dir, run["task_id"])
+            if (not task or stall_of(task["meta"])["paused"] or not run["in_open_queue"]
+                    or not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent)):
+                self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
+                return False
         try:
             if status == "notLoaded":
                 self.codex.resume_thread(run["session_id"])
@@ -1980,6 +2210,8 @@ class Worker:
             turn_id = self.codex.start_turn(run["session_id"], message)
         except dispatch_codex.Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
+            if run["in_open_queue"] and run["turn_id"] and "active writer" in str(exc).casefold():
+                self._record_recovery(run, run["turn_id"], "busy")
         except dispatch_codex.Unavailable:
             if action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
@@ -1993,6 +2225,13 @@ class Worker:
     def _deliver_replies(self, run: dict, thread: dict) -> None:
         for reply in self.store.pending_replies(run["id"]):
             message = dispatch_codex.reply_input(reply)
+            if reply["question_kind"] == "recovery_question":
+                message = (
+                    "Ведущий согласовал с человеком следующий шаг для исходного поручения. "
+                    "Сверь карточку, границы задачи и имеющиеся правки. Сохрани ответ человека дословно и закрой вопрос. "
+                    "Учитывай ранее отклонённые действия и действующие ограничения Codex.\n\n"
+                    f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
+                )
             if reply["state"] == "verifying":
                 if dispatch_codex.has_user_input(thread, message):
                     if self.store.set_reply_state(reply, "delivered") and self.on_change is not None:

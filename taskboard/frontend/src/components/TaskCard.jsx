@@ -350,9 +350,10 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
             Агент работает
           </span>
         )}
-        {task.dispatch_question && (
+        {(task.dispatch_question || task.dispatch_recovery) && (
           <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
-            <span aria-hidden="true">?</span> Есть вопрос
+            <span aria-hidden="true">{task.dispatch_question ? '?' : '!'}</span>
+            {task.dispatch_question ? 'Есть вопрос' : 'Ход остановился'}
           </span>
         )}
         {task.dispatch_ready && (

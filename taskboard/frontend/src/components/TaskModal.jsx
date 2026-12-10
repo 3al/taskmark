@@ -170,6 +170,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
   const canResume = run.harness === 'codex' && run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
+  const recovery = run.recovery
   const hasDialogue = canResume && Boolean(run.dialogue?.length)
   const canReply = Boolean(autonomyEnabled && hasQuestion && canResume &&
     run.run_id && run.question_id && run.question_version)
@@ -183,9 +184,11 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
     if (checks === instructions) checks = null
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
-  const label = hasQuestion ? 'Открытый вопрос' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
-  const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label) : DISPATCH_LABELS[run.state] || label
-  const colors = hasQuestion ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
+  const label = hasQuestion ? 'Открытый вопрос'
+    : recovery ? 'Разбор остановки' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
+  const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label)
+    : recovery ? label : DISPATCH_LABELS[run.state] || label
+  const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
   return (
@@ -203,7 +206,14 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
       {reviewWorkspace?.phase === 'confirmed' && (
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
-      {run.detail && <p className="whitespace-pre-wrap break-words text-zinc-400">{run.detail}</p>}
+      {(recovery?.text || run.detail) && (
+        <p className="whitespace-pre-wrap break-words text-zinc-400">{recovery?.text || run.detail}</p>
+      )}
+      {recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
+      {recovery?.owner === 'human' && run.source_session_id && (
+        <CopyButton text={`/resume ${run.source_session_id}`} title="Скопировать /resume ведущего"
+                    label="Скопировать /resume ведущего" className="border border-zinc-600" />
+      )}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {canResume && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

@@ -79,6 +79,7 @@ class CodexFixture:
         self.lose_response = False
         self.suppress_turn = False
         self.interruptions = []
+        self.start_error = None
 
     def start_thread(self, cwd):
         session = f"session-{len(self.threads) + 1}"
@@ -86,6 +87,8 @@ class CodexFixture:
         return session
 
     def start_turn(self, session, prompt):
+        if self.start_error:
+            raise dispatch_codex.Rejected(self.start_error)
         self.sent.append((session, prompt))
         turns = self.threads[session]["turns"]
         turn_id = f"turn-{len(turns) + 1}" if turns else "first"
@@ -382,6 +385,179 @@ class DispatchTest(unittest.TestCase):
         resumed = self.request_run("status", task_id="TASK-041")["dispatch"]
         self.assertEqual((resumed["state"], resumed["session_id"], resumed["cwd"]),
                          ("running", run["session_id"], run["cwd"]))
+
+    def test_queue_recovery_reopens_unloaded_lead_and_continues_same_run_once(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        session = original["session_id"]
+        self.task("TASK-042", "development")
+        self.codex.threads["sender"] = {"cwd": str(self.tasks.parent), "turns": [], "status": {"type": "notLoaded"}}
+        self.codex.turn(session, original["turn_id"], "interrupted")
+        self.codex.threads[session]["status"] = {"type": "notLoaded"}
+        self.tick_queue()
+        lead, payload = self.codex.notifications[-1]
+        event = json.loads(payload)
+        self.assertEqual((lead, event["kind"], event["run_id"]), ("sender", "recovery_interrupted", original["run_id"]))
+        self.assertEqual(self.state()["recovery"]["id"], event["id"])
+        self.assertEqual(self.queue_command("status")["state"], "active")
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+
+        args = ("resume", "TASK-042", "Продолжи с локальной проверкой.", "--event-id", str(event["id"]),
+                "--request-id", "recovery-one")
+        accepted = self.command(*args)["action"]
+        self.worker.tick()  # Загружаем исходную сессию исполнителя.
+        self.codex.lose_response = True
+        self.worker.tick()
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.worker.tick()
+        repeat = self.command(*args[:-1], "recovery-duplicate")
+        self.assertEqual(repeat["action"]["id"], accepted["id"])
+        updated = self.state()
+        self.assertEqual(tuple(updated[key] for key in ("run_id", "session_id", "cwd")),
+                         tuple(original[key] for key in ("run_id", "session_id", "cwd")))
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertIn("Продолжи с локальной проверкой.", self.codex.sent[-1][1])
+        self.assertIn("отклонённое", self.codex.sent[-1][1])
+        self.queue_handoff("TASK-042", "recovered.txt")
+        self.codex.turn(session, "turn-2", "completed")
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "ready")
+        self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-041")
+
+    def test_queue_recovery_falls_back_to_board_and_answers_only_current_question(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        session = original["session_id"]
+        self.task("TASK-042", "development")
+        self.codex.turn(session, original["turn_id"], "failed")
+        self.tick_queue()
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.worker.tick()
+        recovery = self.state()["recovery"]
+        self.assertEqual(recovery["owner"], "human")
+        self.assertIn("ведущий чат", recovery["next_step"])
+        self.assertIn(recovery["id"], [event["id"] for event in self.command("inbox")["events"]])
+        first = self.command("question", "TASK-042", "Использовать данные А или Б?",
+                             "--event-id", str(recovery["id"]), "--request-id", "choice")["dispatch"]
+        second = self.command("question", "TASK-042", "Использовать тестовые данные А или Б?",
+                              "--event-id", str(recovery["id"]), "--request-id", "choice-v2")["dispatch"]
+        self.assertIn("TASK-042", self.state()["question"])
+        self.assertIn("Б", self.state()["question"])
+        board_request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+
+        def answer(question, request_id):
+            return api.api_dispatch_reply("TASK-042", api.DispatchReplyIn(
+                run_id=original["run_id"], session_id=session, question_id=question["question_id"],
+                question_version=question["question_version"], request_id=request_id, text="Б",
+            ), board_request)
+
+        with self.assertRaises(HTTPException) as stale:
+            answer(first, "old-answer")
+        self.assertEqual(stale.exception.status_code, 409)
+        answer(second, "current-answer")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.assertIn("Использовать тестовые данные А или Б?", self.codex.sent[-1][1])
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["replies"][-1]["state"], "delivered")
+
+    def test_queue_recovery_waits_for_permission_or_usage_limit(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        session = original["session_id"]
+        self.task("TASK-042", "development")
+        self.codex.threads[session]["status"]["activeFlags"] = ["waitingOnApproval"]
+        self.worker.tick()
+        waiting = self.state()["recovery"]
+        self.assertEqual(waiting["reason"], "approval")
+        self.assertIn("запрос разрешения", waiting["next_step"])
+        with self.assertRaises(HTTPException):
+            self.request_run("resume", "Продолжи", event_id=waiting["id"], request_id="pending")
+        self.codex.turn(session, original["turn_id"], "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {"codexErrorInfo": "usageLimitExceeded"}
+        self.worker.tick()
+        limited = self.state()["recovery"]
+        self.assertEqual(limited["reason"], "limit")
+        self.assertNotEqual(limited["id"], waiting["id"])
+        with self.assertRaises(HTTPException):
+            self.request_run("resume", "Продолжи", event_id=limited["id"], request_id="limited")
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_queue_recovery_does_not_override_explicit_stop_even_after_resuming_queue(self):
+        self.queue_board("TASK-042", "TASK-041")
+        plan = self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        self.queue_command("stop", queue_id=plan["id"], run_id=original["run_id"],
+                           turn_id=original["turn_id"], request_id="stop")
+        # Команда остановки могла быть сохранена до обновления диспетчера.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE dispatch_runs DROP COLUMN recovery_event")
+            db.execute("ALTER TABLE dispatch_runs DROP COLUMN manual_stop_turn")
+            db.execute("PRAGMA user_version = 4")
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.tick_queue()
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        stopped = self.state()["recovery"]
+        self.assertEqual(stopped["reason"], "stopped")
+        self.queue_command("resume", queue_id=plan["id"], request_id="resume-queue")
+        with self.assertRaises(HTTPException):
+            self.request_run("resume", "Продолжи", event_id=stopped["id"], request_id="try-recovery")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.request_run("resume", request_id="resume-task")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_queue_recovery_leaves_an_unconfirmed_new_turn_for_reconciliation(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        self.codex.turn(original["session_id"], original["turn_id"], "interrupted")
+        self.worker.tick()
+        event = self.state()["recovery"]["id"]
+        args = ("resume", "TASK-042", "Проверь локальный файл.", "--event-id", str(event), "--request-id", "lost")
+        self.command(*args)
+        self.codex.lose_response = self.codex.suppress_turn = True
+        self.worker.tick()
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.worker.tick()
+        self.assertEqual(self.state()["recovery"]["reason"], "uncertain")
+        self.assertEqual(self.command(*args)["action"]["state"], "verifying")
+        with self.assertRaises(HTTPException):
+            self.request_run("resume", request_id="different-request")
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_queue_recovery_reports_busy_executor_without_replaying_work(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        session = original["session_id"]
+        self.codex.turn(session, original["turn_id"], "interrupted")
+        self.worker.tick()
+        recovery = self.state()["recovery"]
+        self.request_run("resume", "Проверь локальный файл.", event_id=recovery["id"], request_id="busy")
+        self.codex.start_error = "thread already has an active writer"
+        self.tick_queue()
+        busy = self.state()["recovery"]
+        self.assertEqual(busy["reason"], "busy")
+        self.assertIn("Закройте подключение", busy["next_step"])
+        self.assertEqual(len(self.codex.sent), 1)
+        self.codex.start_error = None
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.request_run("resume", request_id="released")
+        self.worker.tick()
+        self.assertEqual(self.codex.sent[-1][0], session)
 
     def state(self):
         return api.api_task("TASK-042")["dispatch"]
@@ -1728,7 +1904,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)
                 WHERE state NOT IN ('ready', 'failed')
             """)
-            for column in ("kind", "resolution", "prior_turn_id"):
+            for column in ("kind", "resolution", "prior_turn_id", "recovery_event", "manual_stop_turn"):
                 db.execute(f"ALTER TABLE dispatch_runs DROP COLUMN {column}")
             db.execute("DROP INDEX dispatch_runs_queue")
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN queue_id")

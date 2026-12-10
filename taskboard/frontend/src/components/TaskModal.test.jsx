@@ -77,6 +77,28 @@ test('сохранённая связь с готовым блокером ви�
   expect(screen.getByRole('button', { name: 'TASK-002' })).toBeTruthy()
 })
 
+test('остановка показывает причину и помогает открыть исходный ведущий чат', async () => {
+  const dispatch = {
+    state: 'idle', harness: 'codex', session_id: 'executor-session', source_session_id: 'lead-session',
+    detail: 'Ход Codex завершился ошибкой.',
+    recovery: {
+      reason: 'failed', owner: 'human', text: 'Ход Codex завершился ошибкой.',
+      next_step: 'Откройте исходный ведущий чат и попросите разобрать остановку.',
+    },
+  }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  render(<TaskModal taskId="TASK-001" project="p" onClose={() => {}} />)
+  const block = await screen.findByRole('region', { name: 'Разбор остановки' })
+  expect(within(block).getByText(dispatch.recovery.text)).toBeTruthy()
+  expect(within(block).getByText(dispatch.recovery.next_step)).toBeTruthy()
+  fireEvent.click(within(block).getByRole('button', { name: 'Скопировать /resume ведущего' }))
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('/resume lead-session'))
+})
+
 test('поручение показывает открытый вопрос и копирует команду именно его сессии', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined)
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
