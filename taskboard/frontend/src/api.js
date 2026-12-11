@@ -50,6 +50,7 @@ export const api = {
   health: () => request('/api/health'),
   board: () => request('/api/board'),
   task: (id) => request(`/api/task/${id}`),
+  dispatchOverview: (signal) => request('/api/dispatch/overview', { signal }),
   dispatch: (id, project, signal) => request(`/api/dispatch/${encodeURIComponent(id)}?project=${encodeURIComponent(project || '')}`, { signal }),
   dispatchReply: (id, project, payload) =>
     request(`/api/dispatch/${encodeURIComponent(id)}/reply?project=${encodeURIComponent(project || '')}`, {

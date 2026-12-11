@@ -73,6 +73,7 @@ if sys.argv[1] == "timeout":
 
 class CodexFixture:
     def __init__(self):
+        self.models = {}
         self.threads = {}
         self.sent = []
         self.notifications = []
@@ -222,6 +223,126 @@ class DispatchTest(unittest.TestCase):
     def tick_queue(self):
         for _ in range(3):
             self.worker.tick()
+
+    def test_overview_reads_all_enabled_projects_and_live_queue(self):
+        self.enable()
+        config.save_project_config(self.second, {"autonomy_enabled": True})
+        self.project("ручной")
+        self.task("TASK-042", extra="paused: Ждём решение\n")
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(mode="confirm", all_tasks=True)
+        self.tick_queue()
+
+        projects = {p["name"]: p for p in api.api_dispatch_overview()["projects"]}
+        self.assertEqual(set(projects), {"проект", "второй"})
+        first = projects["проект"]
+        self.assertEqual((first["queue"]["total"], first["queue"]["available"], first["queue"]["stalled"]),
+                         (2, 1, 1))
+        self.assertEqual(first["queue"]["state"], "confirming")
+        self.assertEqual(first["queue"]["tasks"][0]["paused"], "Ждём решение")
+        self.assertEqual(projects["второй"]["queue"]["state"], "idle")
+
+        self.task("TASK-042")
+        self.task("TASK-043")
+        self.queue_board("TASK-043", "TASK-041", "TASK-042")
+        queue = next(p["queue"] for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        self.assertEqual([entry["id"] for entry in queue["tasks"]], ["TASK-043", "TASK-041", "TASK-042"])
+        self.assertEqual((queue["available"], queue["stalled"]), (3, 0))
+
+    def test_overview_counts_observed_chats_and_preserves_return_history(self):
+        self.codex.start_thread(self.tasks.parent)
+        lead = "session-1"
+        self.enable()
+        self.request_run(source=lead)
+        self.worker.tick()
+        session = self.state()["session_id"]
+        self.codex.turn(lead, "lead-turn", "inProgress")
+        self.codex.threads[lead]["model"] = "Модель ведущего"
+        self.worker.tick()
+        self.worker.observe_leads()
+        dashboard = api.api_dispatch_overview()
+        assignment = dashboard["projects"][0]["runs"][0]
+        self.assertEqual(dashboard["working_agents"], 2)
+        self.assertEqual({p["role"]: p["state"] for p in assignment["participants"]},
+                         {"lead": "working", "executor": "working"})
+        self.assertEqual(assignment["participants"][0]["model"], "Модель ведущего")
+
+        self.task("TASK-042", "development")
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.request_run("resume", source=lead, request_id="resume-1")
+        self.worker.tick()
+        self.request_run("checked", "Проверено", source=session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "turn-2", "completed")
+        self.worker.tick()
+        self.request_run("return", "Исправь замечание", source=lead, request_id="return-1")
+        self.worker.tick()
+        self.request_run("checked", "Повторно проверено", source=session)
+        self.codex.turn(session, "turn-3", "completed")
+        self.worker.tick()
+        self.worker.tick()
+
+        events = self.dispatch_history()["events"]
+        self.assertEqual([event["kind"] for event in events],
+                         ["launch", "work_started", "failed", "resumed", "ready", "returned", "ready"])
+        self.assertTrue(all(event["occurred_at"] and event["project"] == "проект"
+                            and event["task_id"] == "TASK-042" and event["run_id"] == assignment["run_id"]
+                            for event in events))
+        counts = api.api_dispatch_statistics("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z")
+        self.assertEqual(counts, {"ready": 1, "accepted": 0, "completed": 0})
+
+    def dispatch_history(self):
+        return api.api_dispatch_history("TASK-042", project="проект")
+
+    @staticmethod
+    def remove_history_migration(db):
+        db.execute("DROP INDEX dispatch_dated_events")
+        db.execute("DROP INDEX dispatch_event_run")
+        db.execute("DROP TABLE dispatch_participants")
+        db.execute("ALTER TABLE dispatch_events DROP COLUMN occurred_at")
+        db.execute("ALTER TABLE dispatch_runs DROP COLUMN route_status")
+
+    def test_history_upgrade_preserves_event_order_without_assigning_old_dates(self):
+        session = self.launch()
+        self.request_run("question", "Первый вопрос", source=session, request_id="first-question")
+        self.request_run("question", "Уточнение", source=session, request_id="clarify")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM dispatch_events WHERE kind IN ('launch', 'work_started')")
+            self.remove_history_migration(db)
+            db.execute("PRAGMA user_version = 5")
+
+        old_history = self.dispatch_history()["events"]
+        self.assertEqual([event["text"] for event in old_history], ["Первый вопрос", "Уточнение"])
+        self.assertEqual([event["occurred_at"] for event in old_history], [None, None])
+        self.request_run("question", "Новый вопрос", source=session, request_id="new-question")
+        upgraded = self.dispatch_history()["events"]
+        self.assertEqual(upgraded[:-1], old_history)
+        self.assertTrue(upgraded[-1]["occurred_at"])
+
+    def test_overview_shows_accepted_folder_and_statistics_ignore_undated_events(self):
+        cwd, _ = self.confirmed_workspace()
+        self.command("cleanup", "TASK-042", source="reviewer")
+        with patch.object(dispatch_git, "cleanup", side_effect=dispatch_git.CleanupPending("каталог занят")):
+            self.worker.tick()
+            self.worker.tick()
+
+        [folder] = api.api_dispatch_overview()["workspaces"]
+        self.assertEqual((folder["project"], folder["task_id"], folder["cwd"]),
+                         ("проект", "TASK-042", str(cwd)))
+        self.assertTrue(folder["accepted_at"])
+        self.assertEqual(folder["detail"],
+                         "Рабочая папка занята. Taskmark повторит очистку, когда она освободится")
+        events = self.dispatch_history()["events"]
+        self.assertEqual([event["kind"] for event in events if event["kind"] in {"accepted", "completed"}],
+                         ["accepted", "completed"])
+        beginning, end = "2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z"
+        self.assertEqual(api.api_dispatch_statistics(beginning, end), {"ready": 1, "accepted": 1, "completed": 1})
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE dispatch_events SET occurred_at = NULL WHERE kind = 'ready'")
+        self.assertEqual(api.api_dispatch_statistics(beginning, end), {"ready": 0, "accepted": 1, "completed": 1})
+        self.assertEqual([event["id"] for event in self.dispatch_history()["events"]],
+                         [event["id"] for event in events])
 
     def queue_handoff(self, task_id, filename):
         current = self.request_run("status", task_id=task_id)
@@ -499,6 +620,7 @@ class DispatchTest(unittest.TestCase):
                            turn_id=original["turn_id"], request_id="stop")
         # Команда остановки могла быть сохранена до обновления диспетчера.
         with closing(sqlite3.connect(self.path)) as db, db:
+            self.remove_history_migration(db)
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN recovery_event")
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN manual_stop_turn")
             db.execute("PRAGMA user_version = 4")
@@ -1899,6 +2021,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.request_run("question", "Продолжить сейчас?", session)
         # Индекс версии 1 ещё считает закрытое на паузе поручение активным.
         with closing(sqlite3.connect(self.path)) as db, db:
+            self.remove_history_migration(db)
             db.execute("DROP INDEX dispatch_one_per_cwd")
             db.execute("""
                 CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)

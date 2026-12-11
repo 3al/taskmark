@@ -6,6 +6,7 @@ import { taskCopyText } from './taskText'
 import Header from './components/Header'
 import Column, { CollapsedColumn } from './components/Column'
 import TaskModal from './components/TaskModal'
+import DispatcherPanel from './components/DispatcherPanel'
 import EpicModal from './components/EpicModal'
 import SliceModal from './components/SliceModal'
 import NewTaskModal from './components/NewTaskModal'
@@ -132,6 +133,8 @@ export default function App() {
   const [showRepair, setShowRepair] = useState(false)
   const [showUpdate, setShowUpdate] = useState(false)
   const [showAbout, setShowAbout] = useState(false)
+  const [showDispatcher, setShowDispatcher] = useState(false)
+  const [dispatchRevision, setDispatchRevision] = useState(0)
   // Точка у кнопки обновления. Читается из кэша сервера — сеть тут не задета
   const [updateAvailable, setUpdateAvailable] = useState(false)
   // Уведомления службы: живут только в открытой вкладке и только пока видны.
@@ -420,7 +423,10 @@ export default function App() {
   // Вторым каналом приезжает находка проверки обновлений: точка у кнопки
   // читается из кэша при загрузке и сама бы не зажглась (TASK-126)
   useEffect(() => subscribeChanges(
-    () => refresh(),
+    () => {
+      refresh()
+      if (showDispatcher) setDispatchRevision(revision => revision + 1)
+    },
     () => api.updateStatus()
       .then((s) => setUpdateAvailable(!!s.update_available && s.mode !== 'off'))
       .catch(() => { /* окно обновления покажет причину, доске это не мешает */ }),
@@ -434,7 +440,7 @@ export default function App() {
     // путём, что и по крестику, вместе с анимацией
     (key) => setNotices((prev) => prev.map(
       (n) => (n.key === key ? { ...n, dismissed: true } : n))),
-  ), [refresh])
+  ), [refresh, showDispatcher])
 
   const closeNotice = useCallback(
     (id) => setNotices((prev) => prev.filter((n) => n.id !== id)), [])
@@ -468,7 +474,13 @@ export default function App() {
     setTabProject(name)
     writeProjectUrl(name, false)
     resetProjectView()
-    refresh()
+    await refresh()
+  }
+
+  const openDispatcherTask = async (project, id) => {
+    await switchProject(project)
+    if (getTabProject() !== project) throw new Error('Проект задачи недоступен.')
+    showView({ task: id })
   }
 
   // «Назад» и «вперёд» браузера ходят по проектам вкладки
@@ -1045,6 +1057,7 @@ export default function App() {
         onOpenSettings={() => openSettings()}
         onOpenHelp={openHelp}
         onOpenAbout={() => setShowAbout(true)}
+        onOpenDispatcher={() => setShowDispatcher(true)}
         onOpenUpdate={() => setShowUpdate(true)}
         updateAvailable={updateAvailable}
         query={query}
@@ -1483,6 +1496,11 @@ export default function App() {
         </div>
       )}
 
+      {showDispatcher && (
+        <DispatcherPanel revision={dispatchRevision} onClose={() => setShowDispatcher(false)}
+                         covered={Boolean(openTask || openEpic || openSlice || showNewTask || showLogs)}
+                         onOpenTask={openDispatcherTask} />
+      )}
       {/* Открыли найденную задачу — совпадения подсвечены в её тексте */}
       {openTask && (
         <TaskModal

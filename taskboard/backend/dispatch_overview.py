@@ -1,0 +1,287 @@
+"""Обзор проектов, история поручений и статистика за период."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from backend import config, dispatch, registry
+from backend.board_parser import parse_board
+from backend.stall import annotate_stall
+from backend.statuses import is_terminal, load_pipeline
+from backend.task_parser import parse_task
+
+
+_STATISTICS = ("ready", "accepted", "completed")
+
+
+def _read_overview() -> tuple[list, list, dict, dict]:
+    if not dispatch.store.path.is_file():
+        return [], [], {}, {}
+    with dispatch.store.connection() as db:
+        db.execute("BEGIN")
+        # Закрытые поручения доступны через историю. Здесь нужны работа,
+        # остановки, проверка и отдельный список папок после приёмки.
+        runs = [dict(row) for row in db.execute("""
+            SELECT run.* FROM dispatch_runs run
+            WHERE run.id IN (
+                SELECT MAX(id) FROM dispatch_runs
+                WHERE kind <> 'discard' AND resolution IS NOT 'queue_invalidated'
+                GROUP BY tasks_dir, task_id
+            )
+            AND run.state NOT IN ('paused', 'closed')
+            AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
+                            AND event.kind IN ('accepted', 'completed'))
+            ORDER BY run.id DESC
+        """)]
+        for run in runs:
+            run["recovery"] = dispatch.Store._recovery_view(db, run)
+        run_by_id = {run["id"]: run for run in runs}
+        for run in runs:
+            run["events"] = []
+            run["replies"] = []
+        if run_by_id:
+            placeholders = ",".join("?" for _ in run_by_id)
+            for entry in db.execute(f"""
+                SELECT id, run_id, kind, text, occurred_at FROM dispatch_events
+                WHERE run_id IN ({placeholders}) ORDER BY id
+            """, tuple(run_by_id)):
+                run_by_id[entry["run_id"]]["events"].append(dict(entry))
+            for reply in db.execute(f"""
+                SELECT id, run_id, text, state, question_version FROM dispatch_replies
+                WHERE run_id IN ({placeholders}) ORDER BY question_version
+            """, tuple(run_by_id)):
+                run_by_id[reply["run_id"]]["replies"].append(dict(reply))
+        workspaces = [dict(row) for row in db.execute("""
+            SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
+                SELECT MAX(event.occurred_at) FROM dispatch_events event
+                JOIN dispatch_runs owner ON owner.id = event.run_id
+                WHERE owner.tasks_dir = work.tasks_dir AND owner.task_id = work.task_id
+                  AND event.kind = 'accepted'
+            ) AS accepted_at
+            FROM dispatch_workspaces work
+            WHERE work.phase IN ('confirmed', 'cleaning', 'integrated')
+            ORDER BY accepted_at, work.tasks_dir, work.task_id
+        """)]
+        queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
+            SELECT tasks_dir, source_session_id, mode, state, detail, candidate,
+                   proposal_id, approved, current_run
+            FROM dispatch_queues WHERE state <> 'finished'
+        """)}
+        observations = {row["session_id"]: dict(row) for row in db.execute("""
+            SELECT session_id, state, model, observed_at FROM dispatch_participants
+        """)}
+    return runs, workspaces, queues, observations
+
+
+def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
+    try:
+        board = parse_board(tasks_dir / cfg["board_file"], pipeline)
+    except (OSError, UnicodeError):
+        board = {"columns": []}
+    column = next((col for col in board["columns"] if col["status"] == pipeline.action("pick")), None)
+    tasks = []
+    if column:
+        annotate_stall(tasks_dir, {"columns": [column]}, pipeline)
+        for group in column["groups"]:
+            for task in group["tasks"]:
+                tasks.append({key: task[key] for key in ("id", "title", "stalled", "paused", "blocked_by")
+                              if key in task})
+    stalled = sum(bool(task.get("stalled")) for task in tasks)
+    state = current["state"] if current else "idle"
+    if state == "active" and current["proposal_id"] and not current["approved"]:
+        state = "confirming"
+    return {"tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
+            "state": state, "mode": current["mode"] if current else None,
+            "detail": current["detail"] if current else None}
+
+
+def _participant(role: str, session: str | None, observations: dict, cutoff: str) -> dict:
+    observation = observations.get(session, {})
+    fresh = observation.get("observed_at", "") >= cutoff
+    return {"role": role, "session_id": session, "model": observation.get("model"),
+            "state": observation["state"] if fresh else "unknown"}
+
+
+def _state(run: dict) -> str:
+    if run["question"]:
+        return "question"
+    reason = (run["recovery"] or {}).get("reason")
+    if _interrupted(run):
+        return "interrupted"
+    if reason == "stopped":
+        return "stopped"
+    if reason in {"approval", "input"}:
+        return "input"
+    return run["state"]
+
+
+def _interrupted(run: dict) -> bool:
+    reason = (run["recovery"] or {}).get("reason")
+    return (reason in dispatch.RECOVERABLE or bool(run["state"] == "failed" and run["turn_id"])
+            or (run["state"] == "idle" and run["detail"] in
+                {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
+
+
+def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
+    stages = [
+        {"id": "launch", "label": "Запуск", "occurred_at": None, "status": "future"},
+    ]
+    events = []
+    attempts = 0
+
+    def stage(key, label, date=None):
+        stages.append({"id": key, "label": label, "occurred_at": date, "status": "future"})
+
+    def work_stage():
+        if stages[-1]["id"] == "launch":
+            stage("work", "Работа")
+
+    for event in run["events"]:
+        kind = event["kind"]
+        when = event["occurred_at"]
+        if kind == "launch":
+            stages[0]["occurred_at"] = when
+        elif kind == "work_started":
+            work_stage()
+            stages[-1]["occurred_at"] = when
+        elif kind == "ready":
+            work_stage()
+            attempts += 1
+            stage(f"review-{attempts}", "Проверка" if attempts == 1 else "Повторная проверка", when)
+        elif kind == "returned":
+            work_stage()
+            stage(f"revision-{event['id']}", "Доработка", when)
+        elif kind == "accepted":
+            stage("accepted", "Принято", when)
+        elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or run["turn_id"]):
+            work_stage()
+        events.append({**event, "stage": stages[-1]["id"]})
+
+    if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
+        work_stage()
+    current = stages[-1]
+    for step in stages[:-1]:
+        step["status"] = "done"
+    if _interrupted(run):
+        current["status"] = "interrupted"
+    elif working and state in {"running", "question"}:
+        current["status"] = "working"
+    else:
+        current["status"] = "pending"
+    if not current["id"].startswith("review-"):
+        stage(f"review-{attempts + 1}", "Повторная проверка" if attempts else "Проверка")
+    if current["id"] == "launch":
+        stages.insert(1, {"id": "work", "label": "Работа", "occurred_at": None, "status": "future"})
+    stage("accepted", "Принято")
+    return stages, events
+
+
+def _workspace(work: dict, project: str) -> dict:
+    detail = work["detail"]
+    if detail and detail.startswith(("Сессия Codex этой задачи ещё открыта.",
+                                     "Очистка ждёт освобождения рабочей папки.")):
+        detail = dispatch.WORKSPACE_BUSY
+    return {"project": project, "task_id": work["task_id"], "cwd": work["cwd"], "detail": detail,
+            "accepted_at": work["accepted_at"], "phase": work["phase"]}
+
+
+def overview() -> dict:
+    runs, workspaces, queues, observations = _read_overview()
+    service = dispatch.process.service()
+    now = datetime.now(timezone.utc)
+    if not service["running"]:
+        cutoff = now.isoformat(timespec="microseconds")
+    else:
+        recent = (now - timedelta(seconds=20)).isoformat(timespec="microseconds")
+        cutoff = max(recent, service["started_at"] or recent)
+    projects = []
+    working = set()
+    by_project = defaultdict(list)
+    for run in runs:
+        by_project[run["tasks_dir"]].append(run)
+    accepted = {(work["tasks_dir"], work["task_id"]) for work in workspaces}
+    registered = {p["tasks_dir"]: p["name"] for p in registry.list_projects().get("projects", [])}
+    for path, name in registered.items():
+        tasks_dir = Path(path)
+        if not dispatch.enabled(tasks_dir):
+            continue
+        cfg = config.load_project_config(tasks_dir)
+        pipeline = load_pipeline(cfg)
+        assignments = []
+        queue = queues.get(path)
+        if queue:
+            lead = _participant("lead", queue["source_session_id"], observations, cutoff)
+            if lead["state"] == "working":
+                working.add(lead["session_id"])
+        for run in by_project[path]:
+            if run["state"] == "ready" and (path, run["task_id"]) in accepted:
+                continue
+            task = parse_task(tasks_dir, run["task_id"])
+            if not task:
+                continue
+            stage = task["meta"].get("status", "")
+            if is_terminal(pipeline, stage) or (run["state"] == "ready" and stage != dispatch._review_status(pipeline)):
+                continue
+            lead = _participant("lead", run["source_session_id"], observations, cutoff)
+            executor = _participant("executor", run["session_id"], observations, cutoff)
+            participants = [lead, executor]
+            working.update(p["session_id"] for p in participants if p["state"] == "working")
+            state = _state(run)
+            stages, events = _timeline(run, state, executor["state"] == "working")
+            assignments.append({
+                **dispatch.snapshot(run), "task_id": run["task_id"],
+                "title": task["meta"].get("title") or run["task_id"],
+                "display_state": state, "participants": participants, "recovery": run["recovery"],
+                "stages": stages, "events": events,
+                "dialogue": dispatch.dialogue_view(run, events, run["replies"]),
+                "can_reply": bool(run["question_id"] and run["question_version"] and run["session_id"]
+                                  and run["state"] not in dispatch.FINISHED_STATES),
+            })
+        projects.append({"name": name, "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
+    folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
+               if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]
+    return {"projects": projects, "workspaces": folders, "working_agents": len(working), "service": service}
+
+
+def history(project: str, task_id: str) -> dict:
+    record = next((p for p in registry.list_projects().get("projects", []) if p["name"] == project), None)
+    if record is None:
+        raise dispatch.DispatchError("Проект не найден.", 404)
+    if not dispatch.store.path.is_file():
+        return {"events": []}
+    with dispatch.store.connection() as db:
+        return {"events": [dict(row, project=project) for row in db.execute("""
+            SELECT event.id, run.task_id, event.run_id, event.kind, event.text, event.occurred_at
+            FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+            WHERE run.tasks_dir = ? AND run.task_id = ? ORDER BY event.id
+        """, (record["tasks_dir"], task_id))]}
+
+
+def statistics(start: str, end: str) -> dict:
+    def timestamp(value):
+        if value.endswith("Z"):
+            value = value.removesuffix("Z") + "+00:00"
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+    try:
+        beginning, ending = timestamp(start), timestamp(end)
+        if beginning >= ending:
+            raise ValueError
+    except (OverflowError, ValueError):
+        raise dispatch.DispatchError("Укажите начало и конец периода с часовым поясом.", 400) from None
+    counts = dict.fromkeys(_STATISTICS, 0)
+    if dispatch.store.path.is_file():
+        with dispatch.store.connection() as db:
+            counts.update(db.execute(f"""
+                SELECT kind, COUNT(*) FROM (
+                    SELECT DISTINCT event.kind, run.tasks_dir, run.task_id
+                    FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+                    WHERE event.kind IN {_STATISTICS} AND event.occurred_at >= ? AND event.occurred_at < ?
+                ) GROUP BY kind
+            """, (beginning, ending)))
+    return counts
