@@ -59,7 +59,7 @@ function ReplyForm({ taskId, project, run, onAccepted }) {
   )
 }
 
-export default function DispatchDialogue({ taskId, project, run, canReply }) {
+export default function DispatchDialogue({ taskId, project, run, canReply, showHeader = true }) {
   const [accepted, setAccepted] = useState(null)
   const log = useRef(null)
   const history = run.dialogue || []
@@ -74,10 +74,10 @@ export default function DispatchDialogue({ taskId, project, run, canReply }) {
 
   return (
     <div className="overflow-hidden rounded-md border border-zinc-700 bg-zinc-950 font-mono text-xs">
-      <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-zinc-900 px-3 py-2">
+      {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-zinc-900 px-3 py-2">
         <span className="font-semibold text-zinc-100">Codex</span>
         <span className="break-all text-zinc-400">{run.session_id}</span>
-      </div>
+      </div>}
       <ol ref={log} aria-label="Диалог с исполнителем" aria-live="polite"
           className="max-h-64 space-y-3 overflow-y-auto p-3">
         {entries.map((entry) => (

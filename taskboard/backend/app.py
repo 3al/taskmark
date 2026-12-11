@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -162,7 +162,8 @@ _request_project: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 # Пути, которым проект вкладки не нужен. Список проектов — то, чем вкладка
 # выбирает, куда перейти, когда её проект убрали: отказывать ему значит
 # оставить вкладку без выхода. SSE — общий канал всех проектов
-_PROJECT_FREE = ("/api/projects", "/api/events")
+_PROJECT_FREE = ("/api/projects", "/api/events", "/api/dispatch/overview",
+                 "/api/dispatch/statistics", "/api/dispatch/history/")
 
 
 class _ProjectScope:
@@ -1157,6 +1158,33 @@ def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
     try:
         return dispatch.queue_command(tasks_dir, body.session_id, body.operation,
                                       **body.model_dump(exclude={"tasks_dir", "session_id", "operation"}))
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.get("/api/dispatch/overview")
+def api_dispatch_overview() -> dict:
+    """Панель диспетчера по проектам."""
+    return dispatch_overview.overview()
+
+
+@app.get("/api/dispatch/history/{task_id}")
+def api_dispatch_history(task_id: str, project: str) -> dict:
+    """История поручений задачи."""
+    try:
+        return dispatch_overview.history(project, task_id)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+
+
+@app.get("/api/dispatch/statistics")
+def api_dispatch_statistics(start: str, end: str) -> dict:
+    """Число задач со сдачей, приёмкой и закрытием за период.
+
+    Начало включается, конец исключается. Обе границы в ISO 8601 с часовым поясом.
+    """
+    try:
+        return dispatch_overview.statistics(start, end)
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 

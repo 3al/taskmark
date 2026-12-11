@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from errno import EACCES, EBUSY, EPERM
 import os
 from pathlib import Path
 import stat
@@ -13,6 +14,7 @@ from backend.proc import no_window_flags
 
 
 WORKTREES = ".taskmark-worktrees"
+CLEANUP_BUSY_DETAIL = "Очистка ждёт освобождения рабочей папки. Закройте приложение, которое её удерживает."
 
 
 class WorkspaceError(Exception):
@@ -24,7 +26,7 @@ class UnsavedWorkspace(WorkspaceError):
 
 
 class CleanupPending(WorkspaceError):
-    """Git снял регистрацию, но рабочий каталог пока занят."""
+    """Рабочий каталог пока занят и очистку можно повторить."""
 
 
 def git(cwd: Path, *args: str, check: bool = True, data: str | None = None,
@@ -287,10 +289,14 @@ def cleanup(work: dict) -> None:
                 _unlink_tasks(shared)
         try:
             git(root, "worktree", "remove", str(cwd))
-        except WorkspaceError:
+        except WorkspaceError as exc:
             if _registered_for_cleanup(root, cwd, ref):
                 if cwd.exists() and not _shared_link(shared, tasks_dir):
                     _link_tasks(shared, tasks_dir)
+                message = str(exc).casefold()
+                if any(reason in message for reason in ("permission denied", "device or resource busy",
+                                                        "being used by another process")):
+                    raise CleanupPending(CLEANUP_BUSY_DETAIL) from exc
                 raise
 
     tip = git(root, "rev-parse", "--verify", ref, check=False)
@@ -328,8 +334,10 @@ def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path) -> None:
         cwd.rmdir()
     except FileNotFoundError:
         pass
-    except PermissionError as exc:
-        raise CleanupPending("Очистка ждёт освобождения рабочей папки. Закройте приложение, которое её удерживает.") from exc
+    except OSError as exc:
+        if exc.errno not in {EACCES, EBUSY, EPERM}:
+            raise
+        raise CleanupPending(CLEANUP_BUSY_DETAIL) from exc
 
 
 def _saved_commit(root: Path, commit_id: str) -> bool:

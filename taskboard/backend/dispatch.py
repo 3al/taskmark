@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,8 @@ FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
+PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
+                "queue_issue_paused", "queue_issue_resumed")
 LEAD_ACTIONS = {"refresh", "resume", "return", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
 RECOVERY = {
@@ -47,7 +50,13 @@ RECOVERY = {
     "stopped": ("Ход остановлен по команде пользователя.", "Попросите ведущего продолжить задачу, когда будете готовы."),
 }
 RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
+STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped"}}
 TASK_ID = re.compile(r"TASK-[0-9]{3,}")
+WORKSPACE_BUSY = "Рабочая папка занята. Taskmark повторит очистку, когда она освободится"
+
+
+def event_time() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 class DispatchError(Exception):
@@ -131,7 +140,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 5:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 6:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -176,7 +185,23 @@ class Store:
                             SELECT stop_turn FROM dispatch_queues WHERE current_run = dispatch_runs.id
                         ) WHERE id IN (SELECT current_run FROM dispatch_queues WHERE stop_turn IS NOT NULL)
                     """)
-                    db.execute("PRAGMA user_version = 5")
+                if version < 6:
+                    db.execute("ALTER TABLE dispatch_events ADD COLUMN occurred_at TEXT")
+                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN route_status TEXT")
+                    db.execute("""
+                        CREATE TABLE dispatch_participants (
+                            session_id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL,
+                            model TEXT, observed_at TEXT NOT NULL
+                        )
+                    """)
+                    db.execute("""
+                        CREATE INDEX dispatch_event_run ON dispatch_events(run_id, id)
+                    """)
+                    db.execute("""
+                        CREATE INDEX dispatch_dated_events ON dispatch_events(kind, occurred_at)
+                        WHERE occurred_at IS NOT NULL
+                    """)
+                    db.execute("PRAGMA user_version = 6")
                 db.commit()
             yield db
 
@@ -193,9 +218,9 @@ class Store:
                 return None
             run = dict(row)
             if with_events:
-                events = db.execute("""
+                events = db.execute(f"""
                     SELECT id, run_id, kind, text, question_id FROM dispatch_events
-                    WHERE run_id = ? ORDER BY id
+                    WHERE run_id = ? AND kind NOT IN {PANEL_EVENTS} ORDER BY id
                 """, (run["id"],))
                 run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
                 run["replies"] = [dict(reply) for reply in db.execute("""
@@ -348,6 +373,7 @@ class Store:
         """, (str(tasks_dir), task_id, work["cwd"], source, text, context, constraints,
               "running" if local else "queued", source if local else None,
               "local" if local else "development", queue_id))
+        Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
         return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
 
     @staticmethod
@@ -398,13 +424,20 @@ class Store:
         """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
         return Store._workspace(db, tasks_dir, task_id)
 
-    def change_workspace(self, work: dict, **fields) -> bool:
+    def change_workspace(self, work: dict, *, record_acceptance: bool = False, **fields) -> bool:
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self.connection() as db:
             item = db.execute(f"""
                 UPDATE dispatch_workspaces SET {assignments}
                 WHERE tasks_dir = ? AND task_id = ? AND phase = ?
             """, (*fields.values(), work["tasks_dir"], work["task_id"], work["phase"]))
+            if item.rowcount and record_acceptance:
+                run = db.execute("""
+                    SELECT id FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
+                    AND kind IN ('development', 'local') ORDER BY id DESC LIMIT 1
+                """, (work["tasks_dir"], work["task_id"])).fetchone()
+                if run:
+                    self._fact(db, run["id"], "accepted", "Человек подтвердил приёмку.", "accepted")
             return item.rowcount > 0
 
     def pending_workspaces(self) -> list[dict]:
@@ -483,21 +516,30 @@ class Store:
             """, (str(tasks_dir), task_id))
             return True
 
-    def update(self, run_id: int, **fields) -> bool:
+    def update(self, run_id: int, *, resumed: bool = False, **fields) -> bool:
         # Имена столбцов задаёт только диспетчер. Полученные данные идут параметрами.
         assignments = ", ".join(f"{field} = ?" for field in fields)
         with self.connection() as db:
             item = db.execute(f"UPDATE dispatch_runs SET {assignments} WHERE id = ? AND NOT ({FINISHED})",
                               (*fields.values(), run_id))
+            if item.rowcount and fields.get("state") == "running" and fields.get("turn_id"):
+                db.execute("""
+                    INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
+                    SELECT ?, 'work_started', 'Исполнитель начал работу.', 'first', ?
+                    WHERE EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'launch')
+                    ON CONFLICT(run_id, kind, request_id) DO NOTHING
+                """, (run_id, event_time(), run_id))
+                if resumed:
+                    self._fact(db, run_id, "resumed", "Поручение возобновлено.", fields["turn_id"])
             return item.rowcount > 0
 
     @staticmethod
     def _event(db, run_id: int, kind: str, text: str, question_id: str | None = None,
                request_id: str | None = None) -> int:
         event_id = db.execute("""
-            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id)
-            VALUES (?, ?, ?, ?, ?)
-        """, (run_id, kind, text, question_id, request_id)).lastrowid
+            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id, occurred_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (run_id, kind, text, question_id, request_id, event_time())).lastrowid
         if kind in LEAD_EVENTS or kind.startswith(RECOVERY_PREFIX):
             db.execute("""
                 INSERT INTO dispatch_lead_delivery (event_id)
@@ -505,6 +547,62 @@ class Store:
                     AND source_session_id IS NOT session_id AND kind = 'development'
             """, (event_id, run_id))
         return event_id
+
+    @staticmethod
+    def _fact(db, run_id: int, kind: str, text: str, key: str) -> None:
+        db.execute("""
+            INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, kind, request_id) DO NOTHING
+        """, (run_id, kind, text, key, event_time()))
+
+    def observe_participant(self, session: str, state: str, model: str | None = None) -> None:
+        with self.connection() as db:
+            db.execute("""
+                INSERT INTO dispatch_participants (session_id, state, model, observed_at)
+                VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
+                    state = excluded.state, model = COALESCE(excluded.model, model),
+                    observed_at = excluded.observed_at
+            """, (session, state, model, event_time()))
+
+    def lead_sessions(self) -> list[str]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [row[0] for row in db.execute(f"""
+                SELECT source_session_id FROM dispatch_runs AS run
+                WHERE source_session_id IS NOT NULL AND source_session_id IS NOT session_id
+                  AND id IN (SELECT MAX(id) FROM dispatch_runs WHERE kind <> 'discard'
+                             AND resolution IS NOT 'queue_invalidated' GROUP BY tasks_dir, task_id)
+                  AND (NOT ({FINISHED}) OR (
+                    state = 'ready'
+                    AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = run.id
+                                    AND kind IN ('accepted', 'completed'))
+                  ))
+                UNION SELECT source_session_id FROM dispatch_queues WHERE state <> 'finished'
+            """)]
+
+    def route_candidates(self) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT id, tasks_dir, task_id, route_status,
+                       EXISTS(SELECT 1 FROM dispatch_events WHERE run_id = run.id AND kind = 'launch') AS launched
+                FROM dispatch_runs run
+                WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE kind IN ('development', 'local')
+                             GROUP BY tasks_dir, task_id)
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = run.id AND kind = 'completed')
+            """)]
+
+    def observe_route(self, run: dict, status: str, closed: bool, label: str) -> None:
+        if status == run["route_status"]:
+            return
+        with self.connection() as db:
+            updated = db.execute("""
+                UPDATE dispatch_runs SET route_status = ? WHERE id = ? AND route_status IS ?
+            """, (status, run["id"], run["route_status"]))
+            if updated.rowcount and closed and (run["route_status"] or run["launched"]):
+                self._fact(db, run["id"], "completed", f"Задача закрыта. Статус «{label}».", "closed")
 
     @staticmethod
     def _lead_events(db, where: str, args: tuple) -> list[dict]:
@@ -631,8 +729,8 @@ class Store:
     @staticmethod
     def _queue_event(db, queue_id: int, kind: str, text: str, task_id: str | None = None) -> int:
         event = db.execute("""
-            INSERT INTO dispatch_events (queue_id, kind, text, task_id) VALUES (?, ?, ?, ?)
-        """, (queue_id, kind, text, task_id))
+            INSERT INTO dispatch_events (queue_id, kind, text, task_id, occurred_at) VALUES (?, ?, ?, ?, ?)
+        """, (queue_id, kind, text, task_id, event_time()))
         db.execute("INSERT INTO dispatch_lead_delivery (event_id) VALUES (?)", (event.lastrowid,))
         return event.lastrowid
 
@@ -739,6 +837,11 @@ class Store:
                         UPDATE dispatch_queues SET state = ?, detail = NULL, candidate = NULL,
                             proposal_id = NULL, approved = 0 WHERE id = ?
                     """, (state, queue_id))
+                    if queue["current_run"]:
+                        kind = "queue_issue_paused" if state == "paused" else "queue_issue_resumed"
+                        text = ("Запуск следующих задач приостановлен." if state == "paused"
+                                else "Выдача следующих задач возобновлена.")
+                        self._fact(db, queue["current_run"], kind, text, request_id)
             elif operation == "finish":
                 if queue["stop_turn"]:
                     raise DispatchError("Дождитесь подтверждения остановки хода.")
@@ -961,6 +1064,7 @@ class Store:
                                (action["prior_state"], detail, action["run_id"]))
                 self._event(db, action["run_id"], "blocked", detail)
             if item.rowcount and state == "started" and action["kind"] == "return":
+                self._fact(db, action["run_id"], "returned", action["text"], action["id"])
                 db.execute("UPDATE dispatch_runs SET checks = NULL WHERE id = ?", (action["run_id"],))
                 db.execute("""
                     UPDATE dispatch_workspaces SET phase = 'published', detail = NULL
@@ -968,6 +1072,8 @@ class Store:
                         SELECT tasks_dir, task_id FROM dispatch_runs WHERE id = ?
                     )
                 """, (action["run_id"],))
+            if item.rowcount and state == "started" and action["kind"] in {"resume", "recover"}:
+                self._fact(db, action["run_id"], "resumed", "Поручение возобновлено.", turn_id)
             return bool(item.rowcount)
 
     def record_summary(self, run_id: int, action_id: str, text: str) -> None:
@@ -1232,6 +1338,24 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
     return result
 
 
+def dialogue_view(run: dict, events: list[dict], replies: list[dict]) -> list[dict]:
+    # Версия вопроса также задаёт место пары реплик в диалоге.
+    by_version = {reply["question_version"]: reply for reply in replies}
+    dialogue = []
+    for event in events:
+        if event["kind"] in {"question", "recovery_question"}:
+            version = event["id"]
+            dialogue.append({"kind": "question", "id": version, "text": event["text"]})
+            if version in by_version:
+                reply = by_version[version]
+                dialogue.append({"kind": "reply", **{key: reply[key] for key in
+                                 ("id", "text", "state", "question_version")}})
+    # В старых базах открытый вопрос мог предшествовать журналу.
+    if run["question"] and not any(entry["id"] == run["question_version"] for entry in dialogue):
+        dialogue.append({"kind": "question", "id": run["question_version"], "text": run["question"]})
+    return dialogue
+
+
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
                   pipeline: Pipeline | None = None) -> dict | None:
     try:
@@ -1240,21 +1364,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         if not run or run["state"] != "ready":
             if run and run["state"] not in FINISHED_STATES:
                 run["recovery"] = record["recovery"]
-                # Версия вопроса также задаёт место пары реплик в диалоге.
-                replies = {reply["question_version"]: reply for reply in record["replies"]}
-                dialogue = []
-                for event in record["events"]:
-                    if event["kind"] in {"question", "recovery_question"}:
-                        version = event["id"]
-                        dialogue.append({"kind": "question", "id": version, "text": event["text"]})
-                        if version in replies:
-                            reply = replies[version]
-                            dialogue.append({"kind": "reply", **{key: reply[key] for key in
-                                             ("id", "text", "state", "question_version")}})
-                # В старых базах открытый вопрос мог предшествовать журналу.
-                if run["question"] and not any(entry["id"] == run["question_version"] for entry in dialogue):
-                    dialogue.append({"kind": "question", "id": run["question_version"], "text": run["question"]})
-                run["dialogue"] = dialogue
+                run["dialogue"] = dialogue_view(run, record["events"], record["replies"])
             return run
         if task_status is None:
             task = parse_task(tasks_dir, task_id)
@@ -1606,7 +1716,7 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                 notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
                 if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
                     append_note(Path(tasks_dir) / task["file"], decision, "человек")
-                store.change_workspace(work, phase="confirmed")
+                store.change_workspace(work, phase="confirmed", record_acceptance=True)
             elif work["phase"] in {"confirmed", "integrated"} and review and stage in pipeline.forward(review):
                 _ensure_integration_worker()
                 store.change_workspace(work, phase="cleaning", detail=None)
@@ -1821,6 +1931,47 @@ class Worker:
         for work in self.store.idle_workspaces():
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
                 self._discard_cancelled(work)
+        self.observe_routes()
+
+    def observe_routes(self) -> None:
+        projects = {p["tasks_dir"] for p in registry.list_projects().get("projects", [])}
+        pipelines = {}
+        for run in self.store.route_candidates():
+            tasks_dir = Path(run["tasks_dir"])
+            if run["tasks_dir"] not in projects:
+                continue
+            try:
+                task = parse_task(tasks_dir, run["task_id"])
+                if not task:
+                    continue
+                if tasks_dir not in pipelines:
+                    pipelines[tasks_dir] = load_pipeline(config.load_project_config(tasks_dir))
+                pipeline = pipelines[tasks_dir]
+                status = task["meta"].get("status", "")
+                closed = is_terminal(pipeline, status) and not (pipeline.get(status) or {}).get("offramp")
+                self.store.observe_route(run, status, closed, pipeline.label_of(status))
+            except (OSError, UnicodeError):
+                continue
+
+    def observe_leads(self) -> None:
+        for session in self.store.lead_sessions():
+            try:
+                thread = self.codex.read(session, include_turns=False)
+            except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                self.store.observe_participant(session, "unknown")
+            else:
+                self._observe_participant(session, thread)
+
+    def _observe_participant(self, session: str, thread: dict) -> None:
+        status = thread.get("status") or {}
+        active = status.get("type") == "active"
+        flags = status.get("activeFlags") or []
+        if active:
+            state = "waiting" if {"waitingOnUserInput", "waitingOnApproval"}.intersection(flags) else "working"
+        else:
+            state = "idle" if status.get("type") in {"idle", "notLoaded"} else "unknown"
+        model = thread.get("model") or self.codex.models.get(session)
+        self.store.observe_participant(session, state, model if isinstance(model, str) else None)
 
     def _discard_cancelled(self, work: dict) -> None:
         key = (work["tasks_dir"], work["task_id"])
@@ -1907,11 +2058,18 @@ class Worker:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
             self._update_state(run, "running", turn_id=turn_id)
+            self.store.observe_participant(session, "working", self.codex.models.get(session))
 
     def _update_state(self, run: dict, state: str, **fields) -> None:
+        resumed = False
         if state == "running":
             fields["recovery_event"] = None
-        updated = self.store.update(run["id"], state=state, **fields)
+            interrupted = (run.get("recovery_kind") in STOPPED_EVENTS
+                           or (run["turn_id"] is not None and run["manual_stop_turn"] == run["turn_id"])
+                           or (run["state"] == "idle" and run["detail"] in
+                               {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
+            resumed = bool(interrupted and fields.get("turn_id") != run["turn_id"])
+        updated = self.store.update(run["id"], state=state, resumed=resumed, **fields)
         if (updated and (state == "running") != (run["state"] == "running") and self.on_change is not None):
             self.on_change()
 
@@ -1924,6 +2082,7 @@ class Worker:
         try:
             thread = self.codex.read(run["session_id"])
         except dispatch_codex.Rejected as exc:
+            self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail=f"Codex не открыл исходную сессию. {exc}")
@@ -1934,6 +2093,7 @@ class Worker:
                 self._update_state(run, "reconcile", detail="Codex не открыл исходную сессию.")
             return
         except dispatch_codex.Unavailable:
+            self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] in {"resume", "return"}:
                 self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
@@ -1951,6 +2111,7 @@ class Worker:
                 self.store.update_lead_action(action, "failed", detail="Рабочая папка сессии Codex изменилась.")
             self._update_state(run, "reconcile", detail="Рабочая папка сессии изменилась.")
             return
+        self._observe_participant(run["session_id"], thread)
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
             return
         self._deliver_replies(run, thread)
@@ -2220,6 +2381,7 @@ class Worker:
         else:
             self.store.update_lead_action(action, "started", turn_id)
             self._update_state(run, "running", turn_id=turn_id, detail=None)
+            self.store.observe_participant(run["session_id"], "working")
         return True
 
     def _deliver_replies(self, run: dict, thread: dict) -> None:
@@ -2337,11 +2499,13 @@ class Worker:
         else:
             try:
                 dispatch_git.cleanup(work)
-            except dispatch_git.CleanupPending as exc:
-                phase, detail = "cleaning", str(exc)
+            except dispatch_git.CleanupPending:
+                phase, detail = "cleaning", dispatch_git.CLEANUP_BUSY_DETAIL
                 if codex_status == "idle":
                     detail = ("Сессия Codex этой задачи ещё открыта. Если она удерживает рабочую папку, "
                               "закройте подключение к ней. Очистка продолжится после освобождения папки.")
+            except PermissionError:
+                phase, detail = "cleaning", dispatch_git.CLEANUP_BUSY_DETAIL
             except (dispatch_git.WorkspaceError, OSError) as exc:
                 phase, detail = "integrated", str(exc)
             else:
@@ -2366,7 +2530,7 @@ class Worker:
                         raise DispatchError("Карточка больше не находится на проверке.")
                 dispatch_git.apply(work)
                 _record_integration(work, legacy_acceptance=True)
-                self.store.change_workspace(work, phase="cleaning", detail=None)
+                self.store.change_workspace(work, phase="cleaning", detail=None, record_acceptance=True)
             elif not self._on_review(work):
                 raise DispatchError("Карточка больше не находится на проверке.")
             elif phase == "conflict":
@@ -2378,7 +2542,8 @@ class Worker:
                     self.store.change_workspace(work, phase="conflict", merge_tip=tip, source_commit=source)
                 elif merged_tree == dispatch_git.value(Path(work["cwd"]), "rev-parse", tip + "^{tree}"):
                     _record_integration({**work, "integration_commit": None}, legacy_acceptance=True)
-                    self.store.change_workspace(work, phase="cleaning", detail=None, integration_commit=None)
+                    self.store.change_workspace(work, phase="cleaning", detail=None, integration_commit=None,
+                                                record_acceptance=True)
                 else:
                     commit = dispatch_git.commit(Path(work["cwd"]), merged_tree, tip,
                                                  f"{work['task_id']}: принятые правки")
@@ -2397,6 +2562,7 @@ class Process:
     def __init__(self):
         self.lock = Lock()
         self.child = None
+        self.started_at = None
         self.on_change: Callable[[], None] | None = None
 
     def ensure(self) -> None:
@@ -2410,7 +2576,13 @@ class Process:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=no_window_flags(),
             )
+            self.started_at = event_time()
             Thread(target=self._listen, args=(self.child.stdout,), daemon=True).start()
+
+    def service(self) -> dict:
+        with self.lock:
+            running = self.child is not None and self.child.poll() is None
+            return {"running": running, "started_at": self.started_at if running else None}
 
     def _listen(self, stream) -> None:
         with stream:
@@ -2439,6 +2611,7 @@ class Process:
                 self.child.terminate()
                 self.child.wait(timeout=2)
             self.child = None
+            self.started_at = None
 
 
 process = Process()
@@ -2469,6 +2642,15 @@ def main() -> None:
         sys.stdout.buffer.flush()
 
     worker = Worker(store, dispatch_codex.Codex(), on_change=notify_change)
+    observer = Worker(store, dispatch_codex.Codex())
+
+    def observe_leads():
+        while not stop.is_set():
+            try:
+                observer.observe_leads()
+            except (OSError, sqlite3.Error):
+                pass
+            stop.wait(3)
     store.path.parent.mkdir(parents=True, exist_ok=True)
     # При аварийном завершении Taskmark предыдущее дочернее выполнение ещё
     # может выходить из RPC. Второй процесс ждёт освобождения системной блокировки.
@@ -2480,6 +2662,7 @@ def main() -> None:
                 stop.wait(0.5)
                 continue
             break
+        Thread(target=observe_leads, daemon=True).start()
         while not stop.is_set():
             try:
                 worker.tick()

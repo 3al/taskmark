@@ -82,6 +82,9 @@ _spec.loader.exec_module(_transport)
 
 
 class Codex:
+    def __init__(self):
+        self.models: dict[str, str] = {}
+
     def _rpc(self, method: str, params: dict) -> dict:
         try:
             channel = _transport.connect(_socket_path())
@@ -123,7 +126,11 @@ class Codex:
             except (OSError, subprocess.SubprocessError) as exc:
                 raise Unavailable from exc
         # Настройки песочницы и проверяющего наследуются из конфигурации Codex.
-        return self._rpc("thread/start", {"cwd": str(cwd)})["thread"]["id"]
+        response = self._rpc("thread/start", {"cwd": str(cwd)})
+        session = response["thread"]["id"]
+        if isinstance(response.get("model"), str):
+            self.models[session] = response["model"]
+        return session
 
     def start_turn(self, session: str, prompt: str) -> str:
         return self._rpc("turn/start", {"threadId": session,
@@ -135,7 +142,9 @@ class Codex:
                                         "output": payload}})["turn"]["id"]
 
     def resume_thread(self, session: str) -> None:
-        self._rpc("thread/resume", {"threadId": session})
+        response = self._rpc("thread/resume", {"threadId": session})
+        if isinstance(response.get("model"), str):
+            self.models[session] = response["model"]
 
     def interrupt(self, session: str, turn_id: str) -> None:
         self._rpc("turn/interrupt", {"threadId": session, "turnId": turn_id})
