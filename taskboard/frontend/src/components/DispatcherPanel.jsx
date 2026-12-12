@@ -22,11 +22,13 @@ const STATES = {
   waiting: ['Ждёт ответа', 'amber'],
 }
 
-const QUEUE_STATES = {
-  idle: 'Очередь не запущена',
-  confirming: 'Ждёт подтверждения следующей задачи',
-  paused: 'Запуск следующих задач приостановлен',
-  active: 'Идёт проход по очереди',
+const QUEUE_MODES = {
+  once: ['Режим: отдельные поручения',
+    'Каждую задачу вы поручаете отдельно. Для запуска очереди попросите ведущего разобрать её автоматически или с подтверждением.'],
+  automatic: ['Режим: автоматическая очередь',
+    'Диспетчер запускает доступные задачи по порядку To Do в согласованных границах. Управляйте очередью через ведущий чат.'],
+  confirm: ['Режим: очередь с подтверждением',
+    'Перед запуском каждой следующей задачи ведущий просит подтверждение. Подтвердите задачу или измените проход в чате ведущего.'],
 }
 
 const VIEWS = [['history', 'События'], ['dialogue', 'Диалог'], ['folder', 'Папка']]
@@ -130,35 +132,37 @@ function Hint({ label, symbol = 'ⓘ', className = '', children }) {
   )
 }
 
-function Queue({ queue, children }) {
-  const automatic = queue.state === 'active' && queue.mode === 'automatic'
+function Queue({ queue, project, onOpenTask, children }) {
+  const [mode, description] = QUEUE_MODES[queue.mode] || QUEUE_MODES.once
   return (
     <>
-      <p className="dispatcher-queue-state">
-        {automatic ? 'Следующие задачи запускаются автоматически' : QUEUE_STATES[queue.state] || QUEUE_STATES.idle}
-        {automatic && (
-          <Hint label="О проходе по очереди">
-            Диспетчер сам запускает доступные задачи из согласованного списка по текущему порядку To Do.
-          </Hint>
-        )}
-      </p>
+      <Hint label={mode} symbol={mode} className="dispatcher-mode">{description}</Hint>
+      {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
+      {queue.state === 'confirming' && <p className="dispatcher-queue-state">Ждёт подтверждения следующей задачи</p>}
       {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
       {children}
       <details className="dispatcher-queue">
         <summary>
-          To Do · {queue.total || 0} · доступно {queue.available || 0} · стоят {queue.stalled || 0}
+          To Do <span>{countText(queue.total || 0, 'задача', 'задачи', 'задач')}</span>
         </summary>
+        <p>Доступно {queue.available || 0} · стоят {queue.stalled || 0}</p>
         {queue.tasks.length ? (
           <ol>
             {queue.tasks.map(task => (
               <li key={task.id}>
-                <span className="dispatcher-code">{task.id}</span> · {task.title}
-                {!!task.blocked_by?.length && <Hint label="Блокировка" symbol="⛔" className="dispatcher-block-mark">
-                  Ждёт {task.blocked_by.join(', ')}
-                </Hint>}
-                {task.paused && <Hint label="Пауза" symbol="⏸" className="dispatcher-pause-mark">
-                  {task.paused}
-                </Hint>}
+                <button type="button" className="dispatcher-task-link" aria-label={`Открыть ${task.id}`}
+                        aria-haspopup="dialog" onClick={() => onOpenTask(project, task.id)}>
+                  {task.id.replace(/^TASK-/, '')}
+                </button>
+                <span>{task.title}</span>
+                <span className="dispatcher-marks">
+                  {!!task.blocked_by?.length && <Hint label="Блокировка" symbol="⛔" className="dispatcher-block-mark">
+                    Ждёт {task.blocked_by.join(', ')}
+                  </Hint>}
+                  {task.paused && <Hint label="Пауза" symbol="⏸" className="dispatcher-pause-mark">
+                    {task.paused}
+                  </Hint>}
+                </span>
               </li>
             ))}
           </ol>
@@ -278,6 +282,8 @@ function Participants({ people, displayState }) {
       <ul>
         {people.map(person => {
           const role = person.role === 'lead' ? 'Ведущий' : 'Исполнитель'
+          const effort = person.reasoning_effort
+          const model = [person.model, effort && effort[0].toUpperCase() + effort.slice(1)].filter(Boolean).join(' · ')
           let state = person.state
           if (person.role === 'executor' && ['question', 'input', 'interrupted', 'stopped', 'ready'].includes(displayState)) {
             state = displayState === 'question' ? 'waiting' : displayState
@@ -285,8 +291,11 @@ function Participants({ people, displayState }) {
           return (
             <li key={`${person.role}:${person.session_id}`}>
               <div className="dispatcher-person-role">
-                <span aria-hidden="true" className={`dispatcher-role-icon dispatcher-role-icon--${person.role}`} />
-                <strong>{role}</strong>{person.model && <span>{person.model}</span>}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                     strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                  <path d={person.role === 'lead' ? 'M5 8h14M5 16h14M8 5v6M15 13v6' : 'M4 6l6 6-6 6M13 18h7'} />
+                </svg>
+                <strong>{role}</strong>{model && <span>{model}</span>}
               </div>
               {person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
                 : <><StateBadge state={state} />{person.detail && <p>{person.detail}</p>}</>}
@@ -304,7 +313,7 @@ function History({ run, stage, onShowAll }) {
     .map(event => new Date(event.occurred_at).toLocaleDateString('ru')))
   const showDate = days.size > 1
   return (
-    <section className="dispatcher-inspector-view" aria-label="События поручения">
+    <section className="dispatcher-inspector-view dispatcher-history" aria-label="События поручения">
       <div className="dispatcher-history-heading">
         <h4>{stage?.label || 'История поручения'}</h4>
         <span>
@@ -317,7 +326,7 @@ function History({ run, stage, onShowAll }) {
         </span>
       </div>
       {events.length ? (
-        <ol className={`dispatcher-events${showDate ? ' dispatcher-events--dated' : ''}`} aria-live="polite">
+        <ol key={stage?.id || 'all'} tabIndex={0} className={`dispatcher-events${showDate ? ' dispatcher-events--dated' : ''}`} aria-live="polite">
           {events.map(event => (
             <li key={event.id}>
               {event.occurred_at ? <Timestamp value={event.occurred_at} date={showDate} />
@@ -392,7 +401,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
       <Participants people={run.participants} displayState={state} />
       <div className="dispatcher-block dispatcher-inspector">
         <fieldset>
-          <legend>Детали поручения</legend>
+          <legend className="sr-only">Детали поручения</legend>
           {VIEWS.map(([key, label]) => (
             <label key={key}>
               <input type="radio" name={viewGroup} checked={view === key} onChange={() => setView(key)} />
@@ -411,10 +420,14 @@ function AssignmentDetails({ project, run, onOpenTask }) {
   )
 }
 
-function Workspaces({ folders, onOpenTask }) {
+function Workspaces({ folders, onOpenTask, container }) {
+  const first = folders[0]
   return (
-    <section id="dispatcher-workspaces" className="dispatcher-cleanup" aria-label="Рабочие папки после приёмки">
-      <h3>Рабочие папки после приёмки</h3>
+    <details ref={container} id="dispatcher-workspaces" className="dispatcher-cleanup" aria-label="Рабочие папки после приёмки">
+      <summary>
+        Папки после приёмки · {folders.length}
+        <span>{first.task_id}{first.accepted_at && ` · ${elapsed(first.accepted_at)}`}</span>
+      </summary>
       <ul>
         {folders.map(folder => (
           <li key={folder.cwd} className="dispatcher-cleanup-row">
@@ -430,7 +443,7 @@ function Workspaces({ folders, onOpenTask }) {
           </li>
         ))}
       </ul>
-    </section>
+    </details>
   )
 }
 
@@ -442,6 +455,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   const [selection, setSelection] = useState(null)
   const tab = useRef(null)
   const drawer = useRef(null)
+  const cleanup = useRef(null)
   useEffect(() => {
     if (!open || covered) return
     const onKey = event => {
@@ -450,7 +464,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
         tab.current?.focus()
       }
       if (event.key === 'Tab') {
-        const items = [...drawer.current.querySelectorAll('button, a[href], input, select, textarea, summary')]
+        const items = [...drawer.current.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
           .filter(item => !item.disabled && !item.closest('details:not([open]) > :not(summary)'))
         if (!items.length) return
         const first = items[0]
@@ -511,7 +525,10 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                className="dispatcher-drawer" data-open={open}>
         <button type="button" ref={tab} className="dispatcher-tab" aria-expanded={open} aria-controls="dispatcher-panel"
                 aria-label={open ? 'Свернуть диспетчер' : 'Диспетчер'} onClick={() => onToggle(!open)}>
-          <span className="dispatcher-tab-arrow" aria-hidden="true">{open ? '›' : '‹'}</span>
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="m9 6 6 6-6 6" />
+          </svg>
           <span className="dispatcher-tab-caption" aria-hidden="true">Диспетчер</span>
         </button>
         <div id="dispatcher-panel" className="dispatcher-panel" aria-hidden={inactive || undefined}
@@ -527,10 +544,15 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                   </Hint>
                 </span>
               )}
-              {folders.length > 0 && <a className="dispatcher-badge dispatcher-badge--amber hover:underline"
-                                       href="#dispatcher-workspaces">
+              {folders.length > 0 && <button type="button" className="dispatcher-badge dispatcher-badge--amber underline"
+                                       aria-controls="dispatcher-workspaces" onClick={() => {
+                                         cleanup.current.open = true
+                                         cleanup.current.querySelector('summary').focus()
+                                       }}>
+                <svg width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2"
+                     viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 2h9v12H3z" /></svg>
                 {countText(folders.length, 'папка ждёт очистки', 'папки ждут очистки', 'папок ждут очистки')}
-              </a>}
+              </button>}
             </div>
           </header>
           <div role="region" aria-label="Содержимое диспетчера" className="dispatcher-viewport">
@@ -554,7 +576,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                     {projects.map(project => (
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>
-                        <Queue queue={project.queue}>
+                        <Queue queue={project.queue} project={project.name} onOpenTask={openCard}>
                           {grouping === 'tasks' && project.runs.map(run => (
                             <Assignment key={run.run_id} project={project.name} run={run}
                                         selected={run.run_id === selected?.run.run_id} onSelect={setSelection} />
@@ -569,7 +591,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
               </div>
             )}
             {data && !projects.length && <p className="dispatcher-empty">Нет проектов с включённым автономным режимом.</p>}
-            {folders.length > 0 && <Workspaces folders={folders} onOpenTask={openCard} />}
+            {folders.length > 0 && <Workspaces folders={folders} onOpenTask={openCard} container={cleanup} />}
           </div>
           <footer aria-label="Состояние диспетчера" className="dispatcher-service">
             <strong>

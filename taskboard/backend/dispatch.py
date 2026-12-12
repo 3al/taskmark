@@ -140,7 +140,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 7:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 8:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -203,7 +203,9 @@ class Store:
                     """)
                 if version < 7:
                     db.execute("ALTER TABLE dispatch_participants ADD COLUMN chat_name TEXT")
-                    db.execute("PRAGMA user_version = 7")
+                if version < 8:
+                    db.execute("ALTER TABLE dispatch_participants ADD COLUMN reasoning_effort TEXT")
+                    db.execute("PRAGMA user_version = 8")
                 db.commit()
             yield db
 
@@ -558,15 +560,17 @@ class Store:
         """, (run_id, kind, text, key, event_time()))
 
     def observe_participant(self, session: str, state: str, model: str | None = None,
-                            chat_name: str | None = None) -> None:
+                            chat_name: str | None = None, reasoning_effort: str | None = None) -> None:
         with self.connection() as db:
             db.execute("""
-                INSERT INTO dispatch_participants (session_id, state, model, chat_name, observed_at)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
+                INSERT INTO dispatch_participants (session_id, state, model, chat_name, observed_at, reasoning_effort)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
                     state = excluded.state, model = COALESCE(excluded.model, model),
+                    reasoning_effort = CASE WHEN excluded.model IS NOT NULL AND excluded.model IS NOT model
+                        THEN excluded.reasoning_effort ELSE COALESCE(excluded.reasoning_effort, reasoning_effort) END,
                     chat_name = COALESCE(excluded.chat_name, chat_name),
                     observed_at = excluded.observed_at
-            """, (session, state, model, chat_name, event_time()))
+            """, (session, state, model, chat_name, event_time(), reasoning_effort))
 
     def lead_sessions(self) -> list[str]:
         if not self.path.is_file():
@@ -1974,11 +1978,15 @@ class Worker:
             state = "waiting" if {"waitingOnUserInput", "waitingOnApproval"}.intersection(flags) else "working"
         else:
             state = "idle" if status.get("type") in {"idle", "notLoaded"} else "unknown"
-        model = thread.get("model") or self.codex.models.get(session)
+        model, effort = dispatch_codex.model_info(thread)
+        previous, previous_effort = self.codex.models.get(session, (None, None))
+        if not model or model == previous:
+            model = model or previous
+            effort = effort or previous_effort
+        self.codex.models[session] = (model, effort)
         name = thread.get("name")
         chat_name = name.strip() if isinstance(name, str) else ""
-        self.store.observe_participant(session, state, model if isinstance(model, str) else None,
-                                       chat_name or None)
+        self.store.observe_participant(session, state, model, chat_name or None, effort)
 
     def _discard_cancelled(self, work: dict) -> None:
         key = (work["tasks_dir"], work["task_id"])
@@ -2065,7 +2073,8 @@ class Worker:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
             self._update_state(run, "running", turn_id=turn_id)
-            self.store.observe_participant(session, "working", self.codex.models.get(session))
+            model, effort = self.codex.models.get(session, (None, None))
+            self.store.observe_participant(session, "working", model, reasoning_effort=effort)
 
     def _update_state(self, run: dict, state: str, **fields) -> None:
         resumed = False

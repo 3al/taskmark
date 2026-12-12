@@ -70,7 +70,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             FROM dispatch_queues WHERE state <> 'finished'
         """)}
         observations = {row["session_id"]: dict(row) for row in db.execute("""
-            SELECT session_id, state, model, chat_name, observed_at FROM dispatch_participants
+            SELECT session_id, state, model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
     return runs, workspaces, queues, observations
 
@@ -101,6 +101,7 @@ def _participant(role: str, session: str | None, observations: dict, cutoff: str
     observation = observations.get(session, {})
     fresh = observation.get("observed_at", "") >= cutoff
     return {"role": role, "session_id": session, "model": observation.get("model"),
+            "reasoning_effort": observation.get("reasoning_effort"),
             "chat_name": observation.get("chat_name"),
             "state": observation["state"] if fresh else "unknown"}
 
