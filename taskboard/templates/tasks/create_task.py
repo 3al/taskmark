@@ -296,11 +296,19 @@ def _append_to_block(board_content: str, heading: str, new_entry: str) -> str | 
         for pos in (board_content.find("\n### ", after), board_content.find("\n## ", after))
         if pos >= 0
     ]
-    if not boundaries:
-        return board_content.rstrip() + f"\n{new_entry}\n"
+    end = min(boundaries) if boundaries else len(board_content)
 
-    end = min(boundaries)
-    return f"{board_content[:end]}\n{new_entry}{board_content[end:]}"
+    # Заглушка принадлежит только этому блоку: соседние пустые подразделы не
+    # трогаем. После записи перед следующим заголовком остаётся одна пустая
+    # строка, независимо от того, был блок пустым или уже содержал задачи.
+    body = board_content[after:end]
+    body = re.sub(r"(?m)^[ \t]*_\(нет\)_[ \t]*$", "", body, count=1)
+    body = body.strip("\n")
+    updated = board_content[:after].rstrip() + "\n\n"
+    if body:
+        updated += body + "\n"
+    updated += new_entry + "\n"
+    return updated + (board_content[end:] if boundaries else "")
 
 
 def _add_rubric(board_content: str, heading: str, new_entry: str,

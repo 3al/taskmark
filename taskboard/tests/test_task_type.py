@@ -100,6 +100,53 @@ class TypelessTaskTest(ProjectCase):
         self.assertEqual(_frontmatter(self.created_task())["type"], "feature")
 
 
+class CreateTaskBoardSpacingTest(ProjectCase):
+    """Создание задачи сохраняет структуру выбранного подраздела доски."""
+
+    PLACEHOLDER = "_(нет)_"
+
+    def subsection(self, name: str) -> str:
+        board = (self.tasks_dir / "board.md").read_text(encoding="utf-8")
+        tail = board.split(f"### {name}\n", 1)[1]
+        for stop in ("\n### ", "\n## "):
+            tail = tail.split(stop, 1)[0]
+        return tail
+
+    def assert_one_blank_line_before_next_heading(self, name: str) -> None:
+        block = self.subsection(name)
+        # Разделитель `\n###` забирает второй перевод строки в сам маркер:
+        # у блока с одной пустой строкой перед заголовком остаётся один `\n`.
+        self.assertTrue(block.endswith("\n"),
+                        f"{name}: перед следующим заголовком нет пустой строки: {block!r}")
+        self.assertFalse(block.endswith("\n\n"),
+                         f"{name}: перед следующим заголовком больше одной пустой строки")
+
+    def test_first_task_drops_only_own_placeholder(self) -> None:
+        result = self.create("--type", "feature")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("- TASK-001 ", self.subsection("Новый функционал"))
+        self.assertNotIn(self.PLACEHOLDER, self.subsection("Новый функционал"))
+        self.assertIn(self.PLACEHOLDER, self.subsection("Баги"))
+
+    def test_first_task_keeps_blank_line_before_next_heading(self) -> None:
+        result = self.create("--type", "feature")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_one_blank_line_before_next_heading("Новый функционал")
+
+    def test_another_task_keeps_blank_line_before_next_heading(self) -> None:
+        self.assertEqual(self.create("--type", "feature").returncode, 0)
+        result = self.create("--type", "feature")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("- TASK-002 ", self.subsection("Новый функционал"))
+        self.assert_one_blank_line_before_next_heading("Новый функционал")
+
+    def test_explicit_section_has_same_placeholder_and_spacing(self) -> None:
+        result = self.create("--section", "Баги")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(self.PLACEHOLDER, self.subsection("Баги"))
+        self.assert_one_blank_line_before_next_heading("Баги")
+
+
 class TaskTypeStoredTest(ProjectCase):
     """Тип обязан остаться в файле: иначе о нём никто не узнает."""
 
