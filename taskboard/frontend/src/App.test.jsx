@@ -318,6 +318,25 @@ test('при ошибке загрузки доска сообщает, что �
   expect(boardArea().queryByText(boardLoading)).toBeNull()
 })
 
+test.each([
+  ['S', 'emerald', 'мелкая правка, один заход'],
+  ['M', 'sky', 'обычная задача на сессию'],
+  ['L', 'amber', 'несколько сессий, лучше с планом'],
+  ['XL', 'rose', 'стоит разбить на задачи'],
+])('превью окрашивает размер %s в цвет списка выбора', async (size, color, hint) => {
+  mockNetwork({
+    active: project,
+    boardResponse: jsonResponse({
+      columns: [{ title: 'To Do', status: 'todo', groups: [{
+        tasks: [{ id: 'TASK-042', title: 'Пример', size }],
+      }] }],
+    }),
+  })
+  await act(async () => { render(<App />) })
+  const mark = boardArea().getByTitle(`Размер: ${size} — ${hint}`)
+  expect(mark.classList.contains(`text-${color}-400`)).toBe(true)
+})
+
 test('открытый вопрос появляется на превью и исчезает после обновления доски', async () => {
   let questionOpen = false
   const changed = mockNetwork({

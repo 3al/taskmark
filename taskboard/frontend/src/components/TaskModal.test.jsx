@@ -449,3 +449,23 @@ test('трасса — блок той же полосы до следующег
   expect(block.textContent).toContain('ТОГДА автотестом')
   expect(screen.getByText('обычный комментарий').closest('.md-trace')).toBeNull()
 })
+
+test.each([
+  ['S', 'emerald'],
+  ['M', 'sky'],
+  ['L', 'amber'],
+  ['XL', 'rose'],
+])('список выбора окрашивает размер %s в согласованный цвет', async (size, color) => {
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => {
+      const data = serve(url)
+      if (new URL(url, 'http://test').pathname !== '/api/task/TASK-001') return data
+      return { ...data, meta: { ...data.meta, size } }
+    },
+  }))
+  open()
+  fireEvent.click(await screen.findByRole('button', { name: size, exact: true }))
+  const option = screen.getByRole('button', { name: new RegExp(`^${size} — `) })
+  expect(option.classList.contains(`text-${color}-300`)).toBe(true)
+  expect(option.textContent).toMatch(new RegExp(`^${size} — .+`))
+})
