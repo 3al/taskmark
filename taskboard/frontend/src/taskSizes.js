@@ -5,25 +5,25 @@
 // сработал бы. Согласованность списков проверяет тест test_task_size.py.
 //
 // Размер — оценка объёма («браться ли за это сейчас»), а не вид работы: за
-// «что это за работа» отвечает тип. Метка нарочно монохромная — цветов на
-// карточке уже хватает (тип, простой, долг, списание), а размер читается
-// буквами. Различает их яркость: чем крупнее работа, тем заметнее метка.
+// «что это за работа» отвечает тип. Цвет усиливает градацию объёма: спокойный
+// зелёный S, голубой M, предупреждающий янтарный L и красный XL. В списке
+// выбора и на превью используются одни и те же цвета.
 export const TASK_SIZES = {
   S: {
     label: 'S', hint: 'мелкая правка, один заход',
-    mark: 'text-zinc-500', badge: 'border-zinc-700/60 text-zinc-400',
+    mark: 'text-emerald-400', badge: 'border-emerald-700/60 text-emerald-300',
   },
   M: {
     label: 'M', hint: 'обычная задача на сессию',
-    mark: 'text-zinc-400', badge: 'border-zinc-600/60 text-zinc-300',
+    mark: 'text-sky-400', badge: 'border-sky-700/60 text-sky-300',
   },
   L: {
     label: 'L', hint: 'несколько сессий, лучше с планом',
-    mark: 'text-zinc-400', badge: 'border-zinc-500/60 text-zinc-200',
+    mark: 'text-amber-400', badge: 'border-amber-700/60 text-amber-300',
   },
   XL: {
     label: 'XL', hint: 'стоит разбить на задачи',
-    mark: 'text-zinc-200', badge: 'border-zinc-400/60 text-zinc-100',
+    mark: 'text-rose-400', badge: 'border-rose-700/60 text-rose-300',
   },
 }
 

@@ -263,8 +263,8 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
             <span className="ml-auto flex items-center gap-1.5 shrink-0">
               {/* Размер левее типа: он не у каждой задачи есть, а тип и пауза
                   занимают постоянные места — прыгающая метка ищется взглядом
-                  дольше. Буквами, а не кружком: «XL» в один знак не влезает,
-                  и цветом размер не кодируется вовсе (см. taskSizes.js) */}
+                  дольше. Буквами, а не кружком: «XL» в один знак не влезает.
+                  Цвет повторяет список выбора размера (см. taskSizes.js) */}
               {size && (
                 <span className={`shrink-0 normal-case tabular-nums ${size.mark}`}
                       title={`Размер: ${size.label} — ${size.hint}`}>
