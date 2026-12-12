@@ -67,7 +67,7 @@ afterEach(() => {
 const header = () => within(screen.getByRole('banner'))
 const boardArea = () => within(screen.getByRole('main'))
 
-test('с доски без автономности можно открыть поручение другого проекта и вернуться к нему', async () => {
+test.each(['поручение', 'номер в To Do'])('с доски без автономности открывается %s другого проекта с возвратом к выбору', async (source) => {
   const second = { name: 'Документация', tasks_dir: '/docs/tasks' }
   let active = project
   mockNetwork({ active })
@@ -81,7 +81,7 @@ test('с доски без автономности можно открыть п
           { name: second.name, runs: [{
             run_id: 7, task_id: 'TASK-007', title: 'Проверить руководство', state: 'running',
             stages: [], participants: [], events: [],
-          }], queue: { tasks: [] } },
+          }], queue: { total: 1, available: 1, tasks: [{ id: 'TASK-008', title: 'Добавить пример' }] } },
         ],
         workspaces: [], service: { running: true, started_at: '2026-01-02T03:04:00Z' },
         working_agents: 0,
@@ -99,9 +99,10 @@ test('с доски без автономности можно открыть п
         project: active, report: { ok: true, degraded: [], warnings: [], features: {} },
       })
     }
-    if (request.pathname === '/api/task/TASK-007' && request.searchParams.get('project') === second.name) {
+    const id = source === 'поручение' ? 'TASK-007' : 'TASK-008'
+    if (request.pathname === `/api/task/${id}` && request.searchParams.get('project') === second.name) {
       return jsonResponse({
-        id: 'TASK-007', meta: { id: 'TASK-007', title: 'Карточка из Документации', status: 'development' },
+        id, meta: { id, title: 'Карточка из Документации', status: source === 'поручение' ? 'development' : 'todo' },
         body: '', sections: [],
       })
     }
@@ -116,10 +117,15 @@ test('с доски без автономности можно открыть п
   expect(within(panel).getByRole('heading', { name: second.name })).toBeTruthy()
   expect(within(panel).getByText(/Диспетчер работает/)).toBeTruthy()
   fireEvent.click(within(panel).getByRole('button', { name: /Проверить руководство/ }))
-  fireEvent.click(within(panel).getByRole('button', { name: 'Открыть карточку' }))
+  const queue = within(panel).getByRole('heading', { name: second.name }).closest('section').querySelector('details')
+  fireEvent.click(queue.querySelector('summary'))
+  fireEvent.click(within(panel).getByRole('button', {
+    name: source === 'поручение' ? 'Открыть карточку' : 'Открыть TASK-008',
+  }))
   expect(await screen.findByText('Карточка из Документации')).toBeTruthy()
   fireEvent.keyDown(document, { key: 'Escape' })
   expect(within(panel).getByRole('heading', { name: 'Проверить руководство' })).toBeTruthy()
+  expect(queue.open).toBe(true)
 })
 
 function mockDispatcher() {
@@ -157,7 +163,7 @@ function mockDispatcher() {
             run.participants[0], { ...run.participants[1], session_id: 'executor-9', state: 'unknown' },
           ] },
       ],
-      queue: { total: 1, available: 0, stalled: 1, state: 'paused', tasks: [
+      queue: { total: 1, available: 0, stalled: 1, mode: 'automatic', state: 'paused', tasks: [
         { id: 'TASK-008', title: 'Подготовить заметку', paused: 'Ждём согласования', stalled: true,
           blocked_by: ['TASK-005'] },
       ] },
@@ -198,7 +204,9 @@ async function openDispatcher() {
 test('диспетчер обновляет живую очередь и объединяет поручения одного ведущего', async () => {
   const { dashboard, changed } = mockDispatcher()
   const dialog = await openDispatcher()
-  fireEvent.click(dialog.getByText('To Do · 1 · доступно 0 · стоят 1'))
+  fireEvent.click(dialog.getByText('To Do'))
+  expect(dialog.getByText('1 задача')).toBeTruthy()
+  expect(dialog.getByText('Доступно 0 · стоят 1')).toBeTruthy()
   expect(dialog.queryByText('Ждём согласования')).toBeNull()
   const pause = dialog.getByRole('button', { name: 'Пауза' })
   expect(pause.textContent).toBe('⏸')
@@ -206,7 +214,8 @@ test('диспетчер обновляет живую очередь и объ�
   fireEvent.focus(pause)
   expect(screen.getByRole('tooltip').textContent).toContain('Ждём согласования')
   fireEvent.blur(pause)
-  expect(dialog.getByText('Запуск следующих задач приостановлен')).toBeTruthy()
+  expect(dialog.getByText('Запуск приостановлен')).toBeTruthy()
+  expect(dialog.getByText('Режим: автоматическая очередь')).toBeTruthy()
   fireEvent.click(dialog.getByRole('button', { name: 'По ведущим' }))
   expect(dialog.getByText('План работ')).toBeTruthy()
   expect(dialog.getByText(/2 исполнителя/)).toBeTruthy()
@@ -226,24 +235,73 @@ test('диспетчер обновляет живую очередь и объ�
   dashboard.working_agents = 0
   await act(async () => changed())
   await dialog.findByText('0 агентов работают')
-  const summary = await dialog.findByText('To Do · 2 · доступно 2 · стоят 0')
+  const summary = (await dialog.findByText('2 задачи')).closest('summary')
   if (!summary.parentElement.open) fireEvent.click(summary)
-  expect(dialog.getByText('Очередь не запущена')).toBeTruthy()
-  expect(dialog.getAllByRole('listitem').filter(item => item.closest('details') === summary.parentElement)
-    .map(item => item.textContent)).toEqual([
-    'TASK-010 · Следующая задача', 'TASK-008 · Подготовить заметку',
-  ])
+  expect(dialog.getByText('Режим: отдельные поручения')).toBeTruthy()
+  expect(dialog.queryByText('Запуск приостановлен')).toBeNull()
+  const items = within(summary.parentElement).getAllByRole('listitem')
+  expect(items.map(item => within(item).getByRole('button').textContent)).toEqual(['010', '008'])
+  expect(within(items[0]).getByText('Следующая задача')).toBeTruthy()
+  expect(within(items[1]).getByText('Подготовить заметку')).toBeTruthy()
 
   dashboard.projects[0].queue.state = 'active'
   dashboard.projects[0].queue.mode = 'automatic'
   dashboard.projects[0].runs[0].participants[0].chat_name = null
   await act(async () => changed())
-  expect(await dialog.findByText('Следующие задачи запускаются автоматически')).toBeTruthy()
+  expect(await dialog.findByText('Режим: автоматическая очередь')).toBeTruthy()
   expect(dialog.getByText('Ведущий · Демо-проект')).toBeTruthy()
 
   dashboard.projects[0].queue.state = 'confirming'
+  dashboard.projects[0].queue.mode = 'confirm'
   await act(async () => changed())
   expect(await dialog.findByText('Ждёт подтверждения следующей задачи')).toBeTruthy()
+  expect(dialog.getByText('Режим: очередь с подтверждением')).toBeTruthy()
+})
+
+test('разовая задача остаётся отдельным поручением, режим объясняет управление через ведущего', async () => {
+  const { dashboard } = mockDispatcher()
+  Object.assign(dashboard.projects[0].queue, { mode: 'once', state: 'active' })
+  dashboard.projects[0].runs[0].participants[0].reasoning_effort = 'high'
+  const dialog = await openDispatcher()
+  const mode = dialog.getByRole('button', { name: 'Режим: отдельные поручения' })
+  fireEvent.focus(mode)
+  expect(screen.getByRole('tooltip').textContent).toMatch(/ведущего/)
+  expect(dialog.getByText('Модель ведущего · High')).toBeTruthy()
+  expect(dialog.queryByRole('combobox')).toBeNull()
+})
+
+test('после приёмки папки свёрнуты, счётчик раскрывает их, сводка сворачивает', async () => {
+  mockDispatcher()
+  const dialog = await openDispatcher()
+  const summary = dialog.getByText('Папки после приёмки · 1').closest('summary')
+  expect(summary.parentElement.open).toBe(false)
+  fireEvent.click(dialog.getByRole('button', { name: /1 папка ждёт очистки/ }))
+  expect(summary.parentElement.open).toBe(true)
+  fireEvent.click(summary)
+  expect(summary.parentElement.open).toBe(false)
+})
+
+test('подтверждение копирования команды видно 1,2 секунды только при успехе', async () => {
+  mockDispatcher()
+  const writeText = vi.fn().mockRejectedValueOnce(new Error('Нет доступа')).mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const copy = dialog.getByRole('button', { name: 'Скопировать команду открытия чата' })
+  await act(async () => fireEvent.click(copy))
+  expect(writeText).toHaveBeenCalledWith('/resume executor-7')
+  expect(dialog.queryByText('Скопировано')).toBeNull()
+  vi.useFakeTimers()
+  try {
+    await act(async () => fireEvent.click(copy))
+    act(() => vi.advanceTimersByTime(1199))
+    expect(dialog.getByText('Скопировано').querySelector('svg')).toBeTruthy()
+    expect(copy.getAttribute('aria-live')).toBe('polite')
+    act(() => vi.advanceTimersByTime(1))
+    expect(copy.textContent).toBe('Скопировать команду открытия чата')
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 test('та же закладка сворачивает диспетчер, запоминает поручение и исчезает при отключении во всех проектах', async () => {
@@ -317,7 +375,8 @@ test('этапы фильтруют историю, диалог отвечае�
     run_id: 7, session_id: 'executor-7', question_id: 'question-7', question_version: 12, text: 'Подтверждаю',
   })
 
-  const folders = within(dialog.getByRole('region', { name: 'Рабочие папки после приёмки' }))
+  fireEvent.click(dialog.getByText('Папки после приёмки · 1'))
+  const folders = within(dialog.getByRole('group', { name: 'Рабочие папки после приёмки' }))
   expect(folders.getByText('/repo/task-6')).toBeTruthy()
   expect(folders.getByText('Рабочая папка занята. Taskmark повторит очистку, когда она освободится')).toBeTruthy()
   expect(folders.getByRole('button', { name: /TASK-006/ })).toBeTruthy()

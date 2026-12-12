@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { api } from '../api'
 
 const REPLY_LABELS = {
@@ -9,7 +9,8 @@ const REPLY_LABELS = {
   superseded: 'Вопрос изменился до доставки',
 }
 
-function ReplyForm({ taskId, project, run, onAccepted }) {
+function ReplyForm({ taskId, project, run, onAccepted, showLabel }) {
+  const field = useId()
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
@@ -45,7 +46,8 @@ function ReplyForm({ taskId, project, run, onAccepted }) {
 
   return (
     <form onSubmit={submit} className="space-y-2 border-t border-zinc-700 p-3">
-      <textarea aria-label="Ваш ответ" placeholder="Ваш ответ" value={text} rows={2} maxLength={4000}
+      {showLabel && <label htmlFor={field}>Ответ исполнителю · {taskId}</label>}
+      <textarea id={field} aria-label="Ваш ответ" placeholder="Ваш ответ" value={text} rows={2} maxLength={4000}
                 onChange={(event) => setText(event.target.value)} disabled={sending}
                 className="block w-full resize-y rounded border border-zinc-700 bg-zinc-900 p-2 text-zinc-100
                            placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none" />
@@ -73,7 +75,7 @@ export default function DispatchDialogue({ taskId, project, run, canReply, showH
   }, [entries.length])
 
   return (
-    <div className="overflow-hidden rounded-md border border-zinc-700 bg-zinc-950 font-mono text-xs">
+    <div className="dispatcher-thread overflow-hidden rounded-md border border-zinc-700 bg-zinc-950 font-mono text-xs">
       {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-zinc-900 px-3 py-2">
         <span className="font-semibold text-zinc-100">Codex</span>
         <span className="break-all text-zinc-400">{run.session_id}</span>
@@ -84,7 +86,7 @@ export default function DispatchDialogue({ taskId, project, run, canReply, showH
           <li key={entry.id}>
             <div className="flex flex-wrap gap-x-2">
               <span className={entry.kind === 'question' ? 'text-amber-300' : 'text-sky-300'}>
-                {entry.kind === 'question' ? 'Агент' : 'Вы'}
+                {entry.kind === 'question' ? (showHeader ? 'Агент' : 'Исполнитель') : 'Вы'}
               </span>
               {entry.state && <span className="text-zinc-400">{REPLY_LABELS[entry.state]}</span>}
             </div>
@@ -93,7 +95,8 @@ export default function DispatchDialogue({ taskId, project, run, canReply, showH
         ))}
       </ol>
       {canReply && !answered && (
-        <ReplyForm key={run.question_version} taskId={taskId} project={project} run={run} onAccepted={setAccepted} />
+        <ReplyForm key={run.question_version} taskId={taskId} project={project} run={run}
+                   showLabel={!showHeader} onAccepted={setAccepted} />
       )}
     </div>
   )

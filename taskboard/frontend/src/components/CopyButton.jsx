@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 // Размеры кнопки: обычная стоит сама по себе, маленькая — в строке рядом с
 // текстом (номер задачи), и там иконка должна быть ростом со шрифт, иначе она
@@ -12,6 +12,8 @@ const SIZES = {
 export default function CopyButton({ text, title = 'Скопировать', size = 'md',
                                      className = '', label = '' }) {
   const [copied, setCopied] = useState(false)
+  const timer = useRef(null)
+  useEffect(() => () => clearTimeout(timer.current), [])
   const { box, icon } = SIZES[size] || SIZES.md
 
   const copy = async (e) => {
@@ -19,13 +21,16 @@ export default function CopyButton({ text, title = 'Скопировать', siz
     try {
       await navigator.clipboard.writeText(text)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1200)
-    } catch { /* буфер недоступен */ }
+      clearTimeout(timer.current)
+      timer.current = setTimeout(() => setCopied(false), 1200)
+    } catch { setCopied(false) }
   }
 
   return (
     <button
       onClick={copy}
+      aria-live={label ? 'polite' : undefined}
+      data-copied={copied || undefined}
       title={copied ? 'Скопировано!' : title}
       className={`inline-flex items-center justify-center ${label ? 'gap-1.5 px-2 py-1 text-xs' : box} shrink-0 rounded transition
         ${copied ? 'text-emerald-400' : 'text-zinc-400 hover:text-zinc-300 hover:bg-zinc-700/60'}

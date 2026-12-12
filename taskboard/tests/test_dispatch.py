@@ -266,6 +266,7 @@ class DispatchTest(unittest.TestCase):
         session = self.state()["session_id"]
         self.codex.turn(lead, "lead-turn", "inProgress")
         self.codex.threads[lead]["model"] = "Модель ведущего"
+        self.codex.threads[lead]["reasoningEffort"] = "high"
         self.codex.threads[lead]["name"] = "План работ"
         self.worker.tick()
         self.worker.observe_leads()
@@ -275,8 +276,17 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual({p["role"]: p["state"] for p in assignment["participants"]},
                          {"lead": "working", "executor": "working"})
         self.assertEqual(assignment["participants"][0]["model"], "Модель ведущего")
+        self.assertEqual(assignment["participants"][0]["reasoning_effort"], "high")
+        self.assertIsNone(assignment["participants"][1]["reasoning_effort"])
         self.assertEqual(assignment["participants"][0]["chat_name"], "План работ")
         self.assertEqual(assignment["participants"][1]["detail"], "Начал работу по поручению")
+
+        self.codex.threads[lead]["model"] = "Другая модель"
+        del self.codex.threads[lead]["reasoningEffort"]
+        self.worker.observe_leads()
+        updated_lead = api.api_dispatch_overview()["projects"][0]["runs"][0]["participants"][0]
+        self.assertEqual(updated_lead["model"], "Другая модель")
+        self.assertIsNone(updated_lead["reasoning_effort"])
 
         executor_thread = self.codex.threads.pop(session)
         self.worker.tick()

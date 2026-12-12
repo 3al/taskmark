@@ -81,9 +81,16 @@ _transport = module_from_spec(_spec)
 _spec.loader.exec_module(_transport)
 
 
+def model_info(response: dict) -> tuple[str | None, str | None]:
+    model = response.get("model")
+    effort = response.get("reasoningEffort")
+    return (model if isinstance(model, str) else None,
+            effort if isinstance(effort, str) else None)
+
+
 class Codex:
     def __init__(self):
-        self.models: dict[str, str] = {}
+        self.models: dict[str, tuple[str | None, str | None]] = {}
 
     def _rpc(self, method: str, params: dict) -> dict:
         try:
@@ -128,8 +135,7 @@ class Codex:
         # Настройки песочницы и проверяющего наследуются из конфигурации Codex.
         response = self._rpc("thread/start", {"cwd": str(cwd)})
         session = response["thread"]["id"]
-        if isinstance(response.get("model"), str):
-            self.models[session] = response["model"]
+        self.models[session] = model_info(response)
         return session
 
     def start_turn(self, session: str, prompt: str) -> str:
@@ -143,8 +149,7 @@ class Codex:
 
     def resume_thread(self, session: str) -> None:
         response = self._rpc("thread/resume", {"threadId": session})
-        if isinstance(response.get("model"), str):
-            self.models[session] = response["model"]
+        self.models[session] = model_info(response)
 
     def interrupt(self, session: str, turn_id: str) -> None:
         self._rpc("turn/interrupt", {"threadId": session, "turnId": turn_id})
