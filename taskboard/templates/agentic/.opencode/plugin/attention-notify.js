@@ -7,19 +7,19 @@
  * запрос разрешения блокируют его ход до решения человека, а после решения
  * звать уже поздно.
  *
- * **Поводов два, и шина событий называет их сама:** `question.asked` — задан
- * вопрос, `permission.asked` — действие ждёт разрешения. Оба приходят в момент
- * показа, пока решение не принято.
+ * **Поводов два, и шина событий называет их сама:** `question.asked` (в V2 —
+ * также `form.created`) — задан вопрос, `permission.asked` — действие ждёт
+ * разрешения. Оба приходят в момент показа, пока решение не принято.
  *
  * **Ни текст вопроса, ни команда не пересылаются.** В них может оказаться
  * содержимое работы или секрет; доске достаточно знать, что человека ждут.
  *
  * **Отпавший повод убирают с доски.** Решение по разрешению
- * (`permission.replied`), ответ на вопрос (`question.replied`) и конец хода
- * агента (`session.idle`) означают, что звать больше некого: висящая карточка
- * после этого врёт. В эти моменты плагин просит скрипт доски снять **зовы
- * среды** своей сессии — сообщения самого агента остаются: «работа готова» он
- * посылает прямо перед концом хода.
+ * (`permission.replied`), ответ на вопрос (`question.replied`/`form.replied`)
+ * и конец хода агента (`session.idle` или статус `idle`) означают, что звать
+ * больше некого: висящая карточка после этого врёт. В эти моменты плагин просит
+ * скрипт доски снять **зовы среды** своей сессии — сообщения самого агента
+ * остаются: «работа готова» он посылает прямо перед концом хода.
  *
  * **Реплика человека снимает и сообщения агента**: ответив в терминале, он уже
  * прочёл сказанное в чате. Её видно сообщением пользователя на шине — роль
@@ -36,12 +36,13 @@
  * не приходит ни в шелл инструментов, ни в процесс плагина, поэтому скрипт
  * доски не мог пометить свои карточки, а отзыв не находил, что гасить.
  * Идентификатор виден в событиях шины: плагин запоминает последний и передаёт
- * его своим вызовам скрипта и — через штатный хук `shell.env` — всем
+ * его своим вызовам скрипта и — через штатный V2-хук создания шелла — всем
  * шелл-вызовам среды, чтобы сообщения самого агента тоже были помечены.
  *
  * Уведомление не ждут: хуки плагинов выполняются по очереди, и медленный
  * запуск Python задержал бы саму среду. Отказ доставки на работу не влияет.
  */
+import { Plugin } from "@opencode/plugin"
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
@@ -51,15 +52,20 @@ import { join } from "node:path"
 const MOMENTS = {
   "permission.asked": ["opencode ждёт разрешения: подтвердите или отклоните запрос", "warning"],
   "question.asked": ["opencode ждёт вашего ответа: задан вопрос", "info"],
+  // Вопросный инструмент V2 представлен формой; её содержимое доске не нужно
+  "form.created": ["opencode ждёт вашего ответа: задан вопрос", "info"],
 }
 
-// Кто зовёт. Модель плагину неизвестна, а выдуманная в всплывашке врала бы
+// Запасная подпись до получения сведений о модели: выдумывать имя нельзя
 const AGENT = "opencode"
 
 // События, после которых сказанное доске больше не ждёт человека. Решение по
 // разрешению шина называет прямо; ответ на вопрос виден закрытием его вызова;
 // `session.idle` — конец хода агента, он закрывает и остальные поводы
-const DISMISS = new Set(["permission.replied", "question.replied", "session.idle"])
+const DISMISS = new Set([
+  "permission.replied", "question.replied", "form.replied", "form.cancelled",
+  "session.idle",
+])
 // Инструмент, которым задаётся вопрос: его закрытый вызов и есть ответ
 const ASK_TOOL = "question"
 // Переменная, по которой скрипт доски узнаёт сессию агента
@@ -88,60 +94,114 @@ function run(root, args, session, pythons = PYTHONS) {
   child.unref()
 }
 
-function notify(root, text, level, session) {
-  run(root, [text, "--agent", AGENT, "--level", level, "--scope", "env"], session)
+function notify(root, text, level, session, agent = AGENT) {
+  run(root, [text, "--agent", agent, "--level", level, "--scope", "env"], session)
 }
 
 function dismiss(root, session, scope = "env") {
   run(root, ["--dismiss", scope], session)
 }
 
+// V2 кладёт содержимое события в `data`; прежние обёртки читаем как запасной
+// вариант, чтобы не потерять события вопроса, которых в новой схеме уже нет
+function propsOf(event) {
+  return event?.data ?? event?.properties ?? {}
+}
+
 // Ответ на вопрос: шина сообщает о закрытии вызова инструмента, и это
 // единственный момент, когда точно известно, что человек ответил
 function isDismissal(event) {
   if (DISMISS.has(event?.type)) return true
+  if (event?.type === "session.status") {
+    return propsOf(event).status?.type === "idle"
+  }
   return event?.type === "tool.execute.after"
-    && event?.properties?.tool === ASK_TOOL
+    && propsOf(event).tool === ASK_TOOL
 }
 
-// Идентификатор сессии лежит то на верхнем уровне события, то внутри его
-// содержимого: у сообщений — в `info`, у вызовов инструментов — рядом с ними
+// Идентификатор сессии лежит то в содержимом события, то внутри формы или
+// сообщения: читаем все публичные обёртки, которые встречаются у этих событий
 function sessionOf(event) {
-  const props = event?.properties || {}
-  return props.sessionID ?? props.info?.sessionID ?? props.part?.sessionID ?? ""
+  const props = propsOf(event)
+  return props.sessionID ?? props.form?.sessionID ?? props.item?.sessionID
+    ?? props.info?.sessionID ?? props.part?.sessionID ?? ""
 }
 
-// Идентификатор самого сообщения: по нему отличают новую реплику человека от
+// Идентификатор самой реплики: по нему отличают новую реплику человека от
 // повторного обновления уже известной
 function messageIdOf(event) {
-  const props = event?.properties || {}
-  return props.info?.id ?? props.message?.id ?? props.part?.messageID
-    ?? props.messageID ?? ""
+  const props = propsOf(event)
+  return props.inboxID ?? props.item?.id ?? props.info?.id ?? props.message?.id
+    ?? props.part?.messageID ?? props.messageID ?? ""
 }
 
-// Реплика человека. Роль лежит в разных обёртках в зависимости от события,
-// поэтому смотрим все известные места: промах здесь означает, что сообщения
-// агента не погаснут вовсе
+// Реплика человека. В V2 это новый пользовательский элемент входящих; прежние
+// события сообщений тоже остаются поддержанными
 function isUserReply(event) {
+  const props = propsOf(event)
+  if (event?.type === "session.inbox.enqueued") {
+    return props.item?.type === "user"
+  }
   if (!MESSAGE_EVENTS.has(event?.type)) return false
-  const props = event?.properties || {}
   const role = props.info?.role ?? props.message?.role ?? props.part?.role
     ?? props.role
   return role === "user"
 }
 
-export const AttentionNotify = async ({ directory, worktree }) => {
-  // Последняя известная сессия: события шины её называют, окружение — нет.
-  // Живёт в замыкании плагина, то есть столько же, сколько сама среда
-  let session = ""
-  // Последняя реплика человека, которую уже отработали: та же запись приходит
-  // обновлениями и дальше, внутри хода агента
-  let repliedTo = ""
+export default Plugin.define({
+  id: "taskboard.attention-notify",
+  async setup(ctx) {
+    // Последняя известная сессия: события шины её называют, окружение — нет.
+    // Живёт в замыкании плагина, то есть столько же, сколько сама среда
+    let session = ""
+    // Последняя реплика человека, которую уже отработали: та же запись приходит
+    // обновлениями и дальше, внутри хода агента
+    let repliedTo = ""
+    const roots = [
+      ctx.location.directory,
+      ctx.location.project?.directory,
+      ctx.location.project?.canonical,
+    ]
+    // Человекочитаемые имена моделей и выбор каждой сессии. Если каталог или
+    // сведения сессии недоступны, остаётся технический ref либо имя среды
+    const modelNames = new Map()
+    const sessionModels = new Map()
+    const keyOf = (model) => model?.providerID && model?.id
+      ? `${model.providerID}/${model.id}`
+      : ""
+    const rememberModel = (sessionID, model) => {
+      const key = keyOf(model)
+      if (sessionID && key) sessionModels.set(sessionID, key)
+    }
+    const agentFor = (sessionID) => {
+      const key = sessionModels.get(sessionID)
+      return modelNames.get(key) || key || AGENT
+    }
+    const ensureModel = async (sessionID) => {
+      if (!sessionID || sessionModels.has(sessionID)) return
+      try {
+        const info = await ctx.session.get({ sessionID })
+        rememberModel(sessionID, info?.model)
+      } catch {
+        // Подпись вспомогательна: отказ каталога не мешает самому зову
+      }
+    }
+    try {
+      for (const model of await ctx.model.list()) {
+        const key = keyOf(model)
+        if (key) modelNames.set(key, model.name || key)
+      }
+    } catch {
+      // Можно показать технический ref из события даже без каталога моделей
+    }
 
-  return {
-    event: async ({ event }) => {
+    const handleEvent = async (event) => {
       const seen = sessionOf(event)
       if (seen) session = seen
+      if (seen && (event?.type === "session.created"
+        || event?.type === "session.model.selected")) {
+        rememberModel(seen, propsOf(event).model)
+      }
       const moment = MOMENTS[event?.type]
       // Реплика человека снимает всё сказанное сессией, остальные моменты —
       // только зовы среды
@@ -161,21 +221,39 @@ export const AttentionNotify = async ({ directory, worktree }) => {
       if (!moment && !dismissal) return
       // Только папки проекта: рабочая папка процесса может оказаться чужим
       // проектом, и карточка ушла бы не на ту доску
-      const root = [directory, worktree]
+      const root = roots
         .find((dir) => dir && existsSync(join(dir, "tasks", "notify.py")))
       if (!root) return
+      if (moment) await ensureModel(session)
       try {
         if (dismissal) dismiss(root, session, reply ? "all" : "env")
-        else notify(root, ...moment, session)
+        else notify(root, ...moment, session, agentFor(session))
       } catch {
         // уведомление вспомогательно — среду не роняем
       }
-    },
+    }
 
     // Сообщения агент шлёт сам, из шелла среды: без этой подстановки они
     // приходят без метки, и ответ человека их не снимает
-    "shell.env": async (_input, output) => {
-      if (session && output?.env) output.env[SESSION_VAR] = session
-    },
-  }
-}
+    await ctx.shell.hook("create.before", (event) => {
+      if (session && event?.env) event.env[SESSION_VAR] = session
+    })
+
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          try {
+            await handleEvent(event)
+          } catch {
+            // Одно незнакомое событие не должно обрывать подписку
+          }
+        }
+      } catch {
+        // Остановка подписки при выгрузке и отказ вспомогательного канала штатны
+      }
+    })()
+
+    return () => controller.abort()
+  },
+})
