@@ -211,9 +211,10 @@ class OpencodeV2BehaviourTest(Project):
 
     CFG = PLAIN_CFG
 
-    def call(self, command: str, result: dict, status: str = "completed") -> dict:
+    def call(self, command: str, result: dict, status: str = "completed",
+             tool: str = "shell") -> dict:
         plugin = AGENTIC / ".opencode" / "plugin" / "work-hint.js"
-        event = {"tool": "bash", "input": {"command": command},
+        event = {"tool": tool, "input": {"command": command},
                  "status": status, "result": result}
         operation = f"""
 const event = {json.dumps(event, ensure_ascii=False)}

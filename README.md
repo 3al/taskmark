@@ -13,6 +13,7 @@ drag-and-drop, развёртывание структуры задач и аг�
 ## Требования
 
 - Python 3.10+ (`py` на Windows, `python3` на macOS/Linux)
+- Для opencode — OpenCode **2.5.1+**; OpenCode **1.x не поддерживается** для полного агентского окружения.
 - Всё остальное ставится автоматически при первом запуске (fastapi, uvicorn, watchdog — в `taskboard/.venv`)
 
 ## Быстрый старт
