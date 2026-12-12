@@ -73,7 +73,7 @@ function projectDir(tasksDir) {
 export default function Header({
   projects, projectsLoaded, active, canCreate, hasLogs, hasCustomOrder,
   onSwitchProject, onNewTask, onShowLogs, onRefresh, onResetColumns, onOpenSettings,
-  onOpenHelp, onOpenAbout, onOpenUpdate, onOpenDispatcher, updateAvailable = false,
+  onOpenHelp, onOpenAbout, onOpenUpdate, updateAvailable = false,
   query, onQuery, matches, stalledOnly, onStalledOnly, stalledCount = 0,
   sizes = [], onSizes,
 }) {
@@ -270,7 +270,6 @@ export default function Header({
           </button>
         )}
         {hasLogs && <button className={btn} onClick={onShowLogs}>Логи</button>}
-        <button className={btn} onClick={onOpenDispatcher} title="Поручения и очереди проектов">Диспетчер</button>
         <button className={btn} onClick={() => onOpenHelp()} title="Помощь: как работать с доской">?</button>
         <button className={btn} onClick={onOpenAbout} title="О проекте" aria-label="О проекте">
           <svg aria-hidden="true" viewBox="0 0 16 16" className="inline-block h-4 w-4 align-middle"

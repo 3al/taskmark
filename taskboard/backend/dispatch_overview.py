@@ -70,7 +70,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             FROM dispatch_queues WHERE state <> 'finished'
         """)}
         observations = {row["session_id"]: dict(row) for row in db.execute("""
-            SELECT session_id, state, model, observed_at FROM dispatch_participants
+            SELECT session_id, state, model, chat_name, observed_at FROM dispatch_participants
         """)}
     return runs, workspaces, queues, observations
 
@@ -101,7 +101,40 @@ def _participant(role: str, session: str | None, observations: dict, cutoff: str
     observation = observations.get(session, {})
     fresh = observation.get("observed_at", "") >= cutoff
     return {"role": role, "session_id": session, "model": observation.get("model"),
+            "chat_name": observation.get("chat_name"),
             "state": observation["state"] if fresh else "unknown"}
+
+
+_EXECUTOR_DETAILS = {
+    "question": "Открыт вопрос по поручению",
+    "input": "Ждёт ввода в чате",
+    "interrupted": "Ход прервался, поручение ждёт продолжения",
+    "stopped": "Ход остановлен по команде пользователя",
+    "ready": "Передал результат на проверку",
+}
+_WORK_ACTIONS = {
+    "work_started": "Начал работу по поручению",
+    "resumed": "Продолжил работу после остановки",
+    "returned": "Начал доработку по замечаниям",
+}
+_LEAD_ACTIONS = {
+    "returned": "Передал замечания исполнителю",
+    "recovery_question": "Открыл вопрос о продолжении",
+}
+
+
+def _last_action(run: dict, actions: dict) -> str | None:
+    return next((actions[event["kind"]] for event in reversed(run["events"]) if event["kind"] in actions), None)
+
+
+def _executor_detail(run: dict, state: str, executor: dict) -> str | None:
+    if state in _EXECUTOR_DETAILS:
+        return _EXECUTOR_DETAILS[state]
+    if executor["state"] == "unknown" and executor["session_id"] and state in {"running", "reconcile", "idle"}:
+        return "Состояние исполнителя не подтверждено"
+    if executor["state"] == "working":
+        return _last_action(run, _WORK_ACTIONS)
+    return None
 
 
 def _state(run: dict) -> str:
@@ -152,6 +185,8 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             stage(f"review-{attempts}", "Проверка" if attempts == 1 else "Повторная проверка", when)
         elif kind == "returned":
             work_stage()
+            if stages[-1]["id"].startswith("review-"):
+                stages[-1]["qualifier"] = "Вернули на доработку"
             stage(f"revision-{event['id']}", "Доработка", when)
         elif kind == "accepted":
             stage("accepted", "Принято", when)
@@ -227,8 +262,12 @@ def overview() -> dict:
             lead = _participant("lead", run["source_session_id"], observations, cutoff)
             executor = _participant("executor", run["session_id"], observations, cutoff)
             participants = [lead, executor]
-            working.update(p["session_id"] for p in participants if p["state"] == "working")
             state = _state(run)
+            for person in participants:
+                if person["state"] == "working" and (person["role"] != "executor" or state != "ready"):
+                    working.add(person["session_id"])
+            lead["detail"] = _last_action(run, _LEAD_ACTIONS) if lead["state"] == "working" else None
+            executor["detail"] = _executor_detail(run, state, executor)
             stages, events = _timeline(run, state, executor["state"] == "working")
             assignments.append({
                 **dispatch.snapshot(run), "task_id": run["task_id"],

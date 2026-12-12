@@ -140,7 +140,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 6:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 7:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -201,7 +201,9 @@ class Store:
                         CREATE INDEX dispatch_dated_events ON dispatch_events(kind, occurred_at)
                         WHERE occurred_at IS NOT NULL
                     """)
-                    db.execute("PRAGMA user_version = 6")
+                if version < 7:
+                    db.execute("ALTER TABLE dispatch_participants ADD COLUMN chat_name TEXT")
+                    db.execute("PRAGMA user_version = 7")
                 db.commit()
             yield db
 
@@ -555,14 +557,16 @@ class Store:
             VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, kind, request_id) DO NOTHING
         """, (run_id, kind, text, key, event_time()))
 
-    def observe_participant(self, session: str, state: str, model: str | None = None) -> None:
+    def observe_participant(self, session: str, state: str, model: str | None = None,
+                            chat_name: str | None = None) -> None:
         with self.connection() as db:
             db.execute("""
-                INSERT INTO dispatch_participants (session_id, state, model, observed_at)
-                VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
+                INSERT INTO dispatch_participants (session_id, state, model, chat_name, observed_at)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
                     state = excluded.state, model = COALESCE(excluded.model, model),
+                    chat_name = COALESCE(excluded.chat_name, chat_name),
                     observed_at = excluded.observed_at
-            """, (session, state, model, event_time()))
+            """, (session, state, model, chat_name, event_time()))
 
     def lead_sessions(self) -> list[str]:
         if not self.path.is_file():
@@ -1971,7 +1975,10 @@ class Worker:
         else:
             state = "idle" if status.get("type") in {"idle", "notLoaded"} else "unknown"
         model = thread.get("model") or self.codex.models.get(session)
-        self.store.observe_participant(session, state, model if isinstance(model, str) else None)
+        name = thread.get("name")
+        chat_name = name.strip() if isinstance(name, str) else ""
+        self.store.observe_participant(session, state, model if isinstance(model, str) else None,
+                                       chat_name or None)
 
     def _discard_cancelled(self, work: dict) -> None:
         key = (work["tasks_dir"], work["task_id"])

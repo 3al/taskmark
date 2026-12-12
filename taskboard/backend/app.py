@@ -431,7 +431,10 @@ def _resolve_tasks_dir(path: Path) -> Path:
 @app.get("/api/projects")
 def api_projects() -> dict:
     """Зарегистрированные проекты и активный из них."""
-    return registry.list_projects()
+    result = registry.list_projects()
+    result["dispatcher_available"] = any(dispatch.enabled(Path(project["tasks_dir"]))
+                                         for project in result["projects"])
+    return result
 
 
 @app.get("/api/fs/dirs")

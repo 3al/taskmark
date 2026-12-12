@@ -13,6 +13,7 @@ const jsonResponse = (data) => ({ ok: true, json: async () => data })
 
 function mockNetwork({
   active = null, pendingProjects = null, boardResponse = jsonResponse({ columns: [] }), version,
+  dispatcherAvailable = false,
 } = {}) {
   let connection
   vi.stubGlobal('EventSource', class {
@@ -25,6 +26,7 @@ function mockNetwork({
         return pendingProjects ?? jsonResponse({
           active: active?.name ?? null,
           projects: active ? [active] : [],
+          dispatcher_available: dispatcherAvailable,
         })
       case '/api/health':
         return jsonResponse({
@@ -63,7 +65,7 @@ afterEach(() => {
 const header = () => within(screen.getByRole('banner'))
 const boardArea = () => within(screen.getByRole('main'))
 
-test('из шапки можно открыть поручение другого проекта и вернуться к выбранной задаче', async () => {
+test('с доски без автономности можно открыть поручение другого проекта и вернуться к нему', async () => {
   const second = { name: 'Документация', tasks_dir: '/docs/tasks' }
   let active = project
   mockNetwork({ active })
@@ -84,7 +86,7 @@ test('из шапки можно открыть поручение другог�
       })
     }
     if (request.pathname === '/api/projects') {
-      return jsonResponse({ active: active.name, projects: [project, second] })
+      return jsonResponse({ active: active.name, projects: [project, second], dispatcher_available: true })
     }
     if (request.pathname === '/api/projects/activate') {
       active = second
@@ -105,7 +107,8 @@ test('из шапки можно открыть поручение другог�
   })
 
   await act(async () => { render(<App />) })
-  fireEvent.click(header().getByRole('button', { name: 'Диспетчер' }))
+  expect(header().queryByRole('button', { name: 'Диспетчер' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Диспетчер' }))
   const panel = await screen.findByRole('dialog', { name: 'Диспетчер' })
   expect(await within(panel).findByRole('heading', { name: project.name })).toBeTruthy()
   expect(within(panel).getByRole('heading', { name: second.name })).toBeTruthy()
@@ -118,15 +121,15 @@ test('из шапки можно открыть поручение другог�
 })
 
 function mockDispatcher() {
-  const changed = mockNetwork({ active: project })
+  const changed = mockNetwork({ active: project, dispatcherAvailable: true })
   const fallback = fetch.getMockImplementation()
   const run = {
     run_id: 7, task_id: 'TASK-007', title: 'Проверить руководство', state: 'running',
     session_id: 'executor-7', source_session_id: 'lead-1',
     question: 'Подтверждаете правку?', question_id: 'question-7', question_version: 12, can_reply: true,
     participants: [
-      { role: 'lead', session_id: 'lead-1', state: 'working', model: 'Модель ведущего' },
-      { role: 'executor', session_id: 'executor-7', state: 'waiting' },
+      { role: 'lead', session_id: 'lead-1', state: 'working', model: 'Модель ведущего', chat_name: 'План работ' },
+      { role: 'executor', session_id: 'executor-7', state: 'waiting', detail: 'Ждёт ответа по поручению' },
     ],
     stages: [
       { id: 'launch', label: 'Запуск', status: 'done' },
@@ -147,10 +150,14 @@ function mockDispatcher() {
   const dashboard = {
     projects: [{
       name: project.name, runs: [
-        run, { ...run, run_id: 9, task_id: 'TASK-009', title: 'Другой этап работы', question: null },
+        run, { ...run, run_id: 9, task_id: 'TASK-009', title: 'Другой этап работы', question: null,
+          state: 'ready', display_state: 'ready', participants: [
+            run.participants[0], { ...run.participants[1], session_id: 'executor-9', state: 'unknown' },
+          ] },
       ],
       queue: { total: 1, available: 0, stalled: 1, state: 'paused', tasks: [
-        { id: 'TASK-008', title: 'Подготовить заметку', paused: 'Ждём согласования', stalled: true },
+        { id: 'TASK-008', title: 'Подготовить заметку', paused: 'Ждём согласования', stalled: true,
+          blocked_by: ['TASK-005'] },
       ] },
     }],
     workspaces: [{
@@ -161,9 +168,13 @@ function mockDispatcher() {
     service: { running: true, started_at: '2026-01-02T03:04:00Z' },
     working_agents: 1,
   }
+  let available = true
   fetch.mockImplementation(async (url, options) => {
     const request = new URL(url, window.location.href)
     if (request.pathname === '/api/dispatch/overview') return jsonResponse(structuredClone(dashboard))
+    if (request.pathname === '/api/projects') {
+      return jsonResponse({ active: project.name, projects: [project], dispatcher_available: available })
+    }
     if (request.pathname === '/api/dispatch/TASK-007/reply') {
       return jsonResponse({ reply: {
         id: 'reply-7', text: 'Подтверждаю', state: 'queued', question_version: 12,
@@ -171,12 +182,12 @@ function mockDispatcher() {
     }
     return fallback(url, options)
   })
-  return { dashboard, changed }
+  return { dashboard, changed, disable: () => { available = false } }
 }
 
 async function openDispatcher() {
   await act(async () => { render(<App />) })
-  fireEvent.click(header().getByRole('button', { name: 'Диспетчер' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Диспетчер' }))
   const dialog = within(await screen.findByRole('dialog', { name: 'Диспетчер' }))
   await dialog.findByRole('heading', { name: project.name })
   return dialog
@@ -186,12 +197,21 @@ test('диспетчер обновляет живую очередь и объ�
   const { dashboard, changed } = mockDispatcher()
   const dialog = await openDispatcher()
   fireEvent.click(dialog.getByText('To Do · 1 · доступно 0 · стоят 1'))
-  expect(dialog.getByText('На паузе · Ждём согласования')).toBeTruthy()
+  expect(dialog.queryByText('Ждём согласования')).toBeNull()
+  const pause = dialog.getByRole('button', { name: 'Пауза' })
+  expect(pause.textContent).toBe('⏸')
+  expect(dialog.getByRole('button', { name: 'Блокировка' }).textContent).toBe('⛔')
+  fireEvent.focus(pause)
+  expect(screen.getByRole('tooltip').textContent).toContain('Ждём согласования')
+  fireEvent.blur(pause)
   expect(dialog.getByText('Запуск следующих задач приостановлен')).toBeTruthy()
   fireEvent.click(dialog.getByRole('button', { name: 'По ведущим' }))
-  expect(dialog.getByText('· исполнителей 1')).toBeTruthy()
+  expect(dialog.getByText('План работ')).toBeTruthy()
+  expect(dialog.getByText(/2 исполнителя/)).toBeTruthy()
+  expect(dialog.getByText('1 задача на проверке')).toBeTruthy()
+  expect(dialog.queryByText(/Неизвестно 1/)).toBeNull()
   expect(dialog.getByRole('button', { name: /Другой этап работы/ })).toBeTruthy()
-  expect(dialog.getByText('Работают агенты · 1')).toBeTruthy()
+  expect(dialog.getByText('1 агент работает')).toBeTruthy()
   expect(dialog.getByText('Модель ведущего')).toBeTruthy()
 
   dashboard.projects[0].queue = {
@@ -203,14 +223,61 @@ test('диспетчер обновляет живую очередь и объ�
   }
   dashboard.working_agents = 0
   await act(async () => changed())
-  await dialog.findByText('Работают агенты · 0')
+  await dialog.findByText('0 агентов работают')
   const summary = await dialog.findByText('To Do · 2 · доступно 2 · стоят 0')
   if (!summary.parentElement.open) fireEvent.click(summary)
-  expect(dialog.getByText('Ждёт нового поручения')).toBeTruthy()
+  expect(dialog.getByText('Очередь не запущена')).toBeTruthy()
   expect(dialog.getAllByRole('listitem').filter(item => item.closest('details') === summary.parentElement)
     .map(item => item.textContent)).toEqual([
     'TASK-010 · Следующая задача', 'TASK-008 · Подготовить заметку',
   ])
+
+  dashboard.projects[0].queue.state = 'active'
+  dashboard.projects[0].queue.mode = 'automatic'
+  dashboard.projects[0].runs[0].participants[0].chat_name = null
+  await act(async () => changed())
+  expect(await dialog.findByText('Следующие задачи запускаются автоматически')).toBeTruthy()
+  expect(dialog.getByText('Ведущий · Демо-проект')).toBeTruthy()
+
+  dashboard.projects[0].queue.state = 'confirming'
+  await act(async () => changed())
+  expect(await dialog.findByText('Ждёт подтверждения следующей задачи')).toBeTruthy()
+})
+
+test('та же закладка сворачивает диспетчер, запоминает поручение и исчезает при отключении во всех проектах', async () => {
+  const { changed, disable } = mockDispatcher()
+  const dialog = await openDispatcher()
+  const tab = screen.getByRole('button', { name: 'Свернуть диспетчер' })
+  expect(tab.getAttribute('aria-expanded')).toBe('true')
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  fireEvent.click(tab)
+  expect(screen.queryByRole('dialog', { name: 'Диспетчер' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Диспетчер' })).toBe(tab)
+  fireEvent.click(tab)
+  expect(dialog.getByRole('heading', { name: 'Другой этап работы' })).toBeTruthy()
+  fireEvent.keyDown(document, { key: 'Escape' })
+  expect(tab.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(tab)
+  disable()
+  await act(async () => changed())
+  expect(screen.queryByRole('dialog', { name: 'Диспетчер' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Диспетчер' })).toBeNull()
+})
+
+test('шапка и состояние службы остаются вне прокручиваемой области при смене поручения, этапа и вкладки', async () => {
+  mockDispatcher()
+  const dialog = await openDispatcher()
+  const viewport = dialog.getByRole('region', { name: 'Содержимое диспетчера' })
+  const service = dialog.getByLabelText('Состояние диспетчера')
+  const title = dialog.getByRole('heading', { name: 'Диспетчер' })
+  expect(viewport.contains(service)).toBe(false)
+  expect(viewport.contains(title)).toBe(false)
+  fireEvent.click(dialog.getByRole('button', { name: /Проверка Пройдено/ }))
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  expect(dialog.getByRole('region', { name: 'Содержимое диспетчера' })).toBe(viewport)
+  expect(dialog.getByLabelText('Состояние диспетчера')).toBe(service)
+  expect(dialog.getByRole('heading', { name: 'Диспетчер' })).toBe(title)
 })
 
 test('этапы фильтруют историю, диалог отвечает по текущему адресу, принятая папка видна отдельно', async () => {
@@ -229,7 +296,7 @@ test('этапы фильтруют историю, диалог отвечае�
   fireEvent.click(history.getByRole('button', { name: 'Все события поручения' }))
   expect(history.getByText('Поручение возобновлено.')).toBeTruthy()
 
-  fireEvent.click(dialog.getByRole('button', { name: 'Диалог' }))
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
   fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' }))
   await act(async () => {})
