@@ -11,9 +11,10 @@
  * соседней среды.
  *
  * Подсказка, а не запрет: коммит в середине работы законен, и блокировка учила
- * бы её обходить. Поэтому `tool.execute.after` и дописывание к выводу, а не
- * исключение из `tool.execute.before`.
+ * бы её обходить. Поэтому V2-хук `execute.after` и дописывание к результату,
+ * а не исключение из `execute.before`.
  */
+import { Plugin } from "@opencode/plugin"
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
@@ -47,15 +48,34 @@ function askScript(root) {
   return ""
 }
 
-export const WorkHint = async ({ directory }) => ({
-  "tool.execute.after": async (input, output) => {
-    if (input.tool !== "bash") return
-    if (!OUTBOUND.test(String(input.args?.command || ""))) return
+function appendHint(result, hint) {
+  const addition = `\n\n[taskboard] ${hint}`
+  // V2 допускает и текст, и массив частей: сохраняем уже возвращённые данные
+  if (typeof result.content === "string") {
+    result.content += addition
+  } else if (Array.isArray(result.content)) {
+    result.content = [...result.content, { type: "text", text: `[taskboard] ${hint}` }]
+  } else if (typeof result.output === "string") {
+    result.output += addition
+  } else {
+    result.content = `[taskboard] ${hint}`
+  }
+}
 
-    const hint = askScript(directory || process.cwd())
-    if (!hint) return
+export default Plugin.define({
+  id: "taskboard.work-hint",
+  async setup(ctx) {
+    const root = ctx.location.directory || process.cwd()
+    await ctx.tool.hook("execute.after", (event) => {
+      if (event.status !== "completed") return
+      if (event.tool !== "bash") return
+      if (!OUTBOUND.test(String(event.input?.command || ""))) return
 
-    // Дописываем к выводу инструмента: агент читает его сразу за вызовом
-    output.output = `${output.output}\n\n[taskboard] ${hint}`
+      const hint = askScript(root)
+      if (!hint) return
+
+      // Дописываем к результату инструмента: агент читает его сразу за вызовом
+      appendHint(event.result, hint)
+    })
   },
 })

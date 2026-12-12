@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tests.test_finish_reminders import PLAIN_CFG, Project  # noqa: E402
+from tests.opencode_v2 import NODE, payload, run_v2_plugin  # noqa: E402
 
 AGENTIC = (Path(__file__).resolve().parent.parent / "templates" / "agentic")
 
@@ -183,17 +184,79 @@ class OpencodePluginTest(unittest.TestCase):
         return path.read_text(encoding="utf-8")
 
     def test_hooks_after_the_call(self) -> None:
-        self.assertIn("tool.execute.after", self.source())
+        source = self.source()
+        self.assertIn("ctx.tool.hook", source)
+        self.assertIn('"execute.after"', source)
+
+    def test_v2_default_definition(self) -> None:
+        source = self.source()
+        self.assertIn('from "@opencode/plugin"', source)
+        self.assertIn("export default Plugin.define", source)
+        self.assertIn("setup(ctx)", source)
 
     def test_appends_instead_of_throwing(self) -> None:
         """Блокировать нельзя: коммит в середине работы законен."""
         source = self.source()
-        self.assertIn("output.output", source)
+        self.assertIn("event.result", source)
         self.assertNotIn("throw new Error", source)
 
     def test_asks_the_script(self) -> None:
         """Решение принимает скрипт — иначе правило написано дважды."""
         self.assertIn("--work-hint", self.source())
+
+
+@unittest.skipUnless(NODE, "node не найден — поведение плагина не проверить")
+class OpencodeV2BehaviourTest(Project):
+    """V2-хук получает один event и дописывает подсказку в его результат."""
+
+    CFG = PLAIN_CFG
+
+    def call(self, command: str, result: dict, status: str = "completed") -> dict:
+        plugin = AGENTIC / ".opencode" / "plugin" / "work-hint.js"
+        event = {"tool": "bash", "input": {"command": command},
+                 "status": status, "result": result}
+        operation = f"""
+const event = {json.dumps(event, ensure_ascii=False)}
+const hook = state.hooks['tool.execute.after']
+if (!hook) throw new Error('tool execute.after hook is missing')
+await hook(event)
+return event.result
+"""
+        done = run_v2_plugin(self.tasks.parent, plugin, operation=operation)
+        self.assertEqual(0, done.returncode, done.stderr)
+        return payload(done)["result"]
+
+    def test_commit_appends_hint_to_v2_result(self) -> None:
+        self.make("TASK-010", status="development", section="## Development")
+
+        result = self.call("git commit -m 'правка'",
+                           {"content": "готово", "metadata": {"exit": 0}})
+
+        self.assertIn("готово", result["content"])
+        self.assertIn("TASK-010", result["content"])
+        self.assertEqual({"exit": 0}, result["metadata"])
+
+    def test_other_command_keeps_v2_result(self) -> None:
+        self.make("TASK-011", status="development", section="## Development")
+        original = {"content": "обычный вывод", "metadata": {"exit": 0}}
+
+        self.assertEqual(original, self.call("git status", original))
+
+    def test_array_content_gets_a_text_part(self) -> None:
+        self.make("TASK-012", status="development", section="## Development")
+        original = {"content": [{"type": "text", "text": "готово"}]}
+
+        result = self.call("git push", original)
+
+        self.assertEqual("готово", result["content"][0]["text"])
+        self.assertIn("TASK-012", result["content"][-1]["text"])
+
+    def test_failed_tool_call_is_not_changed(self) -> None:
+        self.make("TASK-013", status="development", section="## Development")
+
+        result = self.call("git push", {"content": "отказ"}, status="error")
+
+        self.assertEqual({"content": "отказ"}, result)
 
 
 if __name__ == "__main__":

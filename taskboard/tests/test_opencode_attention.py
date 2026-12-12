@@ -8,13 +8,13 @@ opencode даёт ровно два нужных повода, и различа
 - `question.asked` — задан вопрос (голубая карточка);
 - `permission.asked` — ждёт разрешения (жёлтая).
 
-Оба приходят в хук `event` в момент показа, пока решение ещё не принято
-(проверено пробным плагином на opencode 1.15). Устаревший хук
-`permission.ask` среда уже не вызывает, `session.idle` не отличает ожидание
-ответа от конца реплики.
+Плагин V2 получает их из подписки на публичную шину. Для новой схемы событий
+дополнительно обрабатываются `form.created`/`form.replied` и входящие реплики
+`session.inbox.enqueued`.
 
-Поведение проверяется настоящим node, если он есть: плагин импортируется как
-модуль и получает события, `tasks/notify.py` подменён записывающей заглушкой.
+Поведение проверяется настоящим node, если он есть: default-определение плагина
+загружается как модуль, `setup(ctx)` получает тестовый V2-контекст, а
+`tasks/notify.py` подменён записывающей заглушкой.
 
 Запуск из корня репозитория:
     taskboard/.venv/Scripts/python.exe -m unittest discover -s taskboard/tests -t taskboard -v
@@ -23,7 +23,6 @@ opencode даёт ровно два нужных повода, и различа
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,14 +35,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from backend.config import DEFAULTS  # noqa: E402
 from backend.scaffold import scaffold_project  # noqa: E402
 from backend.validator import validate_project  # noqa: E402
+from tests.opencode_v2 import NODE, payload, run_v2_plugin  # noqa: E402
 
 PLUGIN = (Path(__file__).resolve().parent.parent / "templates" / "agentic"
           / ".opencode" / "plugin" / "attention-notify.js")
 
 OPENCODE_ONLY = {"claude": False, "opencode": True, "codex": False}
 CLAUDE_ONLY = {"claude": True, "opencode": False, "codex": False}
-
-NODE = shutil.which("node")
 
 # Как долго ждём отсоединённый процесс уведомления: плагин его не ждёт, и
 # заглушка пишет файл уже после выхода node
@@ -105,6 +103,13 @@ class OpencodeAttentionSourceTest(unittest.TestCase):
         self.assertIn("question.asked", source)
         self.assertIn("permission.asked", source)
 
+    def test_v2_default_definition(self) -> None:
+        """V2 загружает только default-определение с id и setup."""
+        source = self.source()
+        self.assertIn('from "@opencode/plugin"', source)
+        self.assertIn("export default Plugin.define", source)
+        self.assertIn("setup(ctx)", source)
+
     def test_does_not_wait_for_notification(self) -> None:
         """Ждать нельзя: хуки плагинов opencode выполняются по очереди."""
         source = self.source()
@@ -129,23 +134,8 @@ class OpencodeAttentionBehaviourTest(_Project):
         return self.tasks / "called.json"
 
     def fire(self, event: dict) -> subprocess.CompletedProcess:
-        """Загрузить плагин как модуль и отдать ему одно событие."""
-        self.root.mkdir(parents=True, exist_ok=True)
-        runner = Path(self._tmp.name) / "run.mjs"
-        runner.write_text(
-            "const [plugin, dir, event] = process.argv.slice(2)\n"
-            "const mod = await import(new URL('file:///' + plugin.replace(/\\\\/g, '/')))\n"
-            "const factory = Object.values(mod)[0]\n"
-            "const hooks = await factory({ directory: dir, worktree: dir })\n"
-            "await hooks.event({ event: JSON.parse(event) })\n"
-            "console.log('ok')\n",
-            encoding="utf-8")
-        return subprocess.run(
-            [str(NODE), str(runner), str(PLUGIN), str(self.root), json.dumps(event)],
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
-            # Не из репозитория: у него свой `tasks/notify.py`, и промах плагина
-            # мимо проекта отправил бы настоящую карточку на доску
-            cwd=self._tmp.name)
+        """Загрузить V2-плагин и отдать ему одно событие через подписку."""
+        return run_v2_plugin(self.root, PLUGIN, [event])
 
     def wait_call(self, called: Path) -> dict:
         """Чем позвали скрипт: аргументы и метка сессии в его окружении."""
@@ -194,35 +184,27 @@ class OpencodeAttentionBehaviourTest(_Project):
         self.assertTrue(called.exists(), "отзыв не ушёл")
         call = json.loads(called.read_text(encoding="utf-8"))
         self.assertEqual(["--dismiss", scope], call["args"])
-        session = event["properties"].get("sessionID") \
-            or event["properties"].get("info", {}).get("sessionID")
+        props = event.get("data") or event.get("properties", {})
+        session = props.get("sessionID") or props.get("form", {}).get("sessionID") \
+            or props.get("info", {}).get("sessionID")
         self.assertEqual(session, call["session"],
                          "без метки сессии гасить нечего")
 
     def test_shell_calls_get_the_session_too(self) -> None:
         """Сообщения агент шлёт сам, из шелла среды: без подстановки они
         приходят без метки, и ответ человека их не снимает."""
-        runner = Path(self._tmp.name) / "shell.mjs"
-        runner.write_text("\n".join([
-            "const [plugin, dir, event] = process.argv.slice(2)",
-            "const url = new URL('file:///' + plugin.split('\\\\').join('/'))",
-            "const mod = await import(url)",
-            "const factory = Object.values(mod)[0]",
-            "const hooks = await factory({ directory: dir, worktree: dir })",
-            "await hooks.event({ event: JSON.parse(event) })",
-            "const out = { env: {} }",
-            "await hooks['shell.env']({ cwd: dir }, out)",
-            "console.log(JSON.stringify(out.env))",
-        ]), encoding="utf-8")
-
-        done = subprocess.run(
-            [str(NODE), str(runner), str(PLUGIN), str(self.root),
-             json.dumps(self.question())],
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
-            cwd=self._tmp.name)
+        done = run_v2_plugin(
+            self.root, PLUGIN, [self.question()],
+            operation="""
+const hook = state.hooks['shell.create.before']
+if (!hook) throw new Error('shell create.before hook is missing')
+const event = { env: {} }
+await hook(event)
+return event.env
+""")
 
         self.assertEqual(0, done.returncode, done.stderr)
-        self.assertEqual("ses_1", json.loads(done.stdout)["OPENCODE_SESSION_ID"])
+        self.assertEqual("ses_1", payload(done)["result"]["OPENCODE_SESSION_ID"])
 
     def test_call_carries_the_session(self) -> None:
         """Среда не кладёт сессию в окружение — её кладёт плагин: иначе
@@ -231,6 +213,29 @@ class OpencodeAttentionBehaviourTest(_Project):
         self.fire(self.question())
 
         self.assertEqual("ses_1", self.wait_call(called)["session"])
+
+    def test_notification_uses_the_session_model_name(self) -> None:
+        called = self.fake_notify()
+        selected = {"type": "session.model.selected", "data": {
+            "sessionID": "ses_1",
+            "model": {"providerID": "kimi-code", "id": "k3.1-pro"}}}
+
+        done = run_v2_plugin(self.root, PLUGIN, [selected, self.question()])
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        args = self.wait_args(called)
+        self.assertEqual("Kimi K3.1 Pro", args[args.index("--agent") + 1])
+
+    def test_existing_session_model_is_resolved(self) -> None:
+        called = self.fake_notify()
+
+        done = run_v2_plugin(
+            self.root, PLUGIN, [self.question()],
+            session_info={"model": {"providerID": "kimi-code", "id": "k3.1-pro"}})
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        args = self.wait_args(called)
+        self.assertEqual("Kimi K3.1 Pro", args[args.index("--agent") + 1])
 
     def test_question_calls_for_an_answer(self) -> None:
         args = self.args_for(self.question())
@@ -245,6 +250,23 @@ class OpencodeAttentionBehaviourTest(_Project):
 
         self.assertIn("разрешени", args[0].lower())
         self.assertEqual("warning", args[args.index("--level") + 1])
+
+    def test_v2_permission_envelope_calls_for_a_decision(self) -> None:
+        event = self.permission()
+        event["data"] = event.pop("properties")
+
+        args = self.args_for(event)
+
+        self.assertIn("разрешени", args[0].lower())
+        self.assertNotIn("git push", json.dumps(args))
+
+    def test_v2_form_calls_for_an_answer(self) -> None:
+        """Вопросный инструмент V2 публикует форму с данными в data."""
+        args = self.args_for({"type": "form.created", "data": {"form": {
+            "id": "frm_1", "sessionID": "ses_1", "title": "секретный вопрос"}}})
+
+        self.assertIn("ответ", args[0].lower())
+        self.assertNotIn("секретный вопрос", json.dumps(args, ensure_ascii=False))
 
     def test_nothing_private_travels(self) -> None:
         """В вопросе и команде может оказаться содержимое работы или секрет."""
@@ -270,6 +292,19 @@ class OpencodeAttentionBehaviourTest(_Project):
         self.assert_dismisses({"type": "permission.replied", "properties": {
             "sessionID": "ses_1", "permissionID": "per_1", "response": "once"}})
 
+    def test_v2_form_reply_dismisses(self) -> None:
+        self.assert_dismisses({"type": "form.replied", "data": {
+            "id": "frm_1", "sessionID": "ses_1", "answer": []}})
+
+    def test_v2_idle_status_dismisses(self) -> None:
+        self.assert_dismisses({"type": "session.status", "data": {
+            "sessionID": "ses_1", "status": {"type": "idle"}}})
+
+    def test_v2_inbox_reply_dismisses_everything(self) -> None:
+        self.assert_dismisses({"type": "session.inbox.enqueued", "data": {
+            "sessionID": "ses_1", "inboxID": "msg_1",
+            "item": {"type": "user"}}}, scope="all")
+
     def test_reply_dismisses_everything_said(self) -> None:
         """Ответил в терминале — прочёл и то, что агент сказал раньше: гаснут
         и его сообщения, а не только зовы среды."""
@@ -281,27 +316,12 @@ class OpencodeAttentionBehaviourTest(_Project):
         """Ту же реплику шина обновляет и внутри хода агента: приняв это за
         новый ответ, плагин погасил бы карточку, показанную секунду назад."""
         called = self.fake_notify()
-        runner = Path(self._tmp.name) / "twice.mjs"
-        runner.write_text("\n".join([
-            "const [plugin, dir, events] = process.argv.slice(2)",
-            "const url = new URL('file:///' + plugin.split('\\\\').join('/'))",
-            "const hooks = await (Object.values(await import(url))[0])(",
-            "  { directory: dir, worktree: dir })",
-            "for (const event of JSON.parse(events)) {",
-            "  await hooks.event({ event })",
-            "  await new Promise((r) => setTimeout(r, 900))",
-            "}",
-            "console.log('ok')",
-        ]), encoding="utf-8")
         reply = {"type": "message.updated", "properties": {
             "info": {"id": "msg_1", "role": "user", "sessionID": "ses_1"}}}
         question = self.question()
 
-        done = subprocess.run(
-            [str(NODE), str(runner), str(PLUGIN), str(self.root),
-             json.dumps([reply, question, reply])],
-            capture_output=True, text=True, encoding="utf-8", timeout=30,
-            cwd=self._tmp.name)
+        done = run_v2_plugin(
+            self.root, PLUGIN, [reply, question, reply], delay=900)
 
         self.assertEqual(0, done.returncode, done.stderr)
         time.sleep(1)
@@ -329,7 +349,7 @@ class OpencodeAttentionBehaviourTest(_Project):
         done = self.fire(self.question())
 
         self.assertEqual(0, done.returncode, done.stderr)
-        self.assertEqual("ok", done.stdout.strip())
+        self.assertIn("shell.create.before", payload(done)["hooks"])
 
     def test_process_folder_is_not_the_project(self) -> None:
         """Скрипт в рабочей папке процесса — чужой: звать туда нельзя."""
