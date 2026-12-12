@@ -135,6 +135,9 @@ export default function App() {
   const [showAbout, setShowAbout] = useState(false)
   const [showDispatcher, setShowDispatcher] = useState(false)
   const [dispatchRevision, setDispatchRevision] = useState(0)
+  useEffect(() => {
+    if (!projects.dispatcher_available) setShowDispatcher(false)
+  }, [projects.dispatcher_available])
   // Точка у кнопки обновления. Читается из кэша сервера — сеть тут не задета
   const [updateAvailable, setUpdateAvailable] = useState(false)
   // Уведомления службы: живут только в открытой вкладке и только пока видны.
@@ -1057,7 +1060,6 @@ export default function App() {
         onOpenSettings={() => openSettings()}
         onOpenHelp={openHelp}
         onOpenAbout={() => setShowAbout(true)}
-        onOpenDispatcher={() => setShowDispatcher(true)}
         onOpenUpdate={() => setShowUpdate(true)}
         updateAvailable={updateAvailable}
         query={query}
@@ -1496,8 +1498,8 @@ export default function App() {
         </div>
       )}
 
-      {showDispatcher && (
-        <DispatcherPanel revision={dispatchRevision} onClose={() => setShowDispatcher(false)}
+      {projects.dispatcher_available && (
+        <DispatcherPanel open={showDispatcher} revision={dispatchRevision} onToggle={setShowDispatcher}
                          covered={Boolean(openTask || openEpic || openSlice || showNewTask || showLogs)}
                          onOpenTask={openDispatcherTask} />
       )}
