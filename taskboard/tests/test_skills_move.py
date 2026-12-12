@@ -21,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import DEFAULTS  # noqa: E402
-from backend.scaffold import scaffold_project  # noqa: E402
+from backend.scaffold import remove_element, scaffold_project  # noqa: E402
 from backend.validator import validate_project  # noqa: E402
 
 CLAUDE_OPENCODE = {"claude": True, "opencode": True, "codex": False}
@@ -95,6 +95,41 @@ class SkillsMoveTest(unittest.TestCase):
         self.assertIn("new-task", message)
         self.assertNotIn("start-task", message)
         self.assertNotIn("start-task", banner[0]["names"])
+
+    def test_opencode_copy_is_extra_when_claude_copy_is_shared(self) -> None:
+        self.deploy(OPENCODE_ONLY)
+        self.deploy(CLAUDE_OPENCODE, parts=["skills"])
+
+        report = validate_project(self.tasks, self.cfg(CLAUDE_OPENCODE))
+        extra = next(d for d in report["degraded"] if d["code"] == "extra_skills")
+
+        self.assertIn("opencode/start-task", extra["names"])
+
+    def test_stale_opencode_copy_can_be_removed_with_backup(self) -> None:
+        self.deploy(OPENCODE_ONLY)
+        self.deploy(CLAUDE_OPENCODE, parts=["skills"])
+        stale = self.root / ".opencode" / "skills" / "start-task" / "SKILL.md"
+        stale.write_text("прежняя копия", encoding="utf-8")
+
+        done = remove_element(self.root, "skills", "opencode/start-task",
+                              self.cfg(CLAUDE_OPENCODE))
+
+        self.assertTrue(done["ok"], done)
+        self.assertFalse(stale.exists())
+        self.assertEqual("прежняя копия", (self.tasks / ".taskboard" / "backup"
+                         / "skills" / "opencode" / "start-task").read_text(encoding="utf-8"))
+
+    def test_unique_user_skill_is_not_extra(self) -> None:
+        self.deploy(OPENCODE_ONLY)
+        self.deploy(CLAUDE_OPENCODE, parts=["skills"])
+        custom = self.root / ".opencode" / "skills" / "my-skill" / "SKILL.md"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("мой скилл", encoding="utf-8")
+
+        report = validate_project(self.tasks, self.cfg(CLAUDE_OPENCODE))
+        extra = next(d for d in report["degraded"] if d["code"] == "extra_skills")
+
+        self.assertNotIn("opencode/my-skill", extra["names"])
 
 
 if __name__ == "__main__":

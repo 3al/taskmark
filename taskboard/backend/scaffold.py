@@ -1342,6 +1342,16 @@ def _extra_targets(project_root: Path,
         command = _deployed_commands(project_root) / f"{name}.md"
         if active["opencode"] and command.is_file():
             out.append(("commands", name, command))
+    # V2 читает и общую `.claude/skills`, и `.opencode/skills`, причём последняя
+    # имеет более высокий приоритет. После перехода OpenCode-only → Claude+OpenCode
+    # прежняя копия поэтому не «неактивна»: она молча переопределяет свежую общую.
+    # Наши прежние копии показываем как лишние; чужие уникальные скиллы не трогаем.
+    if active["claude"] and active["opencode"]:
+        legacy = project_root / ".opencode" / "skills"
+        for skill in sorted(legacy.glob("*/SKILL.md")):
+            name = skill.parent.name
+            if (SKILLS_TEMPLATES / name / "SKILL.md").is_file():
+                out.append(("skills", f"opencode/{name}", skill))
     # Старая секция правил рядом с актуальной: агент читает обе и не знает,
     # какая главная. Чья она и что в ней — неизвестно, поэтому тоже только кнопкой
     for name, path, _start, _end, _heading in _foreign_rules_targets(project_root, cfg):
@@ -1531,7 +1541,7 @@ def render_sections(pipeline) -> str:
 def agentic_paths(project_root: Path) -> list[Path]:
     """Развёрнутые папки агентского окружения (для наблюдения за изменениями).
 
-    Точечно скиллы и команды, а не корень и не `.claude` целиком: рядом
+    Точечно скиллы, команды и плагины, а не корень и не `.claude` целиком: рядом
     лежат часто меняющиеся настройки самих агентов — это был бы шум.
     Обе возможные папки скиллов: наблюдаем за тем, что реально лежит на диске,
     независимо от текущего выбора сред.
@@ -1542,6 +1552,7 @@ def agentic_paths(project_root: Path) -> list[Path]:
                   project_root / ".opencode" / "skills",
                   project_root / ".codex" / "skills",
                   _deployed_commands(project_root),
+                  project_root / ".opencode" / "plugin",
                   *(project_root / VAULT_DIR / name for name in VAULT_SYSTEM_DIRS))
     return [p for p in candidates if p.is_dir()]
 

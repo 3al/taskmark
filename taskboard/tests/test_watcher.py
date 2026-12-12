@@ -281,6 +281,26 @@ class TasksWatcherRecoveryTest(unittest.TestCase):
             finally:
                 w.shutdown()
 
+    def test_watches_opencode_plugins(self) -> None:
+        """Замена V1-плагина на V2 сразу обновляет баннер окружения."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks_dir = root / "tasks"
+            tasks_dir.mkdir()
+            plugin = root / ".opencode" / "plugin" / "attention-notify.js"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("V1", encoding="utf-8")
+
+            w = TasksWatcher(debounce_sec=0.05, monitor_sec=0.2)
+            q = w.subscribe()
+            w.watch(tasks_dir)
+            try:
+                plugin.write_text("V2", encoding="utf-8")
+                self.assertTrue(wait_for(lambda: not q.empty()),
+                                "замена плагина не дошла до подписчика")
+            finally:
+                w.shutdown()
+
     def test_watches_vault_system_files(self) -> None:
         """Поставляемая часть волта (`vault/SYS/`) — такой же источник баннеров.
 

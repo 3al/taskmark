@@ -68,7 +68,7 @@ export default Plugin.define({
     const root = ctx.location.directory || process.cwd()
     await ctx.tool.hook("execute.after", (event) => {
       if (event.status !== "completed") return
-      if (event.tool !== "bash") return
+      if (event.tool !== "shell") return
       if (!OUTBOUND.test(String(event.input?.command || ""))) return
 
       const hint = askScript(root)
