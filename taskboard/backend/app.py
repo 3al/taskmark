@@ -16,7 +16,7 @@ from urllib.parse import parse_qs
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -110,8 +110,8 @@ API_GROUPS = [
      ("update", "changelog")),
     ("Telegram", "Задачи из чата Telegram",
      ("telegram",)),
-    ("Справка", "Разделы помощи и поиск по ним",
-     ("help",)),
+    ("Справка", "Разделы помощи, поиск по ним и локальная лицензия",
+     ("help", "license")),
     ("Логи", "Рабочие логи агентов в tasks/logs",
      ("logs",)),
     ("Сервер", "Состояние, автозапуск, остановка и перезапуск",
@@ -1689,6 +1689,12 @@ def api_pipeline_sources() -> dict:
 
 
 # --- Помощь ---
+
+@app.get("/api/license", response_class=PlainTextResponse)
+def api_license() -> PlainTextResponse:
+    """Лицензия текущей установки Taskmark из локального файла LICENSE."""
+    return PlainTextResponse((ROOT_DIR / "LICENSE").read_text(encoding="utf-8"))
+
 
 @app.get("/api/help")
 def api_help() -> dict:

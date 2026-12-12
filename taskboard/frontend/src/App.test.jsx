@@ -45,6 +45,8 @@ function mockNetwork({
         return boardResponse
       case '/api/update/status':
         return jsonResponse({ update_available: false })
+      case '/api/license':
+        return { ok: true, text: async () => '# PolyForm Small Business License 1.0.0\n\nТекст **лицензии**.' }
       case '/api/brainstorm':
         return jsonResponse({ items: [], results: {} })
       default:
@@ -529,8 +531,19 @@ test('из шапки открываются сведения о Taskmark, Escap
   const about = within(screen.getByRole('dialog', { name: 'О проекте' }))
   expect(about.getByText('Taskmark')).toBeTruthy()
   expect(about.getByText('Версия 1.42.0')).toBeTruthy()
-  expect(about.getByRole('link', { name: 'PolyForm Small Business 1.0.0' }).href)
-    .toBe('https://github.com/3al/taskmark/blob/main/LICENSE')
+  expect(about.getByRole('link', { name: 'Исходный код' }).href)
+    .toBe('https://github.com/3al/taskmark')
+  const license = about.getByRole('button', { name: 'PolyForm Small Business 1.0.0' })
+  await act(async () => { fireEvent.click(license) })
+  expect(await about.findByRole('heading', { name: 'PolyForm Small Business License 1.0.0' })).toBeTruthy()
+  expect(about.getByText('лицензии')).toBeTruthy()
+  expect(about.queryByText(/# PolyForm/)).toBeNull()
+  expect(about.queryByRole('link', { name: 'Исходный код' })).toBeNull()
+
+  fireEvent.click(about.getByRole('button', { name: 'Назад к сведениям о проекте' }))
+  expect(about.queryByRole('heading', { name: 'PolyForm Small Business License 1.0.0' })).toBeNull()
+  expect(about.getByText('Taskmark')).toBeTruthy()
+  expect(about.getByText('Поддержать проект')).toBeTruthy()
   expect(about.getByRole('link', { name: 'Исходный код' }).href)
     .toBe('https://github.com/3al/taskmark')
 
