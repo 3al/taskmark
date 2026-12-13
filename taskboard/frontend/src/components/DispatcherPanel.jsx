@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
 import CopyButton from './CopyButton'
+import { PauseMark } from './TaskCard'
 import DispatchDialogue from './DispatchDialogue'
 import './DispatcherPanel.css'
 
@@ -119,7 +120,7 @@ function Hint({ label, symbol, className = '', children }) {
               onKeyDown={event => {
                 if (event.key === 'Escape' && hint) { event.stopPropagation(); close() }
               }}>
-        {symbol && <span aria-hidden="true">{symbol}</span>}
+        {symbol && <span aria-hidden="true" className="inline-flex">{symbol}</span>}
         {(!symbol || symbol === label) && (
           <svg width="15" height="15" aria-hidden="true" viewBox="0 0 16 16" fill="none">
             <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeWidth="1.25" />
@@ -168,7 +169,7 @@ function Queue({ queue, project, onOpenTask, children }) {
                   {!!task.blocked_by?.length && <Hint label="Блокировка" symbol="⛔" className="dispatcher-block-mark">
                     Ждёт {task.blocked_by.join(', ')}
                   </Hint>}
-                  {task.paused && <Hint label="Пауза" symbol="⏸" className="dispatcher-pause-mark">
+                  {task.paused && <Hint label="Пауза" symbol={<PauseMark />}>
                     {task.paused}
                   </Hint>}
                 </span>
@@ -320,6 +321,20 @@ function StageRing({ stages, selected, anchor, onClose, onSelect }) {
     </dialog>, document.body)
 }
 
+function stageDescription(step) {
+  return [...new Set([step.label, STAGE_STATES[step.status], step.qualifier,
+    step.occurred_at && TIME.format(new Date(step.occurred_at))].filter(Boolean))].join(' · ')
+}
+
+function StageCaption({ step }) {
+  return <>
+    <strong>{step.label}</strong>
+    {!step.qualifier && <span className="sr-only">{STAGE_STATES[step.status]}</span>}
+    <Timestamp value={step.occurred_at} />
+    {step.qualifier && <span className="dispatcher-stage-qualifier">{step.qualifier}</span>}
+  </>
+}
+
 function Progress({ stages, selected, onSelect, state }) {
   const steps = stages.map(step => {
     const current = step.status === 'working' || step.status === 'pending'
@@ -333,7 +348,7 @@ function Progress({ stages, selected, onSelect, state }) {
   const currentIndex = steps.findIndex(step => step.status !== 'done')
   const hidden = steps.length > 6 && currentIndex > 1 ? steps.slice(1, currentIndex) : []
   const visible = hidden.length ? [steps[0], null, ...steps.slice(currentIndex)] : steps
-  const picked = hidden.findIndex(step => step.id === selected)
+  const picked = hidden.find(step => step.id === selected)
   return (
     <section className="dispatcher-block dispatcher-progress" aria-label="Ход поручения">
       <h4>Ход поручения</h4>
@@ -341,27 +356,25 @@ function Progress({ stages, selected, onSelect, state }) {
         {visible.map(step => {
           if (!step) return (
             <li key="stack" className="dispatcher-stage dispatcher-stage--done">
-              <button type="button" ref={anchor} className="dispatcher-stage-button" aria-pressed={picked >= 0}
-                      aria-haspopup="dialog" aria-label={`Все этапы, скрыто ${hidden.length}`} onClick={() => setExpanded(true)}>
+              <button type="button" ref={anchor} className="dispatcher-stage-button" aria-pressed={!!picked}
+                      title={picked && stageDescription(picked)} aria-haspopup="dialog"
+                      aria-label={`Все этапы, скрыто ${hidden.length}${picked ? ', ' + stageDescription(picked) : ''}`}
+                      onClick={() => setExpanded(true)}>
                 <span className="dispatcher-stage-dot dispatcher-stack">{hidden.length}</span>
-                <strong>{picked >= 0 ? `Этап ${picked + 2}` : countText(hidden.length, 'этап', 'этапа', 'этапов')}</strong>
+                {picked ? <StageCaption step={picked} /> : <strong>{countText(hidden.length, 'этап', 'этапа', 'этапов')}</strong>}
               </button>
             </li>
           )
           const current = step.status === 'working' || step.status === 'pending'
-          const qualifier = step.qualifier
           return (
             <li key={step.id} className={`dispatcher-stage dispatcher-stage--${step.status}`}
                 aria-current={current || step.status === 'interrupted' ? 'step' : undefined}>
               <button type="button" className="dispatcher-stage-button" aria-pressed={selected === step.id}
-                      disabled={step.status === 'future'} onClick={() => onSelect(step.id)}>
+                      title={stageDescription(step)} disabled={step.status === 'future'} onClick={() => onSelect(step.id)}>
                 <span className="dispatcher-stage-dot" aria-hidden="true">
                   {step.status === 'done' ? '✓' : step.status === 'interrupted' ? '!' : current ? '•' : ''}
                 </span>
-                <strong>{step.label}</strong>
-                {!qualifier && <span className="sr-only">{STAGE_STATES[step.status]}</span>}
-                <Timestamp value={step.occurred_at} />
-                {qualifier && <span className="dispatcher-stage-qualifier">{qualifier}</span>}
+                <StageCaption step={step} />
               </button>
             </li>
           )
