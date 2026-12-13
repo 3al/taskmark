@@ -383,6 +383,52 @@ test('этапы фильтруют историю, диалог отвечае�
   expect(folders.getByText(/^Ждёт /)).toBeTruthy()
 })
 
+test('подсказки диспетчера используют SVG, шапка скрывает отчёт, сохраняя вопрос и причину остановки', async () => {
+  const { dashboard } = mockDispatcher()
+  const [first, ready] = dashboard.projects[0].runs
+  ready.checks = 'Технический отчёт'
+  ready.detail = 'Отчёт о сдаче'
+  dashboard.projects[0].runs.push({ ...first, run_id: 12, title: 'Остановка', question: null,
+    display_state: 'interrupted', detail: 'Прервалась связь' })
+  const panel = await openDispatcher()
+  for (const name of ['Кого учитывает счётчик', 'Режим: автоматическая очередь', 'О событиях поручения']) {
+    expect(panel.getByRole('button', { name }).querySelector('svg')).toBeTruthy()
+  }
+  expect(panel.getByText('Подтверждаете правку?')).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
+  expect(panel.queryByText(/отчёт/i)).toBeNull()
+  expect(panel.getByRole('button', { name: 'Открыть карточку' })).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Остановка/ }))
+  expect(panel.getByText('Прервалась связь')).toBeTruthy()
+})
+
+test.each(['working', 'interrupted'])('кольцо из 20 этапов — %s, навигация, выбор и Esc', async status => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects[0].runs[0]
+  run.stages = Array.from({ length: 20 }, (_, i) => ({
+    id: String(i), label: 'Шаг ' + (i + 1), status: i < 17 ? 'done' : i === 17 ? status : 'future',
+    occurred_at: i < 18 ? '2026-12-10T12:00:00Z' : null,
+  }))
+  run.events = [{ id: 1, stage: '16', text: 'Событие шага 17' }]
+  const panel = await openDispatcher()
+  const stack = panel.getByRole('button', { name: /Все этапы.*16/ })
+  fireEvent.click(stack)
+  const ring = within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+  expect(ring.getAllByRole('button', { name: /^Этап / })).toHaveLength(20)
+  const current = ring.getByRole('button', { name: /^Этап 18,/ })
+  expect(document.activeElement).toBe(current)
+  fireEvent.keyDown(current, { key: 'ArrowRight' })
+  expect(document.activeElement.getAttribute('aria-disabled')).toBe('true')
+  fireEvent.click(document.activeElement)
+  expect(ring.getByText('Шаг 19')).toBeTruthy()
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(document.activeElement).toBe(stack)
+  fireEvent.click(stack)
+  fireEvent.click(screen.getByRole('button', { name: /^Этап 17,/ }))
+  expect(panel.getByText('Событие шага 17')).toBeTruthy()
+  expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
+})
+
 test('до ответа о проектах шапка показывает загрузку', async () => {
   let reply
   const pendingProjects = new Promise((resolve) => { reply = resolve })

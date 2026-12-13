@@ -75,7 +75,7 @@ function StateBadge({ state, revision = false }) {
   return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
 }
 
-function Hint({ label, symbol = 'ⓘ', className = '', children }) {
+function Hint({ label, symbol, className = '', children }) {
   const [hint, setHint] = useState(null)
   const button = useRef(null)
   const pointer = useRef('')
@@ -118,7 +118,16 @@ function Hint({ label, symbol = 'ⓘ', className = '', children }) {
               onClick={() => { if (hint?.trigger === 'tap') close(); else show('tap') }}
               onKeyDown={event => {
                 if (event.key === 'Escape' && hint) { event.stopPropagation(); close() }
-              }}><span aria-hidden="true">{symbol}</span></button>
+              }}>
+        {symbol && <span aria-hidden="true">{symbol}</span>}
+        {(!symbol || symbol === label) && (
+          <svg width="15" height="15" aria-hidden="true" viewBox="0 0 16 16" fill="none">
+            <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeWidth="1.25" />
+            <circle cx="8" cy="5" r="1" fill="currentColor" />
+            <path d="M8 7.5v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+          </svg>
+        )}
+      </button>
       {hint && createPortal(
         <span id={id} role="tooltip" className="dispatcher-tooltip"
               onPointerEnter={() => clearTimeout(timeout.current)} onPointerLeave={leave}
@@ -244,16 +253,103 @@ function LeadGroup({ group, selected, onSelect }) {
   )
 }
 
+function StageRing({ stages, selected, anchor, onClose, onSelect }) {
+  const dialog = useRef(null)
+  const [index, setIndex] = useState(Math.max(0, stages.findIndex(step => step.id === selected)))
+  const active = stages[Math.min(index, stages.length - 1)]
+  useEffect(() => {
+    const popup = dialog.current
+    const trigger = anchor.current
+    function layout() {
+      const box = trigger.getBoundingClientRect()
+      const radius = Math.min(Math.max(112, stages.length * 7.7), Math.min(innerWidth, innerHeight) / 2 - 34)
+      const edge = radius + 32
+      const clamp = (value, limit) => Math.max(edge, Math.min(value, limit - edge))
+      popup.style.setProperty('--x', clamp(box.left + box.width / 2, innerWidth) + 'px')
+      popup.style.setProperty('--y', clamp(box.top + box.height / 2, innerHeight) + 'px')
+      popup.style.setProperty('--r', radius + 'px')
+      popup.style.setProperty('--size', Math.min(40, 2 * radius * Math.sin(Math.PI / stages.length) - 6) + 'px')
+    }
+    layout()
+    if (popup.showModal) popup.showModal()
+    else popup.open = true
+    popup.querySelector('[data-dot][tabindex="0"]').focus()
+    window.addEventListener('resize', layout)
+    return () => {
+      window.removeEventListener('resize', layout)
+      popup.close?.()
+      trigger.focus({ preventScroll: true })
+    }
+  }, [anchor, stages.length])
+
+  function navigate(event) {
+    event.stopPropagation()
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      onClose()
+    }
+    const delta = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key]
+    if (!delta) return
+    event.preventDefault()
+    dialog.current.querySelectorAll('[data-dot]')[(index + delta + stages.length) % stages.length].focus()
+  }
+  return createPortal(
+    <dialog ref={dialog} className="dispatcher-ring" aria-label="Все этапы поручения"
+            onKeyDown={navigate} onCancel={onClose} onClick={event => { if (event.target === dialog.current) onClose() }}>
+      <div className="dispatcher-orbit">
+        <div className="dispatcher-hub" data-status={active.status} aria-live="polite">
+          <small>Этап {index + 1} из {stages.length}</small>
+          <strong>{active.label}</strong>
+          <span>{active.qualifier || STAGE_STATES[active.status]}{active.occurred_at && <> · <Timestamp value={active.occurred_at} /></>}</span>
+          <button type="button" onClick={onClose}>Закрыть</button>
+        </div>
+        {stages.map((step, i) => {
+          const angle = 2 * Math.PI * i / stages.length
+          const future = step.status === 'future'
+          return <button type="button" key={step.id} data-dot="" data-status={step.status}
+                         aria-label={`Этап ${i + 1}, ${step.label}, ${step.qualifier || STAGE_STATES[step.status]}`}
+                         aria-disabled={future} aria-current={step.id === selected} tabIndex={step === active ? 0 : -1}
+                         style={{ '--dx': Math.sin(angle), '--dy': -Math.cos(angle), '--delay': i * 9 + 'ms' }}
+                         onFocus={() => setIndex(i)} onPointerEnter={() => setIndex(i)}
+                         onClick={() => {
+                           setIndex(i)
+                           if (!future) { onClose(); onSelect(step.id) }
+                         }}>{i + 1}</button>
+        })}
+      </div>
+    </dialog>, document.body)
+}
+
 function Progress({ stages, selected, onSelect, state }) {
+  const steps = stages.map(step => {
+    const current = step.status === 'working' || step.status === 'pending'
+    const qualifier = step.qualifier || (step.status === 'interrupted' ? STAGE_STATES.interrupted
+      : current && state === 'question' ? 'Ждёт ответа'
+        : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? STATES[state][0] : null)
+    return { ...step, qualifier }
+  })
+  const [expanded, setExpanded] = useState(false)
+  const anchor = useRef(null)
+  const currentIndex = steps.findIndex(step => step.status !== 'done')
+  const hidden = steps.length > 6 && currentIndex > 1 ? steps.slice(1, currentIndex) : []
+  const visible = hidden.length ? [steps[0], null, ...steps.slice(currentIndex)] : steps
+  const picked = hidden.findIndex(step => step.id === selected)
   return (
     <section className="dispatcher-block dispatcher-progress" aria-label="Ход поручения">
       <h4>Ход поручения</h4>
-      <ol className="dispatcher-stages" style={{ '--step-count': stages.length || 1 }}>
-        {stages.map(step => {
+      <ol className="dispatcher-stages" style={{ '--step-count': visible.length || 1 }}>
+        {visible.map(step => {
+          if (!step) return (
+            <li key="stack" className="dispatcher-stage dispatcher-stage--done">
+              <button type="button" ref={anchor} className="dispatcher-stage-button" aria-pressed={picked >= 0}
+                      aria-haspopup="dialog" aria-label={`Все этапы, скрыто ${hidden.length}`} onClick={() => setExpanded(true)}>
+                <span className="dispatcher-stage-dot dispatcher-stack">{hidden.length}</span>
+                <strong>{picked >= 0 ? `Этап ${picked + 2}` : countText(hidden.length, 'этап', 'этапа', 'этапов')}</strong>
+              </button>
+            </li>
+          )
           const current = step.status === 'working' || step.status === 'pending'
-          const qualifier = step.qualifier || (step.status === 'interrupted' ? STAGE_STATES.interrupted
-            : current && state === 'question' ? 'Ждёт ответа'
-              : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? STATES[state][0] : null)
+          const qualifier = step.qualifier
           return (
             <li key={step.id} className={`dispatcher-stage dispatcher-stage--${step.status}`}
                 aria-current={current || step.status === 'interrupted' ? 'step' : undefined}>
@@ -271,6 +367,10 @@ function Progress({ stages, selected, onSelect, state }) {
           )
         })}
       </ol>
+      {expanded && hidden.length > 0 && (
+        <StageRing stages={steps} selected={selected || steps[currentIndex].id} anchor={anchor}
+                   onSelect={onSelect} onClose={() => setExpanded(false)} />
+      )}
     </section>
   )
 }
@@ -372,6 +472,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
   const [view, setView] = useState('history')
   const viewGroup = useId()
   const state = run.display_state || run.state
+  const attention = run.question || run.recovery?.text || (state !== 'ready' && run.detail)
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
   function chooseStage(id) {
@@ -389,12 +490,10 @@ function AssignmentDetails({ project, run, onOpenTask }) {
           Открыть карточку
         </button>
       </header>
-      {(run.question || run.recovery?.text || run.detail || state === 'ready') && (
+      {(attention || state === 'ready') && (
         <div className="dispatcher-task-attention">
           <StateBadge state={state} />
-          <p>
-            {run.question || run.recovery?.text || run.detail || run.checks}
-          </p>
+          {attention && <p>{attention}</p>}
         </div>
       )}
       <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} state={state} />
