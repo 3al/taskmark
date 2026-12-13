@@ -1615,10 +1615,27 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
         events = api.watcher.subscribe()
         self.addCleanup(api.watcher.unsubscribe, events)
+
+        def updates():
+            return [events.get_nowait() for _ in range(events.qsize())]
+
+        def assert_question_notice():
+            messages = updates()
+            self.assertIn("changed", messages)
+            notices = [json.loads(message) for message in messages if message.startswith("{")]
+            self.assertEqual(len(notices), 1)
+            notice = notices[0]
+            self.assertEqual((notice["event"], notice["kind"]), ("notice", "agent"))
+            self.assertEqual((notice["project"], notice["task"]), ("проект", "TASK-042"))
+            self.assertIn("TASK-042", notice["text"])
+
         self.assertFalse(board_marker())
-        question = self.request_run("question", "Какой цвет?", session)["dispatch"]
+        question = self.request_run("question", "Какой цвет?", session, request_id="q1")["dispatch"]
         self.assertTrue(board_marker())
-        self.assertEqual(events.get_nowait(), "changed")
+        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["question"], "Какой цвет?")
+        assert_question_notice()
+        self.request_run("question", "Какой цвет?", session, request_id="q1")
+        self.assertFalse(any(message.startswith("{") for message in updates()))
         registry.activate_project("второй")
         self.enable()
         self.assertFalse(board_marker())
@@ -1637,6 +1654,26 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                          question_version=question["question_version"])
         self.assertFalse(board_marker())
         self.assertEqual(events.get_nowait(), "changed")
+        self.request_run("question", "Какой оттенок?", session, request_id="q2")
+        self.assertTrue(board_marker())
+        assert_question_notice()
+
+    def test_agent_notice_disabled_keeps_dispatch_question_visible(self):
+        session = self.launch()
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
+        config.save_global_config({"notice_sources": {"agent": False}})
+        events = api.watcher.subscribe()
+        self.addCleanup(api.watcher.unsubscribe, events)
+
+        self.request_run("question", "Какой цвет?", session, request_id="q1")
+
+        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["question"], "Какой цвет?")
+        task = next(task for col in api.api_board()["columns"] for group in col["groups"]
+                    for task in group["tasks"] if task["id"] == "TASK-042")
+        self.assertTrue(task["dispatch_question"])
+        self.assertEqual(events.get_nowait(), "changed")
+        self.assertTrue(events.empty())
 
     def test_running_board_marker_follows_worker_execution(self):
         (self.tasks / "board.md").write_text(
