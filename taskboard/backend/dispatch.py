@@ -17,7 +17,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from backend import config, dispatch_codex, dispatch_git, registry
+from backend import config, dispatch_codex, dispatch_git, notices, registry
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
@@ -1097,7 +1097,8 @@ class Store:
             """, (run_id, action_id, text)).fetchone():
                 raise DispatchError("Запрос сводки отсутствует или уже обработан.")
 
-    def open_question(self, run_id: int, text: str, request_id: str = "", *, recovery_id: int | None = None) -> None:
+    def open_question(self, run_id: int, text: str, request_id: str = "", *, recovery_id: int | None = None) -> bool:
+        """Сохранить версию вопроса и сообщить, появилась ли новая запись."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute(f"""
@@ -1113,9 +1114,9 @@ class Store:
                 if previous is not None:
                     if previous["text"] != text:
                         raise DispatchError("Этот идентификатор уже использован для другого вопроса.")
-                    return
+                    return False
             elif run["question"] == text:
-                return
+                return False
             if recovery_id is not None:
                 self._check_recovery(db, run, recovery_id, RECOVERABLE)
                 if db.execute("""
@@ -1129,6 +1130,7 @@ class Store:
                 UPDATE dispatch_runs SET question = ?, question_id = ?, question_version = ?
                 WHERE id = ?
             """, (text, question_id, version, run_id))
+        return True
 
     def fail(self, run_id: int, detail: str) -> None:
         with self.connection() as db:
@@ -1760,7 +1762,10 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
     if run["kind"] == "discard" and operation != "cleanup_report":
         raise DispatchError("Исполнитель разбирает только остатки отменённого поручения.")
     if operation == "question":
-        store.open_question(run["id"], text.strip(), request_id)
+        if store.open_question(run["id"], text.strip(), request_id):
+            project = registry.find_project(tasks_dir)
+            notices.emit("agent", f"{task_id} · Исполнитель ждёт ответа",
+                         project=project["name"] if project else "", task=task_id)
     elif operation == "resolve":
         task = parse_task(tasks_dir, task_id)
         body = task["body"] if task else ""
