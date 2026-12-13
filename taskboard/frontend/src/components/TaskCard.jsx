@@ -30,9 +30,20 @@ const STALL_STRIPE = {
 const SLOT = `inline-flex items-center justify-center shrink-0
   w-[1.4em] h-[1.4em] leading-none`
 
-// Кегль глифов паузы и крестика: символы рисуются мельче своего кегля, и при
-// одном размере с буквой типа выглядели бы меньше её
-const GLYPH = { fontSize: '0.95em' }
+// Общая метка для карточки и очереди диспетчера. Симметричные полоски
+// не зависят от базовой линии шрифта и системного набора эмодзи.
+export function PauseMark({ stale, title }) {
+  return (
+    <span className={`${SLOT} rounded-full ring-1 normal-case ${stale
+      ? 'text-zinc-400 ring-zinc-600/60 grayscale opacity-80'
+      : 'text-amber-300 ring-amber-400/40'}`}
+          style={{ fontSize: '0.95em' }} title={title}>
+      <svg aria-hidden="true" width="1em" height="1em" viewBox="0 0 12 12" fill="currentColor">
+        <path d="M3 2h2v8H3zM7 2h2v8H7z" />
+      </svg>
+    </span>
+  )
+}
 
 // Кружок метки типа. Только у типа: пауза в кружке сливалась с типами, у
 // которых тот же жёлтый (обсуждение).
@@ -284,15 +295,9 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
               {/* Пауза — значок без заливки: в кружке её путали с типом
                   (у обсуждения тот же жёлтый) */}
               {task.paused && (
-                <span className={`${SLOT} rounded-full ring-1 normal-case ${task.stall_stale
-                  ? 'text-zinc-400 ring-zinc-600/60 grayscale opacity-80'
-                  : 'text-amber-300 ring-amber-400/40'}`}
-                      style={GLYPH}
-                      title={task.stall_stale
-                        ? `Пометку можно снять: ${task.paused}`
-                        : `Пауза: ${task.paused}`}>
-                  ⏸
-                </span>
+                <PauseMark stale={task.stall_stale} title={task.stall_stale
+                  ? `Пометку можно снять: ${task.paused}`
+                  : `Пауза: ${task.paused}`} />
               )}
             </span>
           )}

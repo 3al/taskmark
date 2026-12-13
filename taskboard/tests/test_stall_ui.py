@@ -163,9 +163,9 @@ class CardMarkerTest(unittest.TestCase):
         прижата их общая группа, а сама пауза остаётся крайней справа.
         """
         corner = self.src[self.src.index("(size || type || task.paused)"):
-                          self.src.index("⏸")]
+                          self.src.index("<PauseMark")]
         self.assertIn("ml-auto", corner, "правый угол строки не прижат к краю")
-        self.assertLess(self.src.index("type.letter"), self.src.index("⏸"),
+        self.assertLess(self.src.index("type.letter"), self.src.index("<PauseMark"),
                         "пауза перестала быть крайней справа")
 
     def test_corner_marks_share_one_box(self) -> None:
@@ -177,7 +177,8 @@ class CardMarkerTest(unittest.TestCase):
                          "кружок типа построен не на общем боксе")
         corner = self.src[self.src.index("(size || type || task.paused)"):
                           self.src.index("Заголовок превью")]
-        self.assertEqual(corner.count("SLOT") + corner.count("MARK"), 2,
+        self.assertIn("SLOT", self.src.split("function PauseMark")[1].split("</span>")[0])
+        self.assertEqual(corner.count("<PauseMark") + corner.count("MARK"), 2,
                          "тип и пауза используют разные боксы")
 
     def test_pause_is_outlined_not_filled(self) -> None:
@@ -187,7 +188,7 @@ class CardMarkerTest(unittest.TestCase):
         цвет), а голый значок рядом с кружком типа выглядел разнобоем. Кольцо
         без заливки решает оба: размер и форма те же, пятно — нет.
         """
-        pause = self.src[self.src.index("task.paused && ("):self.src.index("⏸")]
+        pause = self.src.split("function PauseMark")[1].split("</span>")[0]
         self.assertIn("rounded-full ring-1", pause, "пауза потеряла общую форму")
         self.assertNotIn("bg-amber", pause, "у паузы снова сплошная заливка")
         self.assertIn("text-amber-300", pause, "значок паузы потерял свой цвет")

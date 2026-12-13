@@ -209,7 +209,7 @@ test('диспетчер обновляет живую очередь и объ�
   expect(dialog.getByText('Доступно 0 · стоят 1')).toBeTruthy()
   expect(dialog.queryByText('Ждём согласования')).toBeNull()
   const pause = dialog.getByRole('button', { name: 'Пауза' })
-  expect(pause.textContent).toBe('⏸')
+  expect(pause.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
   expect(dialog.getByRole('button', { name: 'Блокировка' }).textContent).toBe('⛔')
   fireEvent.focus(pause)
   expect(screen.getByRole('tooltip').textContent).toContain('Ждём согласования')
@@ -410,6 +410,7 @@ test.each(['working', 'interrupted'])('кольцо из 20 этапов — %s,
     occurred_at: i < 18 ? '2026-12-10T12:00:00Z' : null,
   }))
   run.events = [{ id: 1, stage: '16', text: 'Событие шага 17' }]
+  run.stages[16].qualifier = 'Вернули на доработку'
   const panel = await openDispatcher()
   const stack = panel.getByRole('button', { name: /Все этапы.*16/ })
   fireEvent.click(stack)
@@ -426,6 +427,11 @@ test.each(['working', 'interrupted'])('кольцо из 20 этапов — %s,
   fireEvent.click(stack)
   fireEvent.click(screen.getByRole('button', { name: /^Этап 17,/ }))
   expect(panel.getByText('Событие шага 17')).toBeTruthy()
+  expect(within(stack).getByText('Шаг 17')).toBeTruthy()
+  expect(within(stack).getByText('Вернули на доработку')).toBeTruthy()
+  expect(stack.querySelector('time').dateTime).toBe(run.stages[16].occurred_at)
+  expect(stack.title).toContain('Пройдено')
+  expect(stack.title).toContain('Вернули на доработку')
   expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
 })
 
