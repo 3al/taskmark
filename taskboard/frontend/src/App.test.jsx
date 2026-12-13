@@ -435,6 +435,39 @@ test.each(['working', 'interrupted'])('кольцо из 20 этапов — %s,
   expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
 })
 
+test('кольцо отличает выбор на линии и в стопке от фокуса и наведения', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects[0].runs[0]
+  run.stages.splice(1, 0, { id: 'early', label: 'Подготовка', status: 'done' })
+  const panel = await openDispatcher()
+  const stack = panel.getByRole('button', { name: /Все этапы/ })
+  const openRing = () => {
+    fireEvent.click(stack)
+    return within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+  }
+  function expectSelection(ring, number) {
+    const marked = ring.getAllByRole('button', { pressed: true })
+    expect(marked).toHaveLength(1)
+    expect(marked[0].textContent).toBe(String(number))
+    expect(marked[0].querySelector('svg')).toBeTruthy()
+  }
+  fireEvent.click(panel.getByRole('button', { name: /Запуск Пройдено/ }))
+  let ring = openRing()
+  expectSelection(ring, 1)
+  fireEvent.keyDown(document.activeElement, { key: 'ArrowRight' })
+  expect(document.activeElement.textContent).toBe('2')
+  fireEvent.pointerEnter(ring.getByRole('button', { name: /^Этап 3,/ }))
+  expectSelection(ring, 1)
+  fireEvent.click(ring.getByRole('button', { name: /^Этап 2,/ }))
+  ring = openRing()
+  expectSelection(ring, 2)
+  fireEvent.keyDown(document.activeElement, { key: 'ArrowRight' })
+  expectSelection(ring, 2)
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expectSelection(openRing(), 2)
+  expect(document.activeElement.textContent).toBe('2')
+})
+
 test('до ответа о проектах шапка показывает загрузку', async () => {
   let reply
   const pendingProjects = new Promise((resolve) => { reply = resolve })

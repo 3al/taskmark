@@ -307,15 +307,24 @@ function StageRing({ stages, selected, anchor, onClose, onSelect }) {
         {stages.map((step, i) => {
           const angle = 2 * Math.PI * i / stages.length
           const future = step.status === 'future'
+          const chosen = step.id === selected
           return <button type="button" key={step.id} data-dot="" data-status={step.status}
                          aria-label={`Этап ${i + 1}, ${step.label}, ${step.qualifier || STAGE_STATES[step.status]}`}
-                         aria-disabled={future} aria-current={step.id === selected} tabIndex={step === active ? 0 : -1}
+                         aria-disabled={future} aria-pressed={chosen} tabIndex={step === active ? 0 : -1}
                          style={{ '--dx': Math.sin(angle), '--dy': -Math.cos(angle), '--delay': i * 9 + 'ms' }}
                          onFocus={() => setIndex(i)} onPointerEnter={() => setIndex(i)}
                          onClick={() => {
                            setIndex(i)
                            if (!future) { onClose(); onSelect(step.id) }
-                         }}>{i + 1}</button>
+                         }}>
+            {i + 1}
+            {chosen && (
+              <svg className="dispatcher-selection" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 8l2.6 2.6L12 5" fill="none" stroke="currentColor"
+                      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            )}
+          </button>
         })}
       </div>
     </dialog>, document.body)
