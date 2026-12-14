@@ -72,6 +72,9 @@ if sys.argv[1] == "timeout":
 
 
 class CodexFixture:
+    def loaded(self):
+        return os.getpid(), list(self.threads)
+
     def __init__(self):
         self.models = {}
         self.threads = {}
@@ -352,7 +355,7 @@ class DispatchTest(unittest.TestCase):
     def test_overview_shows_accepted_folder_and_statistics_ignore_undated_events(self):
         cwd, _ = self.confirmed_workspace()
         self.command("cleanup", "TASK-042", source="reviewer")
-        with patch.object(dispatch_git, "cleanup", side_effect=dispatch_git.CleanupPending("каталог занят")):
+        with patch.object(dispatch_git, "cleanup", side_effect=dispatch_git.CleanupPending(dispatch_git.CLEANUP_BUSY_DETAIL)):
             self.worker.tick()
             self.worker.tick()
 
@@ -1049,8 +1052,14 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertFalse(cwd.exists())
 
-    def confirmed_workspace(self, check=None):
+    def confirmed_workspace(self, check=None, *, resume=False):
         session = self.launch()
+        if resume:
+            self.codex.turn(session, "first", "interrupted")
+            self.worker.tick()
+            self.command("resume", "TASK-042", "--request-id", "before-cleanup")
+            self.worker.tick()
+            self.assertEqual(self.codex.sent[-1][0], session)
         workspace = self.command("status", "TASK-042")["workspace"]
         cwd = Path(workspace["cwd"])
         self.task("TASK-042", "development")
@@ -1066,7 +1075,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("integrate", "TASK-042", source=session)
         self.command("delivered", "TASK-042", "Доска запущена", source=session)
         self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
-        self.codex.turn(session, "first", "completed")
+        self.codex.turn(session, "turn-2" if resume else "first", "completed")
         self.worker.tick()
         self.command("confirm", "TASK-042", "Проверил в рабочей версии", source="reviewer")
         self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
@@ -1226,15 +1235,15 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         another = self.request_run("status", task_id="TASK-041")["dispatch"]
         self.command("cleanup", "TASK-042", source="reviewer")
-        # Имитация помощника Codex на границе ОС. Процесс освободит каталог,
-        # когда внешний клиент закончит работу с сессией.
-        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+        # Один внешний процесс без дополнительного загрузчика venv.
+        with subprocess.Popen([sys._base_executable, "-c", "import sys; sys.stdin.read()"],
                               cwd=cwd, stdin=subprocess.PIPE) as helper:
             try:
                 self.worker.tick()
                 delayed = api.api_task("TASK-042")["workspace"]
                 self.assertEqual(delayed["phase"], "cleaning")
-                self.assertIn("Сессия Codex этой задачи ещё открыта", delayed["detail"])
+                self.assertIn(Path(sys._base_executable).name, delayed["detail"])
+                self.assertNotIn("ещё открыта", delayed["detail"])
                 self.assertIsNone(helper.poll())
                 self.assertTrue(cwd.is_dir())
             finally:
@@ -1251,6 +1260,41 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
         self.assertEqual(self.request_run("status", task_id="TASK-041")["dispatch"], another)
         self.assertEqual(self.codex.read(another["session_id"])["status"]["type"], "active")
+
+    @unittest.skipUnless(os.name == "nt", "Помощник Codex на Windows")
+    def test_idle_helper_released_only_for_unique_session(self):
+        self.check_helper_cleanup(resume=False)
+
+    @unittest.skipUnless(os.name == "nt", "Помощник Codex на Windows")
+    def test_idle_helper_after_dispatch_resume(self):
+        self.check_helper_cleanup(resume=True)
+
+    def check_helper_cleanup(self, *, resume):
+        runtime = Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/runtimes/cua_node"
+        exe = next(runtime.glob("*/bin/node_repl.exe"), None)
+        if not exe:
+            self.skipTest("Нет локального помощника Codex")
+        cwd, branch = self.confirmed_workspace(resume=resume)
+        session = self.command("status", "TASK-042")["dispatch"]["session_id"]
+        if not resume:
+            self.codex.resume_thread(session)
+        other = self.codex.start_thread(cwd)
+        self.command("cleanup", "TASK-042", source="reviewer")
+        with subprocess.Popen([exe], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as helper:
+            try:
+                self.worker.tick()
+                self.assertIsNone(helper.poll())
+                self.assertTrue(cwd.exists())
+                self.codex.threads[other]["cwd"] = str(self.tasks.parent)
+                self.worker.tick()
+                self.assertFalse(cwd.exists())
+                self.assertIsNotNone(helper.poll())
+            finally:
+                helper.communicate(timeout=10)
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertEqual(api.api_task("TASK-042")["workspace"]["session_id"], session)
 
     def test_confirmed_cleanup_keeps_workspace_until_a_new_turn_finishes(self):
         cwd, branch = self.confirmed_workspace()

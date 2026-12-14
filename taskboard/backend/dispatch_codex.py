@@ -92,7 +92,7 @@ class Codex:
     def __init__(self):
         self.models: dict[str, tuple[str | None, str | None]] = {}
 
-    def _rpc(self, method: str, params: dict) -> dict:
+    def _rpc(self, method: str, params: dict, *, with_pid=False):
         try:
             channel = _transport.connect(_socket_path())
             with channel.stream:
@@ -100,7 +100,11 @@ class Codex:
                     "clientInfo": {"name": "taskmark_dispatch", "version": "1"},
                 })
                 channel.send({"method": "initialized"})
-                return self._request(channel, 2, method, params)
+                result = self._request(channel, 2, method, params)
+                if with_pid:
+                    from backend.dispatch_windows import peer_pid
+                    return peer_pid(channel.stream), result
+                return result
         except (OSError, EOFError, ValueError, KeyError) as exc:
             raise Unavailable from exc
 
@@ -150,6 +154,12 @@ class Codex:
     def resume_thread(self, session: str) -> None:
         response = self._rpc("thread/resume", {"threadId": session})
         self.models[session] = model_info(response)
+
+    def loaded(self) -> tuple[int, list[str]]:
+        pid, result = self._rpc("thread/loaded/list", {}, with_pid=True)
+        if result.get("nextCursor") or not isinstance(result.get("data"), list):
+            raise Unavailable
+        return pid, result["data"]
 
     def interrupt(self, session: str, turn_id: str) -> None:
         self._rpc("turn/interrupt", {"threadId": session, "turnId": turn_id})

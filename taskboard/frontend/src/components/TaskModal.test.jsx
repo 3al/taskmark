@@ -337,6 +337,15 @@ test('готовая версия видна в карточке без кноп
   expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
 })
 
+test('при занятой папке карточка показывает владельца без предположений о вкладке', async () => {
+  const detail = 'Очистка ждёт освобождения рабочей папки. Папку удерживает python.exe. Taskmark повторит очистку.'
+  const workspace = { phase: 'cleaning', detail, cwd: '/repo/task', session_id: 'accepted-session' }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), workspace }) }))
+  open()
+  expect(await screen.findByText(detail)).toBeTruthy()
+  expect(screen.queryByText(/сессия.*ещё открыта/i)).toBeNull()
+})
+
 test.each([
   ['discard_blocked', 'Очистка рабочей копии отложена', 'В рабочей папке остались незакоммиченные правки.'],
   ['discarded', 'Рабочая копия и временная ветка удалены', null],
