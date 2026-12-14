@@ -1645,6 +1645,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
     def test_open_question_stays_on_its_project_board_and_updates_live(self):
         session = self.launch()
+        self.codex.threads["sender"] = {
+            "status": {"type": "idle"}, "model": "gpt-6.2-sol", "reasoningEffort": "high",
+        }
+        self.codex.threads[session].update(model="gpt-6.3-astra", reasoningEffort="low")
+        self.worker.observe_leads()
+        self.worker.tick()
         (self.tasks / "board.md").write_text(
             "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
         (self.second / "board.md").write_text(
@@ -1663,7 +1669,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         def updates():
             return [events.get_nowait() for _ in range(events.qsize())]
 
-        def assert_question_notice():
+        def assert_question_notice(agent):
             messages = updates()
             self.assertIn("changed", messages)
             notices = [json.loads(message) for message in messages if message.startswith("{")]
@@ -1672,12 +1678,13 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertEqual((notice["event"], notice["kind"]), ("notice", "agent"))
             self.assertEqual((notice["project"], notice["task"]), ("проект", "TASK-042"))
             self.assertIn("TASK-042", notice["text"])
+            self.assertEqual(notice.get("agent"), agent)
 
         self.assertFalse(board_marker())
         question = self.request_run("question", "Какой цвет?", session, request_id="q1")["dispatch"]
         self.assertTrue(board_marker())
         self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["question"], "Какой цвет?")
-        assert_question_notice()
+        assert_question_notice("Codex (Astra 6.3 Low)")
         self.request_run("question", "Какой цвет?", session, request_id="q1")
         self.assertFalse(any(message.startswith("{") for message in updates()))
         registry.activate_project("второй")
@@ -1698,9 +1705,30 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                          question_version=question["question_version"])
         self.assertFalse(board_marker())
         self.assertEqual(events.get_nowait(), "changed")
+        self.codex.threads[session].update(model="gpt-6.2-sol", reasoningEffort=None)
+        self.worker.tick()
         self.request_run("question", "Какой оттенок?", session, request_id="q2")
         self.assertTrue(board_marker())
-        assert_question_notice()
+        assert_question_notice("Codex (Sol 6.2)")
+
+    def test_dispatch_question_notice_without_known_executor_model(self):
+        session = self.launch()
+        self.codex.threads["sender"] = {
+            "status": {"type": "idle"}, "model": "gpt-6.3-astra", "reasoningEffort": "low",
+        }
+        self.worker.observe_leads()
+        events = api.watcher.subscribe()
+        self.addCleanup(api.watcher.unsubscribe, events)
+
+        self.request_run("question", "Какой цвет?", session, request_id="q1")
+
+        messages = [events.get_nowait() for _ in range(events.qsize())]
+        self.assertIn("changed", messages)
+        notices = [json.loads(message) for message in messages if message.startswith("{")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["kind"], "agent")
+        self.assertIn("TASK-042", notices[0]["text"])
+        self.assertNotIn("agent", notices[0])
 
     def test_agent_notice_disabled_keeps_dispatch_question_visible(self):
         session = self.launch()

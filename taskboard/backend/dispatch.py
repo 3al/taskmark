@@ -572,6 +572,13 @@ class Store:
                     observed_at = excluded.observed_at
             """, (session, state, model, chat_name, event_time(), reasoning_effort))
 
+    def participant_model(self, session: str) -> tuple[str | None, str | None]:
+        with self.connection() as db:
+            row = db.execute("""
+                SELECT model, reasoning_effort FROM dispatch_participants WHERE session_id = ?
+            """, (session,)).fetchone()
+        return (row["model"], row["reasoning_effort"]) if row else (None, None)
+
     def lead_sessions(self) -> list[str]:
         if not self.path.is_file():
             return []
@@ -1764,8 +1771,10 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
     if operation == "question":
         if store.open_question(run["id"], text.strip(), request_id):
             project = registry.find_project(tasks_dir)
+            model, effort = store.participant_model(source)
             notices.emit("agent", f"{task_id} · Исполнитель ждёт ответа",
-                         project=project["name"] if project else "", task=task_id)
+                         project=project["name"] if project else "", task=task_id,
+                         agent=dispatch_codex.agent_label(model, effort))
     elif operation == "resolve":
         task = parse_task(tasks_dir, task_id)
         body = task["body"] if task else ""
