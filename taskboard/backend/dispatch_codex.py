@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib.util import module_from_spec, spec_from_file_location
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -86,6 +87,20 @@ def model_info(response: dict) -> tuple[str | None, str | None]:
     effort = response.get("reasoningEffort")
     return (model if isinstance(model, str) else None,
             effort if isinstance(effort, str) else None)
+
+
+def agent_label(model: str | None, effort: str | None) -> str:
+    """Подпись уведомления по известной модели сессии Codex."""
+    model = (model or "").strip()
+    if not model:
+        return ""
+    versioned = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-(astra|sol)", model)
+    if versioned:
+        version, name = versioned.groups()
+        model = f"{name.capitalize()} {version}"
+    effort = (effort or "").strip()
+    details = f"{model} {effort[:1].upper()}{effort[1:]}" if effort else model
+    return f"Codex ({details})"
 
 
 class Codex:
