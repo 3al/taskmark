@@ -2512,6 +2512,23 @@ class Worker:
             return (thread.get("status") or {}).get("type")
         return None
 
+    def _idle_server(self, work: dict) -> int | None:
+        session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
+        try:
+            pid, loaded = self.codex.loaded()
+            if session not in loaded:
+                return None
+            for other in loaded:
+                if other != session:
+                    cwd = self.codex.read(other, include_turns=False).get("cwd")
+                    if not cwd or Path(cwd).resolve() == Path(work["cwd"]):
+                        return None
+            if self._cleanup_codex_status(work) == "idle":
+                return pid
+        except (dispatch_codex.Unavailable, dispatch_codex.Rejected):
+            pass
+        return None
+
     def _cleanup_accepted(self, work: dict) -> None:
         # thread/read сохраняет исходную сессию и не подписывается на неё.
         codex_status = self._cleanup_codex_status(work)
@@ -2519,12 +2536,10 @@ class Worker:
             phase, detail = "cleaning", "Очистка ждёт завершения хода Codex в исходной сессии."
         else:
             try:
-                dispatch_git.cleanup(work)
-            except dispatch_git.CleanupPending:
-                phase, detail = "cleaning", dispatch_git.CLEANUP_BUSY_DETAIL
-                if codex_status == "idle":
-                    detail = ("Сессия Codex этой задачи ещё открыта. Если она удерживает рабочую папку, "
-                              "закройте подключение к ней. Очистка продолжится после освобождения папки.")
+                dispatch_git.cleanup(work, idle_server=lambda: self._idle_server(work)
+                                     if codex_status == "idle" else None)
+            except dispatch_git.CleanupPending as exc:
+                phase, detail = "cleaning", str(exc)
             except PermissionError:
                 phase, detail = "cleaning", dispatch_git.CLEANUP_BUSY_DETAIL
             except (dispatch_git.WorkspaceError, OSError) as exc:

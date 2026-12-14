@@ -250,7 +250,7 @@ def apply(work: dict) -> None:
         git(root, "update-ref", ref, candidate, work["merge_tip"])
 
 
-def cleanup(work: dict) -> None:
+def cleanup(work: dict, *, idle_server=None) -> None:
     tasks_dir = Path(work["tasks_dir"])
     cwd = Path(work["cwd"])
     root = tasks_dir.parent
@@ -304,7 +304,7 @@ def cleanup(work: dict) -> None:
         raise WorkspaceError("Ветка задачи сохранена: в ней есть правки после приёмки.")
     if _registered_for_cleanup(root, cwd, ref):
         raise WorkspaceError("Временная ветка открыта в рабочей папке.")
-    _remove_unregistered(cwd, shared, tasks_dir)
+    _remove_unregistered(cwd, shared, tasks_dir, idle_server)
     if tip.returncode == 0:
         git(root, "update-ref", "--no-deref", "-d", ref, tip.stdout.strip())
 
@@ -321,7 +321,7 @@ def _registered_for_cleanup(root: Path, cwd: Path, ref: str) -> bool:
     return registered
 
 
-def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path) -> None:
+def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path, idle_server=None) -> None:
     # Без регистрации нельзя сверить файлы с Git. Убираем только пустой
     # каталог и, если она осталась, штатную ссылку, без рекурсивного удаления.
     try:
@@ -337,6 +337,18 @@ def _remove_unregistered(cwd: Path, shared: Path, tasks_dir: Path) -> None:
     except OSError as exc:
         if exc.errno not in {EACCES, EBUSY, EPERM}:
             raise
+        if os.name == "nt" and idle_server and exc.winerror == 32:
+            from backend.dispatch_windows import release_helper
+            try:
+                released, owner = release_helper(cwd, idle_server)
+                if released:
+                    cwd.rmdir()
+                    return
+                if owner:
+                    raise CleanupPending(f"Очистка ждёт освобождения рабочей папки. "
+                                         f"Папку удерживает {owner}. Taskmark повторит очистку.") from exc
+            except OSError:
+                pass
         raise CleanupPending(CLEANUP_BUSY_DETAIL) from exc
 
 
