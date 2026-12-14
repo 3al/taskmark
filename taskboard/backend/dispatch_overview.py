@@ -55,7 +55,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             """, tuple(run_by_id)):
                 run_by_id[reply["run_id"]]["replies"].append(dict(reply))
             for message in db.execute(f"""
-                SELECT id, run_id, text, state, event_id FROM dispatch_messages
+                SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages
                 WHERE run_id IN ({placeholders}) ORDER BY event_id
             """, tuple(run_by_id)):
                 run_by_id[message["run_id"]]["messages"].append(dict(message))
@@ -279,14 +279,14 @@ def overview() -> dict:
             lead["detail"] = _last_action(run, _LEAD_ACTIONS) if lead["state"] == "working" else None
             executor["detail"] = _executor_detail(run, state, executor)
             stages, events = _timeline(run, state, executor["state"] == "working")
+            workspace = dispatch.store.workspace(tasks_dir, run["task_id"]) if run["state"] == "ready" else None
             assignments.append({
                 **dispatch.snapshot(run), "task_id": run["task_id"],
                 "title": task["meta"].get("title") or run["task_id"],
                 "display_state": state, "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
-                "can_reply": bool(run["question_id"] and run["question_version"] and run["session_id"]
-                                  and run["state"] not in dispatch.FINISHED_STATES),
+                **dispatch._dialogue_controls(run, task, pipeline, True, workspace["phase"] if workspace else None),
             })
         projects.append({"name": name, "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces

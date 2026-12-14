@@ -13,7 +13,7 @@ import { useListKeys } from '../listKeys'
 import { taskBody, taskCopyText } from '../taskText'
 import AssigneeField from './AssigneeField'
 import CopyButton from './CopyButton'
-import DispatchDialogue from './DispatchDialogue'
+import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
 import ReasonPrompt from './ReasonPrompt'
@@ -165,7 +165,7 @@ function DispatchSection({ label, heading, status, colors, children }) {
   )
 }
 
-function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, autonomyEnabled }) {
+function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   if (!run) return null
   if (run.state === 'paused' || run.state === 'closed') {
     if (!run.dialogue?.length && !run.previous_dialogue?.length) return null
@@ -180,10 +180,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
   const recovery = run.recovery
-  const canMessage = Boolean(autonomyEnabled && canResume && run.can_message)
-  const hasDialogue = canMessage || Boolean(run.dialogue?.length || run.previous_dialogue?.length)
-  const canReply = Boolean(autonomyEnabled && hasQuestion && canResume &&
-    run.run_id && run.question_id && run.question_version)
+  const canReply = run.can_reply
+  const hasDialogue = hasDispatchDialogue(run)
   const isReady = run.state === 'ready'
   const instructions = reviewWorkspace?.detail
   const cwd = reviewWorkspace?.cwd || (showPath ? run.cwd : null)
@@ -205,8 +203,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
     <DispatchSection label={label} heading={heading} colors={colors}
                      status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
       {hasDialogue
-        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run}
-                            canReply={canReply} canMessage={canMessage} />
+        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
         : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
       {isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
@@ -1271,8 +1268,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
         <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
           <div key={`${project}:${taskId}`} className="mb-4 grid max-w-[44rem] gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
-              reviewWorkspace={reviewWorkspace} taskId={taskId} project={project}
-              autonomyEnabled={autonomyEnabled ?? task?.dispatch_enabled} />
+              reviewWorkspace={reviewWorkspace} taskId={taskId} project={project} />
             {task?.workspace && !reviewWorkspace && (
               <WorkspaceStatus workspace={task.workspace} showSession={showWorkspaceSession} />
             )}

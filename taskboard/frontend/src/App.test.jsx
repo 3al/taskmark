@@ -134,7 +134,8 @@ function mockDispatcher() {
   const run = {
     run_id: 7, task_id: 'TASK-007', title: 'Проверить руководство', state: 'running',
     session_id: 'executor-7', source_session_id: 'lead-1',
-    question: 'Подтверждаете правку?', question_id: 'question-7', question_version: 12, can_reply: true,
+    question: 'Подтверждаете правку?', question_id: 'question-7', question_version: 12,
+    can_reply: true, can_message: true,
     participants: [
       { role: 'lead', session_id: 'lead-1', state: 'working', model: 'Модель ведущего', chat_name: 'План работ' },
       { role: 'executor', session_id: 'executor-7', state: 'waiting', detail: 'Ждёт ответа по поручению' },
@@ -187,6 +188,10 @@ function mockDispatcher() {
       return jsonResponse({ reply: {
         id: 'reply-7', text: 'Подтверждаю', state: 'queued', question_version: 12,
       } })
+    }
+    if (request.pathname === '/api/dispatch/TASK-007/message') {
+      return jsonResponse({ message: { id: 'm8', kind: 'message', state: 'queued',
+                                       text: JSON.parse(options.body).text } })
     }
     return fallback(url, options)
   })
@@ -369,10 +374,17 @@ test('этапы фильтруют историю, диалог отвечае�
   fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' }))
   await act(async () => {})
   expect(writeText).toHaveBeenLastCalledWith('/resume executor-7')
-  fireEvent.change(dialog.getByRole('textbox', { name: 'Ваш ответ' }), { target: { value: 'Подтверждаю' } })
+  expect(dialog.getByRole('region', { name: 'Диалог' }).querySelectorAll('textarea')).toHaveLength(1)
+  const composer = dialog.getByRole('textbox', { name: 'Сообщение исполнителю' })
+  fireEvent.change(composer, { target: { value: 'Покажи ещё пример' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Действия с сообщением' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Отправить без закрытия вопроса' }))
+  expect(await dialog.findByText('Покажи ещё пример')).toBeTruthy()
+  expect(within(dialog.getByRole('region', { name: 'Диалог' })).getByText('Подтверждаете правку?')).toBeTruthy()
+  fireEvent.change(composer, { target: { value: 'Подтверждаю' } })
   fireEvent.click(dialog.getByRole('button', { name: 'Ответить на вопрос' }))
   expect(await dialog.findByText('Подтверждаю')).toBeTruthy()
-  expect(dialog.queryByRole('textbox', { name: 'Ваш ответ' })).toBeNull()
+  expect(dialog.getByRole('button', { name: 'Ответить на вопрос' }).disabled).toBe(true)
   const [url, options] = fetch.mock.calls.find(([address]) => address.includes('/TASK-007/reply'))
   expect(new URL(url, window.location.href).searchParams.get('project')).toBe(project.name)
   expect(JSON.parse(options.body)).toMatchObject({
@@ -385,6 +397,36 @@ test('этапы фильтруют историю, диалог отвечае�
   expect(folders.getByText('Рабочая папка занята. Taskmark повторит очистку, когда она освободится')).toBeTruthy()
   expect(folders.getByRole('button', { name: /TASK-006/ })).toBeTruthy()
   expect(folders.getByText(/^Ждёт /)).toBeTruthy()
+})
+
+test('в пустом диалоге диспетчера можно написать исполнителю во время проверки', async () => {
+  const { dashboard } = mockDispatcher()
+  const [run] = dashboard.projects[0].runs
+  Object.assign(run, { state: 'ready', display_state: 'ready', question: null, can_reply: false,
+                      can_message: true, consultation: true, dialogue: [] })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const field = dialog.getByRole('textbox', { name: 'Сообщение исполнителю' })
+  fireEvent.change(field, { target: { value: 'С чего начать проверку?' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Отправить сообщение' }))
+  expect(await dialog.findByText('С чего начать проверку?')).toBeTruthy()
+  expect(dialog.getByText('Ожидает доставки')).toBeTruthy()
+})
+
+test('диспетчер форматирует список, а ссылки на файлы оставляет подписями', async () => {
+  const { dashboard } = mockDispatcher()
+  const [run] = dashboard.projects[0].runs
+  run.dialogue.push({ kind: 'agent', id: 'markdown', text:
+    '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
+    '1. **Общий диалог.**\n2. [Ссылка](javascript:alert%281%29) и [файл](file:///C:/test.txt).'
+  })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const thread = dialog.getByRole('list', { name: 'Диалог с исполнителем' })
+  expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
+  expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
+  expect(within(thread).queryByRole('link')).toBeNull()
+  expect(thread.textContent).not.toContain('file:///')
 })
 
 test('подсказки диспетчера используют SVG, шапка скрывает отчёт, сохраняя вопрос и причину остановки', async () => {

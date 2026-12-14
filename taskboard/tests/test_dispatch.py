@@ -86,16 +86,21 @@ class CodexFixture:
         self.start_error = None
         self.steered = []
         self.steer_error = False
+        self.consultations = []
+        self.consultation_error = None
+        self.permission_updates = []
 
     def start_thread(self, cwd):
         session = f"session-{len(self.threads) + 1}"
         self.threads[session] = {"cwd": str(cwd), "turns": [], "status": {"type": "idle"}}
         return session
 
-    def start_turn(self, session, prompt, *, message_id=None):
+    def start_turn(self, session, prompt, *, message_id=None, permissions=None):
         if self.start_error:
             raise dispatch_codex.Rejected(self.start_error)
         self.sent.append((session, prompt))
+        if permissions:
+            self.permission_updates.append((session, permissions))
         turns = self.threads[session]["turns"]
         turn_id = f"turn-{len(turns) + 1}" if turns else "first"
         if not self.suppress_turn:
@@ -106,6 +111,15 @@ class CodexFixture:
         if self.lose_response:
             raise dispatch_codex.Unavailable
         return turn_id
+
+    def consultation_permissions(self, session):
+        return {"sandboxPolicy": {"type": "workspaceWrite"}, "approvalPolicy": "on-request"}
+
+    def start_consultation(self, session, message):
+        if self.consultation_error:
+            raise self.consultation_error
+        self.consultations.append((session, message["id"]))
+        return self.start_turn(session, dispatch_codex.message_input(message), message_id=message["id"])
 
     def turn(self, session, turn_id, status):
         thread = self.threads[session]
@@ -1981,6 +1995,84 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual([(sid, turn) for sid, turn, _ in self.codex.steered], [(session, "second")])
         self.worker.tick()
         self.assertEqual(self.send_message(target)["state"], "delivered")
+
+    def test_existing_free_message_is_preserved_when_upgrading_consultations(self):
+        session = self.launch()
+        target = self.state()
+        accepted = self.send_message(target, text="Покажи промежуточный результат")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE dispatch_messages DROP COLUMN consultation")
+            db.execute("ALTER TABLE dispatch_messages DROP COLUMN detail")
+            db.execute("DROP TABLE dispatch_consultation_permissions")
+            db.execute("PRAGMA user_version = 8")
+
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.assertEqual(self.state()["dialogue"], [accepted])
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.send_message(target, text=accepted["text"])["state"], "delivered")
+        self.assertEqual([(sid, turn) for sid, turn, _ in self.codex.steered], [(session, "first")])
+        self.assertEqual(self.codex.consultations, [])
+
+    def ready_for_consultation(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        self.request_run("checked", "Готово к проверке", session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        return session
+
+    def test_consultation_preserves_testing_and_uses_same_dialogue_on_both_surfaces(self):
+        session = self.ready_for_consultation()
+        run = self.state()
+        panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertEqual((run["can_message"], panel["can_message"], panel["can_reply"]), (True, True, False))
+        accepted = self.send_message(run, text="Поясните шаги проверки")
+        self.worker.tick()
+        self.assertEqual(self.codex.consultations, [(session, accepted["id"])])
+        turn = self.codex.threads[session]["turns"][-1]
+        self.assertEqual(self.state()["state"], "ready")
+        with self.assertRaises(HTTPException):
+            self.request_run("return", "Исправить", request_id="while-consulting")
+        with self.assertRaisesRegex(HTTPException, "консультации"):
+            self.request_run("accept")
+        with self.assertRaisesRegex(HTTPException, "консультации"):
+            self.request_run("gate", "development", source="reviewer")
+        turn["items"].append({"type": "agentMessage", "id": "answer", "phase": "final_answer",
+                              "text": '{"answer_' + accepted["id"] + '":"Начните с первого шага."}'})
+        self.codex.turn(session, turn["id"], "completed")
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+        after = self.state()
+        self.assertEqual((self.task_status("TASK-042"), after["state"], after["checks"]),
+                         ("testing", "ready", "Готово к проверке"))
+        self.assertEqual([row["text"] for row in after["dialogue"]],
+                         ["Поясните шаги проверки", "Начните с первого шага."])
+        self.assertEqual(api.api_dispatch_overview()["projects"][0]["runs"][0]["dialogue"], after["dialogue"])
+        self.request_run("return", "Исправить", request_id="after-consulting")
+        self.worker.tick()
+        self.assertEqual(self.codex.permission_updates, [(session, self.codex.consultation_permissions(session))])
+
+    def test_consultation_waits_for_safe_turn_and_is_not_delivered_after_return(self):
+        session = self.ready_for_consultation()
+        target = self.state()
+        self.codex.turn(session, "external", "inProgress")
+        first = self.send_message(target)
+        self.worker.tick()
+        self.assertEqual(self.send_message(target)["state"], "queued")
+        self.assertEqual(self.codex.consultations, [])
+        self.assertEqual(self.codex.steered, [])
+        self.codex.turn(session, "external", "completed")
+        self.codex.consultation_error = dispatch_codex.Rejected("Режим только для чтения недоступен.")
+        self.worker.tick()
+        self.assertEqual(self.send_message(target)["state"], "failed")
+        self.assertIn("чтения", self.state()["dialogue"][0]["detail"])
+        second = self.send_message(target, request_id="next")
+        self.request_run("return", "Исправить", request_id="explicit-return")
+        self.assertEqual(self.send_message(target, request_id="next")["state"], "failed")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(self.codex.consultations, [])
 
     def test_addressed_reply_is_persisted_before_delivery_and_only_once(self):
         session = self.launch()

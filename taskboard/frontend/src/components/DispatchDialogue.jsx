@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
+import { mdComponents } from '../markdown'
 
 const REPLY_LABELS = {
   queued: 'Принято, ждём свободного хода Codex',
@@ -16,30 +18,47 @@ const MESSAGE_LABELS = {
   failed: 'Не доставлено',
 }
 
-function DispatchForm({ taskId, project, run, onAccepted, showLabel, reply }) {
+const dialogueMarkdown = {
+  ...mdComponents,
+  a: ({ href, children }) => (
+    /^https?:\/\//i.test(href || '')
+      ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+      : <span>{children}</span>
+  ),
+  img: ({ alt }) => <span>{alt}</span>,
+}
+
+export function hasDispatchDialogue(run) {
+  return Boolean(run.can_message || run.can_reply || run.dialogue?.length || run.previous_dialogue?.length)
+}
+
+function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }) {
   const field = useId()
+  const menuId = useId()
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
-  const attempt = useRef(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const attempts = useRef(new Map())
+  const menuButton = useRef(null)
+  const replyAction = Boolean(run.question || canReply)
 
-  async function submit(event) {
-    event.preventDefault()
+  async function send(reply) {
     const answer = text.trim()
-    if (!answer || sending) return
-    if (attempt.current?.text !== answer) {
-      attempt.current = {
-        text: answer,
-        request_id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
-      }
+    if (!answer || sending || (reply ? !canReply : !canMessage)) return
+    const key = JSON.stringify([reply ? run.question_version : null, answer])
+    if (!attempts.current.has(key)) {
+      attempts.current.set(key, crypto.getRandomValues(new Uint32Array(4)).join('-'))
     }
+    setMenuOpen(false)
     setSending(true)
     setError('')
     try {
       const address = {
         run_id: run.run_id,
         session_id: run.session_id,
-        ...attempt.current,
+        text: answer,
+        request_id: attempts.current.get(key),
       }
       if (reply) {
         const { reply: accepted } = await api.dispatchReply(taskId, project, {
@@ -49,9 +68,9 @@ function DispatchForm({ taskId, project, run, onAccepted, showLabel, reply }) {
       } else {
         const { message } = await api.dispatchMessage(taskId, project, address)
         onAccepted({ ...message, kind: 'message' })
-        attempt.current = null
-        setText('')
       }
+      attempts.current.delete(key)
+      setText('')
     } catch (failure) {
       setError(failure.message)
     } finally {
@@ -59,22 +78,47 @@ function DispatchForm({ taskId, project, run, onAccepted, showLabel, reply }) {
     }
   }
 
-  const fieldLabel = reply ? 'Ваш ответ' : 'Сообщение исполнителю'
-  const buttonLabel = reply ? 'Ответить на вопрос' : 'Отправить сообщение'
+  const buttonLabel = replyAction ? 'Ответить на вопрос' : 'Отправить сообщение'
   return (
-    <form onSubmit={submit} className="space-y-2 border-t border-zinc-700 p-3">
-      {showLabel && <label htmlFor={field}>{reply ? `Ответ исполнителю · ${taskId}` : fieldLabel}</label>}
-      <textarea id={field} aria-label={fieldLabel} placeholder={reply ? fieldLabel : undefined}
+    <form onSubmit={(event) => { event.preventDefault(); send(replyAction) }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && menuOpen) {
+              event.stopPropagation()
+              setMenuOpen(false)
+              menuButton.current?.focus()
+            }
+          }} className="space-y-2 border-t border-zinc-700 p-3">
+      <label htmlFor={field}>Сообщение исполнителю</label>
+      {run.consultation && <p className="text-zinc-400">Консультация · Только чтение</p>}
+      <textarea id={field}
                 value={text} rows={2} maxLength={4000}
                 onChange={(event) => setText(event.target.value)} disabled={sending}
                 className="block w-full resize-y rounded border border-zinc-700 bg-zinc-900 p-2 text-zinc-100
                            placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none" />
       {error && <p role="alert" className="text-red-300">{error}</p>}
-      <button type="submit" disabled={sending || !text.trim()}
-              className="rounded border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 text-amber-200
-                         enabled:hover:bg-amber-500/20 disabled:opacity-50">
-        {sending ? 'Отправляем…' : buttonLabel}
-      </button>
+      <div className="flex items-center gap-1">
+        <button type="submit" disabled={sending || !text.trim() || (replyAction && !canReply)}
+                className="rounded border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 text-amber-200
+                           enabled:hover:bg-amber-500/20 disabled:opacity-50">
+          {sending ? 'Отправляем…' : buttonLabel}
+        </button>
+        {replyAction && canMessage && (
+          <button ref={menuButton} type="button" aria-label="Действия с сообщением"
+                  aria-expanded={menuOpen} aria-controls={menuId} disabled={sending}
+                  className="rounded border border-amber-500/60 px-2 py-1.5 text-amber-200 hover:bg-amber-500/20"
+                  onClick={() => setMenuOpen(!menuOpen)}>
+            <span aria-hidden="true">▾</span>
+          </button>
+        )}
+      </div>
+      {menuOpen && replyAction && canMessage && (
+        <div id={menuId}>
+          <button type="button" disabled={sending || !text.trim()} onClick={() => send(false)}
+                  className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-100 hover:bg-zinc-800 disabled:opacity-50">
+            Отправить без закрытия вопроса
+          </button>
+        </div>
+      )}
     </form>
   )
 }
@@ -97,8 +141,11 @@ function DialogueEntries({ entries, showHeader, label = 'Диалог с исп�
                 {fromAgent ? (showHeader ? 'Агент' : 'Исполнитель') : 'Вы'}
               </span>
               {state && <span className="text-zinc-400">{state}</span>}
+              {entry.detail && <span className="text-zinc-400">{entry.detail}</span>}
             </div>
-            <p className="mt-1 whitespace-pre-wrap break-words text-zinc-200">{entry.text}</p>
+            <div className="md-body mt-1 whitespace-pre-wrap break-words text-zinc-200">
+              <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
+            </div>
           </li>
         )
       })}
@@ -106,11 +153,13 @@ function DialogueEntries({ entries, showHeader, label = 'Диалог с исп�
   )
 }
 
-export default function DispatchDialogue({ taskId, project, run, canReply, canMessage, showHeader = true }) {
+export default function DispatchDialogue({ taskId, project, run, showHeader = true }) {
   const [accepted, setAccepted] = useState([])
   const history = run.dialogue || []
   const entries = [...history, ...accepted.filter((entry) => !history.some((row) => row.id === entry.id))]
   const answered = entries.some((entry) => entry.kind === 'reply' && entry.question_version === run.question_version)
+  const canReply = run.can_reply && !answered
+  const canMessage = run.can_message
   const previous = run.previous_dialogue || []
   const onAccepted = (entry) => setAccepted((old) =>
     [...old.filter((row) => row.id !== entry.id && !history.some((saved) => saved.id === row.id)), entry])
@@ -128,12 +177,10 @@ export default function DispatchDialogue({ taskId, project, run, canReply, canMe
         </details>
       )}
       {entries.length > 0 && <DialogueEntries entries={entries} showHeader={showHeader} />}
-      {canReply && !answered && (
-        <DispatchForm key={`reply-${run.question_version}`} taskId={taskId} project={project} run={run}
-                      reply showLabel={!showHeader} onAccepted={onAccepted} />
+      {(canReply || canMessage) && (
+        <DispatchForm taskId={taskId} project={project} run={run}
+                      canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />
       )}
-      {canMessage && <DispatchForm key="message" taskId={taskId} project={project} run={run}
-                                   showLabel onAccepted={onAccepted} />}
     </div>
   )
 }

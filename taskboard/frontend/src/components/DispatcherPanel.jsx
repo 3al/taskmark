@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { api } from '../api'
 import CopyButton from './CopyButton'
 import { PauseMark } from './TaskCard'
-import DispatchDialogue from './DispatchDialogue'
+import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import './DispatcherPanel.css'
 
 const STATES = {
@@ -480,8 +480,8 @@ function Dialogue({ run, project }) {
                       title="Скопировать команду открытия чата" label="Скопировать команду открытия чата" />
         )}
       </div>
-      {role === 'executor' && (run.dialogue?.length || run.can_reply)
-        ? <DispatchDialogue taskId={run.task_id} project={project} run={run} canReply={run.can_reply} showHeader={false} />
+      {role === 'executor' && hasDispatchDialogue(run)
+        ? <DispatchDialogue key={run.run_id} taskId={run.task_id} project={project} run={run} showHeader={false} />
         : <p>
             {role === 'lead' && session ? 'История доступна в чате ведущего.' : 'Переписки по поручению пока нет.'}
           </p>}

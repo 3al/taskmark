@@ -32,9 +32,19 @@ class Rejected(Exception):
 
 
 REACTION_PREFIX = "Реакция на сообщение из карточки:"
+# В этой версии проверено отклонение инпута до его добавления к чужому
+# активному ходу. Одного наличия sandboxPolicy в схеме для этого мало.
+CONSULTATION_SERVER = re.compile(r"^codex-[\w-]+/0\.177\.4(?:\s|$)")
 
 
 def message_input(message: dict) -> str:
+    if message.get("consultation"):
+        return (
+            f"Консультация по проверке Taskmark (попытка {message['id']}).\n"
+            "Объясни результат работы или подскажи проверяющему шаги проверки. "
+            "Ход предназначен только для чтения. Сохрани текущий этап и готовность результата.\n\n"
+            f"{message['text']}"
+        )
     return (
         f"Свободное сообщение из карточки Taskmark (попытка {message['id']}).\n"
         f"При первой естественной возможности отправь краткую реплику в канале commentary "
@@ -134,16 +144,18 @@ class Codex:
     def __init__(self):
         self.models: dict[str, tuple[str | None, str | None]] = {}
 
-    def _rpc(self, method: str, params: dict, *, with_pid=False):
+    def _rpc(self, method: str, params: dict, *, with_pid=False, consultation=False):
         initialized = False
         try:
             channel = _transport.connect(_socket_path())
             with channel.stream:
-                self._request(channel, 1, "initialize", {
+                server = self._request(channel, 1, "initialize", {
                     "clientInfo": {"name": "taskmark_dispatch", "version": "1"},
                 })
                 channel.send({"method": "initialized"})
                 initialized = True
+                if consultation and not CONSULTATION_SERVER.match(server.get("userAgent") or ""):
+                    raise Rejected("Для этой версии Codex запуск консультации только для чтения не подтверждён.")
                 result = self._request(channel, 2, method, params)
                 if with_pid:
                     from backend.dispatch_windows import peer_pid
@@ -188,11 +200,32 @@ class Codex:
         self.models[session] = model_info(response)
         return session
 
-    def start_turn(self, session: str, prompt: str, *, message_id: str | None = None) -> str:
-        params = {"threadId": session, "input": [{"type": "text", "text": prompt}]}
+    def start_turn(self, session: str, prompt: str, *, message_id: str | None = None,
+                   permissions: dict | None = None) -> str:
+        params = {"threadId": session, "input": [{"type": "text", "text": prompt}], **(permissions or {})}
         if message_id:
             params["clientUserMessageId"] = message_id
         return self._rpc("turn/start", params)["turn"]["id"]
+
+    def consultation_permissions(self, session: str) -> dict:
+        result = self._rpc("thread/resume", {"threadId": session}, consultation=True)
+        sandbox, approval = result.get("sandbox"), result.get("approvalPolicy")
+        if not isinstance(sandbox, dict) or not sandbox.get("type") or approval is None:
+            raise Rejected("Codex не подтвердил исходные разрешения сессии.")
+        return {"sandboxPolicy": sandbox, "approvalPolicy": approval}
+
+    def start_consultation(self, session: str, message: dict) -> str:
+        answer = f"answer_{message['id']}"
+        # Codex сверяет схему до добавления ввода к активному ходу. Уникальное
+        # поле исключает добавление консультации к ходу с прежними правами.
+        result = self._rpc("turn/start", {
+            "threadId": session, "input": [{"type": "text", "text": message_input(message)}],
+            "clientUserMessageId": message["id"], "approvalPolicy": "never",
+            "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+            "outputSchema": {"type": "object", "properties": {answer: {"type": "string"}},
+                             "required": [answer], "additionalProperties": False},
+        }, consultation=True)
+        return result["turn"]["id"]
 
     def steer(self, session: str, turn_id: str, prompt: str, message_id: str) -> str:
         result = self._rpc("turn/steer", {"threadId": session, "expectedTurnId": turn_id,
