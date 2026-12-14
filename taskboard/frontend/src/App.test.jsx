@@ -341,7 +341,9 @@ test('шапка и состояние службы остаются вне пр
 })
 
 test('этапы фильтруют историю, диалог отвечает по текущему адресу, принятая папка видна отдельно', async () => {
-  mockDispatcher()
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)
+  run.dialogue.push({ kind: 'message', id: 'm7', text: 'Покажи пример', state: 'queued' })
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
   const dialog = await openDispatcher()
@@ -357,6 +359,8 @@ test('этапы фильтруют историю, диалог отвечае�
   expect(history.getByText('Поручение возобновлено.')).toBeTruthy()
 
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  expect(dialog.getByText('Покажи пример')).toBeTruthy()
+  expect(dialog.getByText('Ожидает доставки')).toBeTruthy()
   fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
   fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' }))
   await act(async () => {})
@@ -366,7 +370,7 @@ test('этапы фильтруют историю, диалог отвечае�
   await act(async () => {})
   expect(writeText).toHaveBeenLastCalledWith('/resume executor-7')
   fireEvent.change(dialog.getByRole('textbox', { name: 'Ваш ответ' }), { target: { value: 'Подтверждаю' } })
-  fireEvent.click(dialog.getByRole('button', { name: 'Ответить исполнителю' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Ответить на вопрос' }))
   expect(await dialog.findByText('Подтверждаю')).toBeTruthy()
   expect(dialog.queryByRole('textbox', { name: 'Ваш ответ' })).toBeNull()
   const [url, options] = fetch.mock.calls.find(([address]) => address.includes('/TASK-007/reply'))

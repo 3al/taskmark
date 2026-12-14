@@ -46,18 +46,22 @@ async function request(url, options = {}) {
   return res.json()
 }
 
+function sendDispatch(id, project, operation, payload) {
+  return request(`/api/dispatch/${encodeURIComponent(id)}/${operation}?project=${encodeURIComponent(project || '')}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Taskmark-Dispatch': 'board' },
+    body: JSON.stringify(payload),
+  })
+}
+
 export const api = {
   health: () => request('/api/health'),
   board: () => request('/api/board'),
   task: (id) => request(`/api/task/${id}`),
   dispatchOverview: (signal) => request('/api/dispatch/overview', { signal }),
   dispatch: (id, project, signal) => request(`/api/dispatch/${encodeURIComponent(id)}?project=${encodeURIComponent(project || '')}`, { signal }),
-  dispatchReply: (id, project, payload) =>
-    request(`/api/dispatch/${encodeURIComponent(id)}/reply?project=${encodeURIComponent(project || '')}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Taskmark-Dispatch': 'board' },
-      body: JSON.stringify(payload),
-    }),
+  dispatchReply: (id, project, payload) => sendDispatch(id, project, 'reply', payload),
+  dispatchMessage: (id, project, payload) => sendDispatch(id, project, 'message', payload),
   brainstorm: (id, project, signal) =>
     request(`/api/brainstorm/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}`,
             { signal }),

@@ -41,10 +41,11 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         for run in runs:
             run["events"] = []
             run["replies"] = []
+            run["messages"] = []
         if run_by_id:
             placeholders = ",".join("?" for _ in run_by_id)
             for entry in db.execute(f"""
-                SELECT id, run_id, kind, text, occurred_at FROM dispatch_events
+                SELECT id, run_id, kind, text, occurred_at, request_id FROM dispatch_events
                 WHERE run_id IN ({placeholders}) ORDER BY id
             """, tuple(run_by_id)):
                 run_by_id[entry["run_id"]]["events"].append(dict(entry))
@@ -53,6 +54,11 @@ def _read_overview() -> tuple[list, list, dict, dict]:
                 WHERE run_id IN ({placeholders}) ORDER BY question_version
             """, tuple(run_by_id)):
                 run_by_id[reply["run_id"]]["replies"].append(dict(reply))
+            for message in db.execute(f"""
+                SELECT id, run_id, text, state, event_id FROM dispatch_messages
+                WHERE run_id IN ({placeholders}) ORDER BY event_id
+            """, tuple(run_by_id)):
+                run_by_id[message["run_id"]]["messages"].append(dict(message))
         workspaces = [dict(row) for row in db.execute("""
             SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
                 SELECT MAX(event.occurred_at) FROM dispatch_events event
@@ -174,6 +180,8 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
 
     for event in run["events"]:
         kind = event["kind"]
+        if kind in dispatch.DIALOGUE_EVENTS:
+            continue
         when = event["occurred_at"]
         if kind == "launch":
             stages[0]["occurred_at"] = when
@@ -193,7 +201,8 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             stage("accepted", "Принято", when)
         elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or run["turn_id"]):
             work_stage()
-        events.append({**event, "stage": stages[-1]["id"]})
+        events.append({**{key: value for key, value in event.items() if key != "request_id"},
+                       "stage": stages[-1]["id"]})
 
     if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()
@@ -275,7 +284,7 @@ def overview() -> dict:
                 "title": task["meta"].get("title") or run["task_id"],
                 "display_state": state, "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
-                "dialogue": dispatch.dialogue_view(run, events, run["replies"]),
+                "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
                 "can_reply": bool(run["question_id"] and run["question_version"] and run["session_id"]
                                   and run["state"] not in dispatch.FINISHED_STATES),
             })

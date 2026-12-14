@@ -1116,13 +1116,16 @@ class DispatchIn(BaseModel):
     allowed_task_id: str = Field(default="", max_length=32)
 
 
-class DispatchReplyIn(BaseModel):
+class DispatchMessageIn(BaseModel):
     run_id: int = Field(gt=0)
     session_id: str = Field(min_length=1, max_length=128)
-    question_id: str = Field(min_length=1, max_length=128)
-    question_version: int = Field(gt=0)
     request_id: str = Field(min_length=1, max_length=128)
     text: str = Field(min_length=1, max_length=4000)
+
+
+class DispatchReplyIn(DispatchMessageIn):
+    question_id: str = Field(min_length=1, max_length=128)
+    question_version: int = Field(gt=0)
 
 
 class DispatchQueueIn(BaseModel):
@@ -1225,6 +1228,22 @@ def api_dispatch_reply(task_id: str, body: DispatchReplyIn, request: Request) ->
     try:
         result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.session_id, body.question_id,
                                      body.question_version, "board", body.request_id, body.text)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    watcher.send("changed")
+    return result
+
+
+@app.post("/api/dispatch/{task_id}/message")
+def api_dispatch_message(task_id: str, body: DispatchMessageIn, request: Request) -> dict:
+    """Сохранить свободное сообщение из карточки для доставки исполнителю Codex."""
+    if request.headers.get("X-Taskmark-Dispatch") != "board":
+        raise HTTPException(403, "Это сообщение отправляется из карточки задачи.")
+    if not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
+        raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
+    tasks_dir, _ = _ctx()
+    try:
+        result = dispatch.send_message(tasks_dir, task_id, body.run_id, body.session_id, body.request_id, body.text)
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     watcher.send("changed")
