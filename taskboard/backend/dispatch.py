@@ -166,7 +166,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 8:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 9:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -231,7 +231,18 @@ class Store:
                     db.execute("ALTER TABLE dispatch_participants ADD COLUMN chat_name TEXT")
                 if version < 8:
                     db.execute("ALTER TABLE dispatch_participants ADD COLUMN reasoning_effort TEXT")
-                    db.execute("PRAGMA user_version = 8")
+                if version < 9:
+                    columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
+                    if "consultation" not in columns:
+                        db.execute("ALTER TABLE dispatch_messages ADD COLUMN consultation INTEGER NOT NULL DEFAULT 0")
+                    if "detail" not in columns:
+                        db.execute("ALTER TABLE dispatch_messages ADD COLUMN detail TEXT")
+                    db.execute("""
+                        CREATE TABLE IF NOT EXISTS dispatch_consultation_permissions (
+                            run_id INTEGER PRIMARY KEY REFERENCES dispatch_runs(id), permissions TEXT NOT NULL
+                        )
+                    """)
+                    db.execute("PRAGMA user_version = 9")
                 db.commit()
             yield db
 
@@ -257,10 +268,10 @@ class Store:
                     SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
                 """, (run["id"],))]
                 run["messages"] = [dict(message) for message in db.execute("""
-                    SELECT id, run_id, text, state, event_id FROM dispatch_messages WHERE run_id = ?
+                    SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages WHERE run_id = ?
                 """, (run["id"],))]
                 run["previous_dialogue"] = [dict(entry) for entry in db.execute("""
-                    SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state
+                    SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state, message.detail
                     FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
                     LEFT JOIN dispatch_messages message ON message.event_id = event.id
                     WHERE run.tasks_dir = ? AND run.task_id = ? AND run.id <> ?
@@ -348,7 +359,7 @@ class Store:
         """, (run_id,))
 
     def accept_message(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
-                       request_id: str, text: str, refusal: DispatchError | None) -> dict:
+                       request_id: str, text: str, task: dict | None, pipeline: Pipeline, autonomy: bool) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("""
@@ -363,19 +374,24 @@ class Store:
                 if (previous["session_id"], previous["text"]) != (session_id, text):
                     raise DispatchError("Этот идентификатор уже использован для другого сообщения.")
                 return dict(previous)
-            if refusal:
-                raise refusal
             latest = db.execute("""
                 SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
             """, (str(tasks_dir), task_id)).fetchone()[0]
-            if run_id != latest or run["session_id"] != session_id or not _message_run(run):
+            if run_id != latest or run["session_id"] != session_id:
                 raise DispatchError("Адрес поручения или сессии Codex изменился.")
+            if not autonomy:
+                raise DispatchError("Автономный режим Codex выключен.", 403)
+            work = self._workspace(db, tasks_dir, task_id)
+            controls = _dialogue_controls(run, task, pipeline, autonomy, work["phase"] if work else None)
+            if not controls["can_message"]:
+                raise DispatchError("Поручение закрыто или приостановлено.")
             message = {"id": uuid4().hex, "run_id": run_id, "session_id": session_id,
-                       "request_id": request_id, "text": text, "state": "queued"}
+                       "request_id": request_id, "text": text, "state": "queued",
+                       "consultation": controls["consultation"]}
             message["event_id"] = self._event(db, run_id, "message", text, request_id=message["id"])
             db.execute("""
-                INSERT INTO dispatch_messages (id, run_id, session_id, request_id, text, event_id)
-                VALUES (:id, :run_id, :session_id, :request_id, :text, :event_id)
+                INSERT INTO dispatch_messages (id, run_id, session_id, request_id, text, event_id, consultation)
+                VALUES (:id, :run_id, :session_id, :request_id, :text, :event_id, :consultation)
             """, message)
             return message
 
@@ -392,7 +408,12 @@ class Store:
                 UPDATE dispatch_messages SET state = 'verifying', attempt_turn = ?, steered = ?
                 WHERE id = ? AND state = 'queued' AND EXISTS (
                     SELECT 1 FROM dispatch_runs run WHERE run.id = dispatch_messages.run_id
-                    AND run.session_id = dispatch_messages.session_id AND NOT (run.{FINISHED})
+                    AND run.session_id = dispatch_messages.session_id
+                    AND ((dispatch_messages.consultation = 0 AND NOT (run.{FINISHED}))
+                         OR (dispatch_messages.consultation = 1 AND run.state = 'ready'
+                             AND COALESCE((SELECT phase FROM dispatch_workspaces
+                                           WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id), 'ready')
+                                 IN ('ready', 'delivered')))
                     AND (run.manual_stop_turn IS NULL OR run.manual_stop_turn IS NOT run.turn_id)
                     AND run.id = (SELECT MAX(id) FROM dispatch_runs
                                   WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
@@ -400,36 +421,86 @@ class Store:
                 AND NOT EXISTS (
                     SELECT 1 FROM dispatch_messages earlier WHERE earlier.run_id = dispatch_messages.run_id
                     AND earlier.session_id = dispatch_messages.session_id
-                    AND earlier.event_id < dispatch_messages.event_id AND earlier.state IN ('queued', 'verifying')
+                    AND earlier.event_id < dispatch_messages.event_id
+                    AND (earlier.state IN ('queued', 'verifying')
+                         OR (earlier.consultation = 1 AND earlier.state = 'delivered' AND earlier.captured = 0))
                 )
             """, (turn_id, steered, message["id"])).rowcount)
 
-    def update_message(self, message: dict, state: str, turn_id: str | None = None) -> bool:
+    def update_message(self, message: dict, state: str, turn_id: str | None = None,
+                       detail: str | None = None) -> bool:
         with self.connection() as db:
             # Между захватом и ответом Codex поручение могло закрыться.
             return bool(db.execute(f"""
-                UPDATE dispatch_messages SET delivery_turn = ?, state = CASE
+                UPDATE dispatch_messages SET delivery_turn = ?, detail = ?, state = CASE
                     WHEN ? = 'queued' AND NOT EXISTS (
                         SELECT 1 FROM dispatch_runs run WHERE run.id = dispatch_messages.run_id
-                        AND run.session_id = dispatch_messages.session_id AND NOT (run.{FINISHED})
+                        AND run.session_id = dispatch_messages.session_id
+                        AND (NOT (run.{FINISHED}) OR
+                             (dispatch_messages.consultation = 1 AND run.state = 'ready'))
                         AND run.id = (SELECT MAX(id) FROM dispatch_runs
                                       WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
                     ) THEN 'failed' ELSE ? END
                 WHERE id = ? AND state = 'verifying'
-            """, (turn_id, state, state, message["id"])).rowcount)
+            """, (turn_id, detail, state, state, message["id"])).rowcount)
 
-    def stale_message_sessions(self) -> list[dict]:
+    def review_message_sessions(self) -> list[dict]:
         if not self.path.is_file():
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT DISTINCT run.id, message.session_id
+                SELECT DISTINCT run.id, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd
                 FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
-                WHERE message.captured = 0 AND message.state IN ('verifying', 'delivered')
+                WHERE message.captured = 0 AND (message.state IN ('verifying', 'delivered')
+                    OR (message.state = 'queued' AND message.consultation = 1 AND run.state = 'ready'))
                 AND (run.{FINISHED} OR message.session_id IS NOT run.session_id OR run.id <> (
                     SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id
                 ))
             """)]
+
+    @staticmethod
+    def _require_idle_consultation(db, run_id: int) -> None:
+        if db.execute("""
+            SELECT 1 FROM dispatch_messages WHERE run_id = ? AND consultation = 1
+            AND captured = 0 AND state IN ('verifying', 'delivered') LIMIT 1
+        """, (run_id,)).fetchone():
+            raise DispatchError("Дождитесь завершения консультации и повторите действие.")
+
+    @staticmethod
+    def _end_consultation(db, run_id: int) -> None:
+        Store._require_idle_consultation(db, run_id)
+        db.execute("""
+            UPDATE dispatch_messages SET state = 'failed'
+            WHERE run_id = ? AND consultation = 1 AND state = 'queued'
+        """, (run_id,))
+
+    def require_idle_consultation(self, tasks_dir: Path, task_id: str) -> None:
+        if not self.path.is_file():
+            return
+        with self.connection() as db:
+            row = db.execute("""
+                SELECT MAX(id) AS id FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
+            """, (str(tasks_dir), task_id)).fetchone()
+            if row["id"] is not None:
+                self._require_idle_consultation(db, row["id"])
+
+    def expire_consultations(self, run_id: int) -> None:
+        with self.connection() as db:
+            db.execute("""
+                UPDATE dispatch_messages SET state = 'failed'
+                WHERE run_id = ? AND consultation = 1 AND state = 'queued'
+            """, (run_id,))
+
+    def consultation_permissions(self, run_id: int) -> dict | None:
+        with self.connection() as db:
+            row = db.execute("SELECT permissions FROM dispatch_consultation_permissions WHERE run_id = ?",
+                             (run_id,)).fetchone()
+            return json.loads(row["permissions"]) if row else None
+
+    def save_consultation_permissions(self, run_id: int, permissions: dict) -> None:
+        with self.connection() as db:
+            db.execute("INSERT OR IGNORE INTO dispatch_consultation_permissions VALUES (?, ?)",
+                       (run_id, json.dumps(permissions)))
 
     def capture_message_output(self, message: dict, turn: dict, output: list[tuple]) -> bool:
         with self.connection() as db:
@@ -559,13 +630,20 @@ class Store:
         """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
         return Store._workspace(db, tasks_dir, task_id)
 
-    def change_workspace(self, work: dict, *, record_acceptance: bool = False, **fields) -> bool:
+    def change_workspace(self, work: dict, *, record_acceptance: bool = False,
+                         ending_review: int | None = None, review_note: Callable[[], None] | None = None,
+                         **fields) -> bool:
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self.connection() as db:
+            if ending_review is not None:
+                db.execute("BEGIN IMMEDIATE")
+                self._end_consultation(db, ending_review)
             item = db.execute(f"""
                 UPDATE dispatch_workspaces SET {assignments}
                 WHERE tasks_dir = ? AND task_id = ? AND phase = ?
             """, (*fields.values(), work["tasks_dir"], work["task_id"], work["phase"]))
+            if item.rowcount and review_note is not None:
+                review_note()
             if item.rowcount and record_acceptance:
                 run = db.execute("""
                     SELECT id FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
@@ -1173,6 +1251,8 @@ class Store:
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
             if kind == "return" and (run["state"] != "ready" or stage != _review_status(pipeline)):
                 raise DispatchError("Замечания можно передать после сдачи задачи на проверку.")
+            if kind == "return":
+                self._end_consultation(db, run["id"])
             if kind in {"resume", "recover"} and (run["state"] in {"ready", "closed", "paused"}
                                      or stage not in {pipeline.action("start"), pipeline.action("pick")}):
                 raise DispatchError("Возобновить можно прерванное или действующее поручение на рабочем этапе.")
@@ -1211,6 +1291,7 @@ class Store:
                 self._event(db, action["run_id"], "blocked", detail)
             if item.rowcount and state == "started" and action["kind"] == "return":
                 self._fact(db, action["run_id"], "returned", action["text"], action["id"])
+                db.execute("DELETE FROM dispatch_consultation_permissions WHERE run_id = ?", (action["run_id"],))
                 db.execute("UPDATE dispatch_runs SET checks = NULL WHERE id = ?", (action["run_id"],))
                 db.execute("""
                     UPDATE dispatch_workspaces SET phase = 'published', detail = NULL
@@ -1491,7 +1572,7 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
 def _dialogue_entry(kind: str, entry: dict) -> dict:
     kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
     return {"kind": kind, "id": entry["id"], "text": entry["text"],
-            **({"state": entry["state"]} if entry.get("state") else {})}
+            **{key: entry[key] for key in ("state", "detail") if entry.get(key)}}
 
 
 def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
@@ -1520,20 +1601,19 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
     return [entry for _, entry in sorted(dialogue, key=lambda pair: pair[0])]
 
 
-def _message_run(run) -> bool:
-    return bool(run["harness"] == "codex" and run["session_id"] and
-                run["kind"] in {"development", "local"} and run["state"] not in FINISHED_STATES)
-
-
-def _message_refusal(tasks_dir: Path, task_id: str) -> DispatchError | None:
-    task = parse_task(tasks_dir, task_id)
-    pipeline = load_pipeline(config.load_project_config(tasks_dir))
-    stage = task["meta"].get("status", "") if task else ""
-    if not task or is_terminal(pipeline, stage) or stage == _review_status(pipeline) or stall_of(task["meta"])["paused"]:
-        return DispatchError("Поручение закрыто или приостановлено.")
-    if not enabled(tasks_dir):
-        return DispatchError("Автономный режим Codex выключен.", 403)
-    return None
+def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, autonomy: bool,
+                       phase: str | None = None) -> dict:
+    allowed = bool(autonomy and task and run["harness"] == "codex" and run["session_id"]
+                   and not is_terminal(pipeline, task["meta"].get("status", ""))
+                   and not stall_of(task["meta"])["paused"])
+    review = bool(task and task["meta"].get("status") == _review_status(pipeline))
+    available_kind = run["kind"] in {"development", "local"}
+    consultation = (allowed and available_kind and review and run["state"] == "ready"
+                    and phase in {None, "ready", "delivered"})
+    active = allowed and run["state"] not in FINISHED_STATES
+    return {"can_message": bool(consultation or (active and available_kind and not review)),
+            "can_reply": bool(active and run["question_id"] and run["question_version"]),
+            "consultation": bool(consultation)}
 
 
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
@@ -1543,11 +1623,14 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         run = snapshot(record)
         if not run:
             return None
+        task = parse_task(tasks_dir, task_id)
+        pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
+        workspace = store.workspace(tasks_dir.resolve(), task_id) if run["state"] == "ready" else None
+        controls = _dialogue_controls(record, task, pipeline, enabled(tasks_dir),
+                                      workspace["phase"] if workspace else None)
         if run["state"] == "ready":
             if task_status is None:
-                task = parse_task(tasks_dir, task_id)
                 task_status = task["meta"].get("status", "") if task else ""
-            pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
             if task_status != _review_status(pipeline):
                 if not (record["messages"] or record["previous_dialogue"]):
                     return None
@@ -1555,11 +1638,12 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         active = run["state"] not in FINISHED_STATES
         if active:
             run["recovery"] = record["recovery"]
-        run["can_message"] = _message_run(record) and _message_refusal(tasks_dir, task_id) is None
-        if active or record["messages"]:
-            events = record["events"] if active else [e for e in record["events"] if e["kind"] in DIALOGUE_EVENTS]
-            source = run if active else {**run, "question": None}
-            run["dialogue"] = dialogue_view(source, events, record["replies"] if active else [], record["messages"])
+        run.update(controls)
+        if active or run["state"] == "ready" or record["messages"]:
+            browsing = active or run["state"] == "ready"
+            events = record["events"] if browsing else [e for e in record["events"] if e["kind"] in DIALOGUE_EVENTS]
+            source = run if browsing else {**run, "question": None}
+            run["dialogue"] = dialogue_view(source, events, record["replies"] if browsing else [], record["messages"])
         if record["previous_dialogue"]:
             run["previous_dialogue"] = [_dialogue_entry(entry["kind"], entry) for entry in record["previous_dialogue"]]
         return run
@@ -1596,8 +1680,9 @@ def send_message(tasks_dir: Path, task_id: str, run_id: int, session_id: str,
     request_id = request_id.strip()
     if not (text and request_id):
         raise DispatchError("Укажите текст сообщения и идентификатор запроса.", 400)
-    message = store.accept_message(tasks_dir.resolve(), task_id, run_id, session_id, request_id,
-                                   text, _message_refusal(tasks_dir, task_id))
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    message = store.accept_message(tasks_dir.resolve(), task_id, run_id, session_id, request_id, text,
+                                   parse_task(tasks_dir, task_id), pipeline, enabled(tasks_dir))
     try:
         process.ensure()
     except OSError:
@@ -1782,7 +1867,7 @@ def accept_workspace(tasks_dir: Path, task_id: str) -> dict:
         except dispatch_git.WorkspaceError as exc:
             raise DispatchError(str(exc)) from exc
     _ensure_integration_worker()
-    store.change_workspace(work, phase=next_phase, detail=None)
+    store.change_workspace(work, phase=next_phase, detail=None, ending_review=run["id"])
     return {"workspace": workspace_status(tasks_dir, task_id)}
 
 
@@ -1796,12 +1881,16 @@ def _ensure_integration_worker() -> None:
 def check_handoff(tasks_dir: Path, task_id: str, target: str, pipeline: Pipeline | None = None) -> None:
     pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
     review = _review_status(pipeline)
-    if not review or (target != review and (target not in pipeline.forward(review) or pipeline.is_offramp(target))):
+    if not review:
         return
     task = parse_task(tasks_dir, task_id)
     if not task:
         return
     stage = task["meta"].get("status", "")
+    if stage == review and target != review:
+        store.require_idle_consultation(tasks_dir, task_id)
+    if target != review and (target not in pipeline.forward(review) or pipeline.is_offramp(target)):
+        return
     work = store.workspace(tasks_dir, task_id)
     if not work:
         return
@@ -1921,9 +2010,12 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                     raise DispatchError("Подтверждается готовая рабочая версия на этапе проверки.")
                 decision = " ".join(text.split())
                 notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
-                if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
-                    append_note(Path(tasks_dir) / task["file"], decision, "человек")
-                store.change_workspace(work, phase="confirmed", record_acceptance=True)
+                def record_decision() -> None:
+                    if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
+                        append_note(Path(tasks_dir) / task["file"], decision, "человек")
+
+                store.change_workspace(work, phase="confirmed", record_acceptance=True,
+                                       ending_review=run["id"] if run else None, review_note=record_decision)
             elif work["phase"] in {"confirmed", "integrated"} and review and stage in pipeline.forward(review):
                 _ensure_integration_worker()
                 store.change_workspace(work, phase="cleaning", detail=None)
@@ -2133,12 +2225,8 @@ class Worker:
                 self._start(run)
             else:
                 self._observe(run)
-        for session in self.store.stale_message_sessions():
-            try:
-                thread = self.codex.read(session["session_id"])
-            except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
-                continue
-            self._observe_messages(session, thread, stale=True)
+        for session in self.store.review_message_sessions():
+            self._observe_review_messages(session)
         for queue_id in self.store.active_queues():
             try:
                 self.store.advance_queue(queue_id)
@@ -2597,7 +2685,11 @@ class Worker:
             if not self.store.update_lead_action(action, "verifying"):
                 return True
             action["state"] = "verifying"
-            turn_id = self.codex.start_turn(run["session_id"], message)
+            permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
+            if permissions:
+                turn_id = self.codex.start_turn(run["session_id"], message, permissions=permissions)
+            else:
+                turn_id = self.codex.start_turn(run["session_id"], message)
         except dispatch_codex.Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
             if run["in_open_queue"] and run["turn_id"] and "active writer" in str(exc).casefold():
@@ -2697,6 +2789,64 @@ class Worker:
             self.on_change()
         return next_message if next_message and next_message["state"] == "queued" else None
 
+    def _observe_review_messages(self, run: dict) -> None:
+        tasks_dir = Path(run["tasks_dir"])
+        current = self.store.find(tasks_dir, run["task_id"])
+        workspace = self.store.workspace(tasks_dir, run["task_id"])
+        task = parse_task(tasks_dir, run["task_id"])
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        available = (current and current["id"] == run["id"] and current["session_id"] == run["session_id"]
+                     and _dialogue_controls(current, task, pipeline, enabled(tasks_dir),
+                                            workspace["phase"] if workspace else None)["consultation"])
+        if not available:
+            self.store.expire_consultations(run["id"])
+        try:
+            thread = self.codex.read(run["session_id"])
+        except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+            return
+        message = self._observe_messages(run, thread, stale=not available)
+        if available and message and message["consultation"]:
+            self._deliver_consultation(run, thread, message)
+
+    def _deliver_consultation(self, run: dict, thread: dict, message: dict) -> None:
+        status = (thread.get("status") or {}).get("type")
+        turns = thread.get("turns") or []
+        latest = turns[-1] if turns else {}
+        if ((status not in {"idle", "notLoaded"}) or latest.get("status") == "inProgress"
+                or not thread.get("cwd") or Path(thread["cwd"]).resolve() != Path(run["cwd"])):
+            return
+        if not self.store.claim_message(message, latest.get("id"), False):
+            return
+        session_id = run["session_id"]
+        if status == "notLoaded" or not self.store.consultation_permissions(run["id"]):
+            try:
+                permissions = self.codex.consultation_permissions(session_id)
+                self.store.save_consultation_permissions(run["id"], permissions)
+            except dispatch_codex.Rejected as exc:
+                self.store.update_message(message, "failed", detail=str(exc))
+                if self.on_change is not None:
+                    self.on_change()
+                return
+            except dispatch_codex.Unavailable:
+                self.store.update_message(message, "queued")
+                return
+        try:
+            turn_id = self.codex.start_consultation(session_id, message)
+        except dispatch_codex.NotSent:
+            self.store.update_message(message, "queued")
+            return
+        except dispatch_codex.Rejected as exc:
+            if any(reason in str(exc) for reason in ("ActiveTurnOutputSchemaMismatch", "NotIdle", "active writer")):
+                self.store.update_message(message, "queued")
+                return
+            self.store.update_message(message, "failed", detail=str(exc))
+        except dispatch_codex.Unavailable:
+            pass  # Исход неизвестен. Сначала сверяем историю исходной сессии.
+        else:
+            self.store.update_message(message, "verifying", turn_id)
+        if self.on_change is not None:
+            self.on_change()
+
     @staticmethod
     def _message_output(turn: dict, message: dict, messages: list[dict]) -> list[tuple]:
         items = turn.get("items", ())
@@ -2718,11 +2868,19 @@ class Worker:
                     output.append(("message_reaction", item["id"], reaction))
             elif (turn.get("status") == "completed" and
                   (item.get("phase") == "final_answer" or (item.get("phase") is None and item is items[-1]))):
+                if message["consultation"]:
+                    try:
+                        content = json.loads(content)[f"answer_{message['id']}"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
                 output.append(("message_answer", item["id"], content))
         return output
 
     def _deliver_message(self, run: dict, thread: dict, message: dict) -> bool:
-        if _message_refusal(Path(run["tasks_dir"]), run["task_id"]):
+        tasks_dir = Path(run["tasks_dir"])
+        task = parse_task(tasks_dir, run["task_id"])
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        if message["consultation"] or not _dialogue_controls(run, task, pipeline, enabled(tasks_dir))["can_message"]:
             return False
         status = thread.get("status") or {}
         turns = thread.get("turns") or []
@@ -2954,7 +3112,7 @@ class Process:
     def reconcile(self) -> None:
         tasks_dirs = {project["tasks_dir"] for project in registry.list_projects().get("projects", [])}
         if (any(enabled(Path(tasks_dir)) for tasks_dir in tasks_dirs) or store.active() or store.active_queues()
-                or store.pending_workspaces()
+                or store.pending_workspaces() or store.review_message_sessions()
                 or store.pending_lead_events()
                 or any(work["tasks_dir"] in tasks_dirs for work in store.idle_workspaces())):
             self.ensure()
