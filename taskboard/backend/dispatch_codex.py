@@ -23,8 +23,35 @@ class Unavailable(Exception):
     """Транспорт недоступен или исход отправки неизвестен."""
 
 
+class NotSent(Unavailable):
+    """Запрос ещё не был передан в транспорт Codex."""
+
+
 class Rejected(Exception):
     """App Server вернул ошибку на конкретный запрос."""
+
+
+REACTION_PREFIX = "Реакция на сообщение из карточки:"
+
+
+def message_input(message: dict) -> str:
+    return (
+        f"Свободное сообщение из карточки Taskmark (попытка {message['id']}).\n"
+        f"При первой естественной возможности отправь краткую реплику в канале commentary "
+        f"с началом «{REACTION_PREFIX}» и продолжи поручение в этом же ходе. "
+        "Свободное сообщение само по себе не подтверждает сценарии, не закрывает открытый вопрос "
+        "и не меняет согласованные границы поручения.\n\n"
+        f"{message['text']}"
+    )
+
+
+def is_message_input(item: dict, message: dict) -> bool:
+    return item.get("type") == "userMessage" and (
+        item.get("clientId") == message["id"] or any(
+            part.get("type") == "text" and part.get("text") == message_input(message)
+            for part in item.get("content", ())
+        )
+    )
 
 
 def reply_input(reply: dict) -> str:
@@ -108,6 +135,7 @@ class Codex:
         self.models: dict[str, tuple[str | None, str | None]] = {}
 
     def _rpc(self, method: str, params: dict, *, with_pid=False):
+        initialized = False
         try:
             channel = _transport.connect(_socket_path())
             with channel.stream:
@@ -115,12 +143,15 @@ class Codex:
                     "clientInfo": {"name": "taskmark_dispatch", "version": "1"},
                 })
                 channel.send({"method": "initialized"})
+                initialized = True
                 result = self._request(channel, 2, method, params)
                 if with_pid:
                     from backend.dispatch_windows import peer_pid
                     return peer_pid(channel.stream), result
                 return result
-        except (OSError, EOFError, ValueError, KeyError) as exc:
+        except (OSError, EOFError, ValueError, KeyError, Unavailable) as exc:
+            if not initialized:
+                raise NotSent from exc
             raise Unavailable from exc
 
     @staticmethod
@@ -157,9 +188,18 @@ class Codex:
         self.models[session] = model_info(response)
         return session
 
-    def start_turn(self, session: str, prompt: str) -> str:
-        return self._rpc("turn/start", {"threadId": session,
-                          "input": [{"type": "text", "text": prompt}]})["turn"]["id"]
+    def start_turn(self, session: str, prompt: str, *, message_id: str | None = None) -> str:
+        params = {"threadId": session, "input": [{"type": "text", "text": prompt}]}
+        if message_id:
+            params["clientUserMessageId"] = message_id
+        return self._rpc("turn/start", params)["turn"]["id"]
+
+    def steer(self, session: str, turn_id: str, prompt: str, message_id: str) -> str:
+        result = self._rpc("turn/steer", {"threadId": session, "expectedTurnId": turn_id,
+                           "clientUserMessageId": message_id, "input": [{"type": "text", "text": prompt}]})
+        if result.get("turnId") != turn_id:
+            raise Unavailable
+        return turn_id
 
     def send_event(self, session: str, payload: str) -> str:
         return self._rpc("turn/start", {"threadId": session, "input": [],

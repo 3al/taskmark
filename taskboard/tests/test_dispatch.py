@@ -84,13 +84,15 @@ class CodexFixture:
         self.suppress_turn = False
         self.interruptions = []
         self.start_error = None
+        self.steered = []
+        self.steer_error = False
 
     def start_thread(self, cwd):
         session = f"session-{len(self.threads) + 1}"
         self.threads[session] = {"cwd": str(cwd), "turns": [], "status": {"type": "idle"}}
         return session
 
-    def start_turn(self, session, prompt):
+    def start_turn(self, session, prompt, *, message_id=None):
         if self.start_error:
             raise dispatch_codex.Rejected(self.start_error)
         self.sent.append((session, prompt))
@@ -99,7 +101,7 @@ class CodexFixture:
         if not self.suppress_turn:
             self.turn(session, turn_id, "inProgress")
             self.threads[session]["turns"][-1]["items"] = [
-                {"type": "userMessage", "content": [{"type": "text", "text": prompt}]},
+                {"type": "userMessage", "clientId": message_id, "content": [{"type": "text", "text": prompt}]},
             ]
         if self.lose_response:
             raise dispatch_codex.Unavailable
@@ -112,6 +114,19 @@ class CodexFixture:
             thread["turns"][-1]["status"] = status
         else:
             thread["turns"].append({"id": turn_id, "status": status})
+
+    def steer(self, session, turn_id, prompt, message_id):
+        thread = self.threads[session]
+        turn = thread["turns"][-1]
+        if self.steer_error or thread["status"]["type"] != "active" or turn["id"] != turn_id:
+            raise dispatch_codex.Rejected("Активный ход недоступен.")
+        self.steered.append((session, turn_id, prompt))
+        turn.setdefault("items", []).append({
+            "type": "userMessage", "clientId": message_id, "content": [{"type": "text", "text": prompt}],
+        })
+        if self.lose_response:
+            raise dispatch_codex.Unavailable
+        return turn_id
 
     def read(self, session, *, include_turns=True):
         if session not in self.threads:
@@ -1834,6 +1849,138 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         body = api.DispatchReplyIn(**target, request_id=request_id, text=text)
         request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
         return api.api_dispatch_reply("TASK-042", body, request)["reply"]
+
+    def send_message(self, target, request_id="message-1", text="Нужна короткая сводка", source="board"):
+        body = api.DispatchMessageIn(run_id=target["run_id"], session_id=target["session_id"],
+                                     request_id=request_id, text=text)
+        request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", source.encode())]})
+        return api.api_dispatch_message("TASK-042", body, request)["message"]
+
+    def test_free_message_appends_to_the_active_turn_and_keeps_reaction_and_result(self):
+        session = self.launch()
+        target = self.state()
+        self.assertTrue(target["can_message"])
+        self.assertEqual(target["dialogue"], [])
+        turn = self.codex.threads[session]["turns"][0]
+        turn["items"].append({"type": "agentMessage", "id": "before", "phase": "commentary", "text": "Ранее"})
+        with self.assertRaises(HTTPException):
+            self.send_message(target, source="local")
+        with self.assertRaises(HTTPException):
+            self.send_message({**target, "session_id": "another-session"})
+        with self.assertRaises(HTTPException):
+            self.send_message(target, text="   ")
+        registry.activate_project("второй")
+        try:
+            with self.assertRaises(HTTPException):
+                self.send_message(target)
+        finally:
+            registry.activate_project("проект")
+
+        message = self.send_message(target)
+        self.assertEqual(message["state"], "queued")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertEqual(self.codex.interruptions, [])
+        self.assertEqual([(s, t) for s, t, _ in self.codex.steered], [(session, turn["id"])])
+        turn["items"].extend([
+            {"type": "agentMessage", "id": "reaction", "phase": "commentary",
+             "text": "Реакция на сообщение из карточки: Принял, проверю."},
+            {"type": "agentMessage", "id": "progress", "phase": "commentary", "text": "Служебный ход работы"},
+        ])
+        self.worker.tick()
+        self.assertEqual([(row["kind"], row["text"]) for row in self.state()["dialogue"]],
+                         [("message", message["text"]), ("reaction", "Принял, проверю.")])
+        turn["items"].append({"type": "agentMessage", "id": "result", "phase": "final_answer", "text": "Сводка готова."})
+        self.codex.turn(session, turn["id"], "completed")
+        self.worker.tick()
+        self.worker.tick()
+        dialog = api.api_dispatch_state("TASK-042")["dispatch"]["dialogue"]
+        self.assertEqual([(row["kind"], row["text"]) for row in dialog],
+                         [("message", message["text"]), ("reaction", "Принял, проверю."), ("agent", "Сводка готова.")])
+        self.assertEqual(dialog[0]["state"], "delivered")
+
+    def test_free_messages_wait_reconcile_and_preserve_an_open_question(self):
+        session = self.launch()
+        question = self.open_reply_target(session)
+        first = self.send_message(question)
+        second = self.send_message(question, request_id="message-2")
+        self.assertNotEqual(first["id"], second["id"])
+        with self.assertRaises(HTTPException):
+            self.send_message(question, text="Другой текст")
+        self.codex.steer_error = True
+        self.worker.tick()
+        self.assertEqual(self.send_message(question)["state"], "queued")
+        self.assertEqual(self.state()["question_version"], question["question_version"])
+
+        self.codex.steer_error = False
+        self.codex.lose_response = True
+        self.worker.tick()
+        self.assertEqual(self.send_message(question)["state"], "verifying")
+        self.codex.lose_response = False
+        self.worker = dispatch.Worker(dispatch.Store(self.path), self.codex)
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(len(self.codex.steered), 2)
+        self.assertIn(first["id"], self.codex.steered[0][-1])
+        self.assertIn(second["id"], self.codex.steered[1][-1])
+        self.assertEqual(self.send_message(question)["state"], "delivered")
+        self.assertEqual(self.state()["question_id"], question["question_id"])
+        self.send_reply(question)
+        self.assertEqual([row["kind"] for row in self.state()["dialogue"]],
+                         ["question", "message", "message", "reply"])
+
+    def test_queued_message_remains_in_card_after_run_closes_and_is_replaced(self):
+        session = self.launch()
+        target = self.state()
+        self.send_message(target)
+        self.task("TASK-042", status="done")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["dialogue"][0]["state"], "failed")
+        self.assertFalse(self.state()["can_message"])
+        self.task("TASK-042", status="todo")
+        self.request_run(text="Возьми TASK-042", source="another-lead")
+        self.worker.tick()
+        replacement = self.state()
+        self.assertNotEqual(replacement["session_id"], session)
+        self.assertEqual(replacement["previous_dialogue"][0]["state"], "failed")
+        self.assertEqual(self.codex.steered, [])
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_idle_message_starts_a_turn_in_the_same_session_after_addressed_reply(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        question = self.open_reply_target(session)
+        self.send_reply(question)
+        message = self.send_message(question)
+        self.worker.tick()
+        self.assertIn("Адресный ответ Taskmark", self.codex.sent[-1][1])
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.send_message(question)["state"], "queued")
+
+        self.codex.turn(session, "turn-2", "completed")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 3)
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.assertIn(message["id"], self.codex.sent[-1][1])
+        self.worker.tick()
+        self.assertEqual(self.send_message(question)["state"], "delivered")
+        self.assertEqual(self.state()["question_id"], question["question_id"])
+
+    def test_active_turn_changes_before_message_delivery(self):
+        session = self.launch()
+        target = self.state()
+        self.send_message(target)
+        self.codex.steer_error = True
+        self.worker.tick()
+        self.assertEqual(self.send_message(target)["state"], "queued")
+        self.codex.turn(session, "first", "completed")
+        self.codex.turn(session, "second", "inProgress")
+        self.codex.steer_error = False
+        self.worker.tick()
+        self.assertEqual([(sid, turn) for sid, turn, _ in self.codex.steered], [(session, "second")])
+        self.worker.tick()
+        self.assertEqual(self.send_message(target)["state"], "delivered")
 
     def test_addressed_reply_is_persisted_before_delivery_and_only_once(self):
         session = self.launch()

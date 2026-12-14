@@ -166,12 +166,22 @@ function DispatchSection({ label, heading, status, colors, children }) {
 }
 
 function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, autonomyEnabled }) {
-  if (!run || run.state === 'paused' || run.state === 'closed') return null
+  if (!run) return null
+  if (run.state === 'paused' || run.state === 'closed') {
+    if (!run.dialogue?.length && !run.previous_dialogue?.length) return null
+    return (
+      <DispatchSection label="Сообщения исполнителю" heading="Сообщения исполнителю"
+                       colors="border-zinc-700 bg-zinc-800/50 text-zinc-100">
+        <DispatchDialogue key={run.run_id} run={run} showHeader={false} />
+      </DispatchSection>
+    )
+  }
   const canResume = run.harness === 'codex' && run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
   const recovery = run.recovery
-  const hasDialogue = canResume && Boolean(run.dialogue?.length)
+  const canMessage = Boolean(autonomyEnabled && canResume && run.can_message)
+  const hasDialogue = canMessage || Boolean(run.dialogue?.length || run.previous_dialogue?.length)
   const canReply = Boolean(autonomyEnabled && hasQuestion && canResume &&
     run.run_id && run.question_id && run.question_version)
   const isReady = run.state === 'ready'
@@ -195,7 +205,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project, auton
     <DispatchSection label={label} heading={heading} colors={colors}
                      status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
       {hasDialogue
-        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} canReply={canReply} />
+        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run}
+                            canReply={canReply} canMessage={canMessage} />
         : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
       {isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>

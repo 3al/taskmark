@@ -30,6 +30,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 SETTING = "autonomy_enabled"
 FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
+DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
@@ -103,6 +104,31 @@ class Store:
                     state TEXT NOT NULL DEFAULT 'queued',
                     UNIQUE(run_id, question_version), UNIQUE(run_id, source, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_messages (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                    session_id TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
+                    event_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_events(id),
+                    state TEXT NOT NULL DEFAULT 'queued',
+                    attempt_turn TEXT, delivery_turn TEXT, steered INTEGER NOT NULL DEFAULT 0,
+                    captured INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(run_id, request_id)
+                );
+                CREATE TRIGGER IF NOT EXISTS dispatch_expire_messages
+                AFTER UPDATE OF state, session_id ON dispatch_runs
+                WHEN NEW.{FINISHED} OR OLD.session_id IS NOT NEW.session_id
+                BEGIN
+                    UPDATE dispatch_messages SET state = 'failed'
+                    WHERE run_id = OLD.id AND state = 'queued';
+                END;
+                CREATE TRIGGER IF NOT EXISTS dispatch_replace_messages
+                AFTER INSERT ON dispatch_runs
+                BEGIN
+                    UPDATE dispatch_messages SET state = 'failed' WHERE state = 'queued' AND run_id IN (
+                        SELECT id FROM dispatch_runs
+                        WHERE tasks_dir = NEW.tasks_dir AND task_id = NEW.task_id AND id < NEW.id
+                    );
+                END;
                 CREATE TABLE IF NOT EXISTS dispatch_workspaces (
                     tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE,
                     branch TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
@@ -223,13 +249,24 @@ class Store:
             run = dict(row)
             if with_events:
                 events = db.execute(f"""
-                    SELECT id, run_id, kind, text, question_id FROM dispatch_events
+                    SELECT id, run_id, kind, text, question_id, request_id FROM dispatch_events
                     WHERE run_id = ? AND kind NOT IN {PANEL_EVENTS} ORDER BY id
                 """, (run["id"],))
                 run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
                 run["replies"] = [dict(reply) for reply in db.execute("""
                     SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
                 """, (run["id"],))]
+                run["messages"] = [dict(message) for message in db.execute("""
+                    SELECT id, run_id, text, state, event_id FROM dispatch_messages WHERE run_id = ?
+                """, (run["id"],))]
+                run["previous_dialogue"] = [dict(entry) for entry in db.execute("""
+                    SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state
+                    FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+                    LEFT JOIN dispatch_messages message ON message.event_id = event.id
+                    WHERE run.tasks_dir = ? AND run.task_id = ? AND run.id <> ?
+                    AND event.kind IN ('message', 'message_reaction', 'message_answer')
+                    ORDER BY event.id
+                """, (str(tasks_dir), task_id, run["id"]))]
                 action = db.execute("""
                     SELECT id, kind, state, detail, turn_id FROM dispatch_lead_actions
                     WHERE run_id = ? ORDER BY rowid DESC LIMIT 1
@@ -309,6 +346,100 @@ class Store:
         db.execute("""
             UPDATE dispatch_replies SET state = 'superseded' WHERE run_id = ? AND state = 'queued'
         """, (run_id,))
+
+    def accept_message(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
+                       request_id: str, text: str, refusal: DispatchError | None) -> dict:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            run = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
+            """, (str(tasks_dir), task_id, run_id)).fetchone()
+            if not run or run["harness"] != "codex":
+                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+            previous = db.execute("""
+                SELECT * FROM dispatch_messages WHERE run_id = ? AND request_id = ?
+            """, (run_id, request_id)).fetchone()
+            if previous:
+                if (previous["session_id"], previous["text"]) != (session_id, text):
+                    raise DispatchError("Этот идентификатор уже использован для другого сообщения.")
+                return dict(previous)
+            if refusal:
+                raise refusal
+            latest = db.execute("""
+                SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
+            """, (str(tasks_dir), task_id)).fetchone()[0]
+            if run_id != latest or run["session_id"] != session_id or not _message_run(run):
+                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+            message = {"id": uuid4().hex, "run_id": run_id, "session_id": session_id,
+                       "request_id": request_id, "text": text, "state": "queued"}
+            message["event_id"] = self._event(db, run_id, "message", text, request_id=message["id"])
+            db.execute("""
+                INSERT INTO dispatch_messages (id, run_id, session_id, request_id, text, event_id)
+                VALUES (:id, :run_id, :session_id, :request_id, :text, :event_id)
+            """, message)
+            return message
+
+    def pending_messages(self, run_id: int) -> list[dict]:
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT * FROM dispatch_messages WHERE run_id = ? AND captured = 0
+                AND state IN ('queued', 'verifying', 'delivered') ORDER BY event_id
+            """, (run_id,))]
+
+    def claim_message(self, message: dict, turn_id: str | None, steered: bool) -> bool:
+        with self.connection() as db:
+            return bool(db.execute(f"""
+                UPDATE dispatch_messages SET state = 'verifying', attempt_turn = ?, steered = ?
+                WHERE id = ? AND state = 'queued' AND EXISTS (
+                    SELECT 1 FROM dispatch_runs run WHERE run.id = dispatch_messages.run_id
+                    AND run.session_id = dispatch_messages.session_id AND NOT (run.{FINISHED})
+                    AND (run.manual_stop_turn IS NULL OR run.manual_stop_turn IS NOT run.turn_id)
+                    AND run.id = (SELECT MAX(id) FROM dispatch_runs
+                                  WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM dispatch_messages earlier WHERE earlier.run_id = dispatch_messages.run_id
+                    AND earlier.session_id = dispatch_messages.session_id
+                    AND earlier.event_id < dispatch_messages.event_id AND earlier.state IN ('queued', 'verifying')
+                )
+            """, (turn_id, steered, message["id"])).rowcount)
+
+    def update_message(self, message: dict, state: str, turn_id: str | None = None) -> bool:
+        with self.connection() as db:
+            # Между захватом и ответом Codex поручение могло закрыться.
+            return bool(db.execute(f"""
+                UPDATE dispatch_messages SET delivery_turn = ?, state = CASE
+                    WHEN ? = 'queued' AND NOT EXISTS (
+                        SELECT 1 FROM dispatch_runs run WHERE run.id = dispatch_messages.run_id
+                        AND run.session_id = dispatch_messages.session_id AND NOT (run.{FINISHED})
+                        AND run.id = (SELECT MAX(id) FROM dispatch_runs
+                                      WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
+                    ) THEN 'failed' ELSE ? END
+                WHERE id = ? AND state = 'verifying'
+            """, (turn_id, state, state, message["id"])).rowcount)
+
+    def stale_message_sessions(self) -> list[dict]:
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(f"""
+                SELECT DISTINCT run.id, message.session_id
+                FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
+                WHERE message.captured = 0 AND message.state IN ('verifying', 'delivered')
+                AND (run.{FINISHED} OR message.session_id IS NOT run.session_id OR run.id <> (
+                    SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id
+                ))
+            """)]
+
+    def capture_message_output(self, message: dict, turn: dict, output: list[tuple]) -> bool:
+        with self.connection() as db:
+            changed = False
+            for kind, item_id, content in output:
+                key = json.dumps([message["session_id"], turn["id"], item_id], separators=(",", ":"))
+                changed |= self._fact(db, message["run_id"], kind, content, key)
+            if turn.get("status") in {"completed", "failed", "interrupted"}:
+                db.execute("UPDATE dispatch_messages SET captured = 1 WHERE id = ?", (message["id"],))
+            return changed
 
     def active(self) -> list[dict]:
         if not self.path.is_file():
@@ -553,11 +684,11 @@ class Store:
         return event_id
 
     @staticmethod
-    def _fact(db, run_id: int, kind: str, text: str, key: str) -> None:
-        db.execute("""
+    def _fact(db, run_id: int, kind: str, text: str, key: str) -> bool:
+        return bool(db.execute("""
             INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, kind, request_id) DO NOTHING
-        """, (run_id, kind, text, key, event_time()))
+        """, (run_id, kind, text, key, event_time())).rowcount)
 
     def observe_participant(self, session: str, state: str, model: str | None = None,
                             chat_name: str | None = None, reasoning_effort: str | None = None) -> None:
@@ -1237,10 +1368,12 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     work = workspace_status(tasks_dir, task_id)
     if run is None:
         return {"dispatch": None, "workspace": work}
+    events = [{key: value for key, value in event.items() if key != "request_id"}
+              for event in run["events"] if event["kind"] not in DIALOGUE_EVENTS]
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
-        "request", "context", "constraints", "events", "replies", "lead_action", "recovery",
-    )}, "summary": next((event for event in reversed(run["events"]) if event["kind"] == "summary"), None),
-        "result": next((event for event in reversed(run["events"]) if event["kind"] == "ready"), None)}}
+        "request", "context", "constraints", "replies", "lead_action", "recovery",
+    )}, "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
+        "result": next((event for event in reversed(events) if event["kind"] == "ready"), None)}}
 
 
 def lead_payload(event: dict) -> dict:
@@ -1355,22 +1488,52 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
     return result
 
 
-def dialogue_view(run: dict, events: list[dict], replies: list[dict]) -> list[dict]:
-    # Версия вопроса также задаёт место пары реплик в диалоге.
-    by_version = {reply["question_version"]: reply for reply in replies}
+def _dialogue_entry(kind: str, entry: dict) -> dict:
+    kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
+    return {"kind": kind, "id": entry["id"], "text": entry["text"],
+            **({"state": entry["state"]} if entry.get("state") else {})}
+
+
+def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
+    reply_order = {event.get("request_id"): event["id"] for event in events if event["kind"] == "reply"}
+    by_event = {message["event_id"]: message for message in messages}
     dialogue = []
     for event in events:
-        if event["kind"] in {"question", "recovery_question"}:
-            version = event["id"]
-            dialogue.append({"kind": "question", "id": version, "text": event["text"]})
-            if version in by_version:
-                reply = by_version[version]
-                dialogue.append({"kind": "reply", **{key: reply[key] for key in
-                                 ("id", "text", "state", "question_version")}})
+        kind = event["kind"]
+        event_id = event["id"]
+        if kind in {"question", "recovery_question"}:
+            dialogue.append(((event_id, 0), _dialogue_entry("question", event)))
+        elif kind in DIALOGUE_EVENTS:
+            entry = by_event.get(event_id) if kind == "message" else event
+            if entry:
+                dialogue.append(((event_id, 0), _dialogue_entry(kind, entry)))
+    for reply in replies:
+        version = reply["question_version"]
+        dialogue.append(((reply_order.get(reply["id"], version), 1),
+                         {**_dialogue_entry("reply", reply), "question_version": version}))
     # В старых базах открытый вопрос мог предшествовать журналу.
-    if run["question"] and not any(entry["id"] == run["question_version"] for entry in dialogue):
-        dialogue.append({"kind": "question", "id": run["question_version"], "text": run["question"]})
-    return dialogue
+    version = run["question_version"]
+    if run["question"] and not any(entry["kind"] == "question" and entry["id"] == version
+                                   for _, entry in dialogue):
+        question = {"kind": "question", "id": version, "text": run["question"]}
+        dialogue.append(((version or 0, 0), question))
+    return [entry for _, entry in sorted(dialogue, key=lambda pair: pair[0])]
+
+
+def _message_run(run) -> bool:
+    return bool(run["harness"] == "codex" and run["session_id"] and
+                run["kind"] in {"development", "local"} and run["state"] not in FINISHED_STATES)
+
+
+def _message_refusal(tasks_dir: Path, task_id: str) -> DispatchError | None:
+    task = parse_task(tasks_dir, task_id)
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    stage = task["meta"].get("status", "") if task else ""
+    if not task or is_terminal(pipeline, stage) or stage == _review_status(pipeline) or stall_of(task["meta"])["paused"]:
+        return DispatchError("Поручение закрыто или приостановлено.")
+    if not enabled(tasks_dir):
+        return DispatchError("Автономный режим Codex выключен.", 403)
+    return None
 
 
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
@@ -1378,16 +1541,28 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
     try:
         record = store.find(tasks_dir.resolve(), task_id, with_events=True)
         run = snapshot(record)
-        if not run or run["state"] != "ready":
-            if run and run["state"] not in FINISHED_STATES:
-                run["recovery"] = record["recovery"]
-                run["dialogue"] = dialogue_view(run, record["events"], record["replies"])
-            return run
-        if task_status is None:
-            task = parse_task(tasks_dir, task_id)
-            task_status = task["meta"].get("status", "") if task else ""
-        pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
-        return run if task_status == _review_status(pipeline) else None
+        if not run:
+            return None
+        if run["state"] == "ready":
+            if task_status is None:
+                task = parse_task(tasks_dir, task_id)
+                task_status = task["meta"].get("status", "") if task else ""
+            pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
+            if task_status != _review_status(pipeline):
+                if not (record["messages"] or record["previous_dialogue"]):
+                    return None
+                run["state"] = "closed"
+        active = run["state"] not in FINISHED_STATES
+        if active:
+            run["recovery"] = record["recovery"]
+        run["can_message"] = _message_run(record) and _message_refusal(tasks_dir, task_id) is None
+        if active or record["messages"]:
+            events = record["events"] if active else [e for e in record["events"] if e["kind"] in DIALOGUE_EVENTS]
+            source = run if active else {**run, "question": None}
+            run["dialogue"] = dialogue_view(source, events, record["replies"] if active else [], record["messages"])
+        if record["previous_dialogue"]:
+            run["previous_dialogue"] = [_dialogue_entry(entry["kind"], entry) for entry in record["previous_dialogue"]]
+        return run
     except (OSError, sqlite3.Error):
         return None
 
@@ -1413,6 +1588,21 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
         # Запись уже принята. Диспетчер доставит её, когда снова запустится.
         pass
     return {"reply": reply}
+
+
+def send_message(tasks_dir: Path, task_id: str, run_id: int, session_id: str,
+                 request_id: str, text: str) -> dict:
+    text = text.strip()
+    request_id = request_id.strip()
+    if not (text and request_id):
+        raise DispatchError("Укажите текст сообщения и идентификатор запроса.", 400)
+    message = store.accept_message(tasks_dir.resolve(), task_id, run_id, session_id, request_id,
+                                   text, _message_refusal(tasks_dir, task_id))
+    try:
+        process.ensure()
+    except OSError:
+        pass  # Сообщение сохранено и доступно после восстановления диспетчера.
+    return {"message": _dialogue_entry("message", message)}
 
 
 def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
@@ -1943,6 +2133,12 @@ class Worker:
                 self._start(run)
             else:
                 self._observe(run)
+        for session in self.store.stale_message_sessions():
+            try:
+                thread = self.codex.read(session["session_id"])
+            except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                continue
+            self._observe_messages(session, thread, stale=True)
         for queue_id in self.store.active_queues():
             try:
                 self.store.advance_queue(queue_id)
@@ -2142,10 +2338,13 @@ class Worker:
             self._update_state(run, "reconcile", detail="Рабочая папка сессии изменилась.")
             return
         self._observe_participant(run["session_id"], thread)
+        message = self._observe_messages(run, thread)
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
             return
-        self._deliver_replies(run, thread)
+        reply_started = self._deliver_replies(run, thread)
         if self._deliver_lead_action(run, thread):
+            return
+        if message and not reply_started and self._deliver_message(run, thread, message):
             return
         turns = thread.get("turns") or []
         if not turns:
@@ -2414,7 +2613,8 @@ class Worker:
             self.store.observe_participant(run["session_id"], "working")
         return True
 
-    def _deliver_replies(self, run: dict, thread: dict) -> None:
+    def _deliver_replies(self, run: dict, thread: dict) -> bool:
+        started = False
         for reply in self.store.pending_replies(run["id"]):
             message = dispatch_codex.reply_input(reply)
             if reply["question_kind"] == "recovery_question":
@@ -2443,6 +2643,7 @@ class Worker:
                 continue
             if status != "idle" or not self.store.claim_reply(reply):
                 continue
+            started = True
             try:
                 self.codex.start_turn(run["session_id"], message)
             except dispatch_codex.Rejected:
@@ -2451,6 +2652,121 @@ class Worker:
                 pass  # Исход неизвестен. Сверяем запись, не отправляя второй раз.
             if self.on_change is not None:
                 self.on_change()
+        return started
+
+    def _observe_messages(self, run: dict, thread: dict, *, stale: bool = False) -> dict | None:
+        messages = [row for row in self.store.pending_messages(run["id"]) if row["session_id"] == run["session_id"]]
+        if not messages:
+            return None
+        turns = {turn["id"]: turn for turn in thread.get("turns") or ()}
+        latest_id = next(reversed(turns), None)
+        changed = False
+        next_message = None
+        for message in messages:
+            state = message["state"]
+            if state == "verifying":
+                expected = message["delivery_turn"] or (message["attempt_turn"] if message["steered"] else None)
+                accepted = next((tid for tid, turn in turns.items() if (not expected or tid == expected)
+                                 and any(dispatch_codex.is_message_input(item, message)
+                                         for item in turn.get("items", ()))), None)
+                if accepted:
+                    changed |= self.store.update_message(message, "delivered", accepted)
+                    message["delivery_turn"] = accepted
+                    state = "delivered"
+                else:
+                    # Отсутствие ввода в ещё идущем ходе не доказывает, что Codex его не принял.
+                    attempt = message["delivery_turn"] or message["attempt_turn"]
+                    attempt_status = turns.get(attempt, {}).get("status")
+                    thread_status = (thread.get("status") or {}).get("type")
+                    if message["steered"] or message["delivery_turn"]:
+                        past_attempt = attempt_status in {"completed", "failed", "interrupted"}
+                    else:
+                        past_attempt = latest_id != attempt and thread_status in {"idle", "notLoaded"}
+                    if past_attempt or (stale and thread_status in {"idle", "notLoaded"}):
+                        changed |= self.store.update_message(message, "failed" if stale else "queued")
+                    # На следующей итерации захват снова проверит актуальную очередь.
+                    if next_message is None:
+                        next_message = message
+                    continue
+            if state == "queued" and next_message is None:
+                next_message = message
+            if state == "delivered" and (turn := turns.get(message["delivery_turn"])):
+                output = self._message_output(turn, message, messages)
+                changed |= self.store.capture_message_output(message, turn, output)
+        if changed and self.on_change is not None:
+            self.on_change()
+        return next_message if next_message and next_message["state"] == "queued" else None
+
+    @staticmethod
+    def _message_output(turn: dict, message: dict, messages: list[dict]) -> list[tuple]:
+        items = turn.get("items", ())
+        start = next((i for i, item in enumerate(items) if dispatch_codex.is_message_input(item, message)), None)
+        if start is None:
+            return []
+        output = []
+        for item in items[start + 1:]:
+            if item.get("type") == "userMessage":
+                if not any(dispatch_codex.is_message_input(item, other) for other in messages):
+                    break
+                continue
+            if item.get("type") != "agentMessage" or not item.get("id") or not item.get("text"):
+                continue
+            content = item["text"].strip()
+            if content.startswith(dispatch_codex.REACTION_PREFIX):
+                reaction = content.removeprefix(dispatch_codex.REACTION_PREFIX).strip()
+                if reaction:
+                    output.append(("message_reaction", item["id"], reaction))
+            elif (turn.get("status") == "completed" and
+                  (item.get("phase") == "final_answer" or (item.get("phase") is None and item is items[-1]))):
+                output.append(("message_answer", item["id"], content))
+        return output
+
+    def _deliver_message(self, run: dict, thread: dict, message: dict) -> bool:
+        if _message_refusal(Path(run["tasks_dir"]), run["task_id"]):
+            return False
+        status = thread.get("status") or {}
+        turns = thread.get("turns") or []
+        turn = turns[-1] if turns else {}
+        active = status.get("type") == "active"
+        if active:
+            if (turn.get("status") != "inProgress" or not turn.get("id")
+                    or {"waitingOnUserInput", "waitingOnApproval"}.intersection(status.get("activeFlags") or ())):
+                return False
+        else:
+            if (turn.get("status") == "inProgress"
+                    or any(reply["state"] == "queued" for reply in self.store.pending_replies(run["id"]))):
+                return False
+            if status.get("type") == "notLoaded":
+                try:
+                    self.codex.resume_thread(run["session_id"])
+                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                    pass
+                return False
+            if status.get("type") != "idle":
+                return False
+        if not self.store.claim_message(message, turn.get("id"), active):
+            return False
+        session_id = message["session_id"]
+        prompt = dispatch_codex.message_input(message)
+        try:
+            if active:
+                turn_id = self.codex.steer(session_id, turn["id"], prompt, message["id"])
+            else:
+                turn_id = self.codex.start_turn(session_id, prompt, message_id=message["id"])
+        except (dispatch_codex.Rejected, dispatch_codex.NotSent):
+            self.store.update_message(message, "queued")
+            return False  # Состояние хода перечитывается при следующей итерации.
+        except dispatch_codex.Unavailable:
+            # Запрос мог дойти до Codex. Сначала ищем его в истории исходной сессии.
+            if self.on_change is not None:
+                self.on_change()
+        else:
+            self.store.update_message(message, "verifying", turn_id)
+            if self.on_change is not None:
+                self.on_change()
+            if not active:
+                self._update_state(run, "running", turn_id=turn_id, detail=None)
+        return not active
 
     def _finish_stopped(self, run: dict, meta: dict, pipeline: Pipeline, outcome: str) -> bool:
         run_id = run["id"]
