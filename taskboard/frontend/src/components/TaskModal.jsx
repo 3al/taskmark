@@ -137,7 +137,7 @@ const DISPATCH_LABELS = {
   failed: 'Запуск остановлен',
 }
 
-function DispatchSection({ label, heading, status, colors, children }) {
+function DispatchSection({ label, heading, status, colors, keepMounted = false, children }) {
   const [expanded, setExpanded] = useState(true)
   const contentId = useId()
   return (
@@ -158,8 +158,8 @@ function DispatchSection({ label, heading, status, colors, children }) {
           {status && <span className="text-xs font-normal text-zinc-400">{status}</span>}
         </span>
       </button>
-      <div id={contentId} className={expanded ? 'space-y-1.5 px-3 pb-2.5' : 'hidden'}>
-        {expanded && children}
+      <div id={contentId} hidden={!expanded} className="space-y-1.5 px-3 pb-2.5">
+        {(expanded || keepMounted) && children}
       </div>
     </section>
   )
@@ -192,19 +192,17 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     if (checks === instructions) checks = null
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
-  const label = hasQuestion ? 'Открытый вопрос'
-    : recovery ? 'Разбор остановки' : isReady ? DISPATCH_LABELS.ready : 'Фоновое поручение'
+  const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
   const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label)
     : recovery ? label : DISPATCH_LABELS[run.state] || label
   const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
-    : isReady ? 'border-emerald-400/50 bg-emerald-500/10 text-emerald-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
-  return (
-    <DispatchSection label={label} heading={heading} colors={colors}
-                     status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
-      {hasDialogue
-        ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
-        : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
+  const dialogueLabel = 'Диалог с исполнителем'
+  const details = (
+    <>
+      {isReady && run.result && (
+        <p className="whitespace-pre-wrap break-words text-zinc-200">{run.result}</p>
+      )}
       {isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
       )}
@@ -230,7 +228,28 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
           <span className="text-xs text-zinc-400">Вставьте команду в Codex, чтобы открыть чат исполнителя</span>
         </div>
       )}
-    </DispatchSection>
+    </>
+  )
+
+  return (
+    <>
+      {isReady && (
+        <DispatchSection key="review" label={DISPATCH_LABELS.ready} heading={DISPATCH_LABELS.ready}
+                         colors="border-emerald-400/50 bg-emerald-500/10 text-emerald-200">
+          {details}
+        </DispatchSection>
+      )}
+      {(!isReady || hasDialogue) && (
+        <DispatchSection key="dialogue" label={isReady ? dialogueLabel : label}
+                         heading={isReady ? dialogueLabel : heading} colors={colors} keepMounted={hasDialogue}
+                         status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
+          {hasDialogue
+            ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
+            : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
+          {!isReady && details}
+        </DispatchSection>
+      )}
+    </>
   )
 }
 
@@ -1266,7 +1285,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
         <BrainstormActivity key={`${project}:${taskId}`} taskId={taskId} project={project}
                             result={brainstormResult} onOpenLog={onOpenLog} />
         <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
-          <div key={`${project}:${taskId}`} className="mb-4 grid max-w-[44rem] gap-3 empty:hidden">
+          <div key={`${project}:${taskId}`}
+               className={`mb-4 grid gap-3 empty:hidden ${dispatchRun?.state === 'ready' ? '' : 'max-w-[44rem]'}`}>
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
               reviewWorkspace={reviewWorkspace} taskId={taskId} project={project} />
             {task?.workspace && !reviewWorkspace && (

@@ -123,27 +123,27 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
   )
 }
 
-function DialogueEntries({ entries, showHeader, label = 'Диалог с исполнителем' }) {
+function DialogueEntries({ entries, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
   }, [entries.length])
 
   return (
-    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 space-y-3 overflow-y-auto p-3">
+    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 space-y-2 overflow-y-auto p-2.5">
       {entries.map((entry) => {
         const fromAgent = ['question', 'reaction', 'agent'].includes(entry.kind)
         const state = (entry.kind === 'message' ? MESSAGE_LABELS : REPLY_LABELS)[entry.state]
         return (
-          <li key={entry.id}>
+          <li key={entry.id} className={`rounded-md px-3 py-2 ${fromAgent ? 'bg-[#191919]' : 'bg-[#122536]'}`}>
             <div className="flex flex-wrap gap-x-2">
-              <span className={fromAgent ? 'text-amber-300' : 'text-sky-300'}>
-                {fromAgent ? (showHeader ? 'Агент' : 'Исполнитель') : 'Вы'}
+              <span className={`font-semibold ${fromAgent ? 'text-[#fcd566]' : 'text-[#7dd3fc]'}`}>
+                {fromAgent ? 'Агент' : 'Вы'}
               </span>
               {state && <span className="text-zinc-400">{state}</span>}
               {entry.detail && <span className="text-zinc-400">{entry.detail}</span>}
             </div>
-            <div className="md-body mt-1 whitespace-pre-wrap break-words text-zinc-200">
+            <div className="dispatch-entry-text md-body mt-1 whitespace-pre-wrap break-words text-[#dedee3]">
               <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
             </div>
           </li>
@@ -165,18 +165,18 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
     [...old.filter((row) => row.id !== entry.id && !history.some((saved) => saved.id === row.id)), entry])
 
   return (
-    <div className="dispatcher-thread overflow-hidden rounded-md border border-zinc-700 bg-zinc-950 font-mono text-xs">
-      {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-zinc-900 px-3 py-2">
+    <div className="dispatcher-thread overflow-hidden rounded-md border border-zinc-700 bg-[#0b0b0b] font-mono text-[13px] leading-relaxed">
+      {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-[#191919] px-3 py-2">
         <span className="font-semibold text-zinc-100">Codex</span>
         <span className="break-all text-zinc-400">{run.session_id}</span>
       </div>}
       {previous.length > 0 && (
         <details className="border-b border-zinc-700" open>
           <summary className="cursor-pointer px-3 py-2 text-zinc-400">Сообщения предыдущих поручений</summary>
-          <DialogueEntries entries={previous} showHeader={showHeader} label="Диалог предыдущих поручений" />
+          <DialogueEntries entries={previous} label="Диалог предыдущих поручений" />
         </details>
       )}
-      {entries.length > 0 && <DialogueEntries entries={entries} showHeader={showHeader} />}
+      {entries.length > 0 && <DialogueEntries entries={entries} />}
       {(canReply || canMessage) && (
         <DispatchForm taskId={taskId} project={project} run={run}
                       canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />

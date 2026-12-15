@@ -413,16 +413,24 @@ test('в пустом диалоге диспетчера можно напис�
   expect(dialog.getByText('Ожидает доставки')).toBeTruthy()
 })
 
-test('диспетчер форматирует список, а ссылки на файлы оставляет подписями', async () => {
+test('диспетчер показывает цветные блоки реплик и безопасный Markdown', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
   run.dialogue.push({ kind: 'agent', id: 'markdown', text:
     '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
     '1. **Общий диалог.**\n2. [Ссылка](javascript:alert%281%29) и [файл](file:///C:/test.txt).'
   })
+  run.dialogue.push({ kind: 'message', id: 'message', text: 'Спасибо, проверю.' })
   const dialog = await openDispatcher()
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   const thread = dialog.getByRole('list', { name: 'Диалог с исполнителем' })
+  const userEntry = within(thread).getByText('Вы').closest('li')
+  const agentEntry = within(thread).getByText('Общий диалог.').closest('li').parentElement.closest('li')
+  expect(thread.closest('.dispatcher-thread').classList.contains('bg-[#0b0b0b]')).toBe(true)
+  expect(userEntry.classList.contains('bg-[#122536]')).toBe(true)
+  expect(agentEntry.classList.contains('bg-[#191919]')).toBe(true)
+  expect(userEntry.classList.contains('rounded-md')).toBe(true)
+  expect(agentEntry.classList.contains('rounded-md')).toBe(true)
   expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
   expect(within(thread).queryByRole('link')).toBeNull()

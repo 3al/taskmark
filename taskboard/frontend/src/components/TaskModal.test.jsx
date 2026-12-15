@@ -260,21 +260,50 @@ test('при выключенной автономности вопрос вид
   expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
 })
 
-test('после сдачи в карточке видны проверки и доступна исходная сессия исполнителя', async () => {
+test('на проверке отчёт и диалог сворачиваются независимо и сохраняют черновик', async () => {
   const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local',
-                     can_message: true, consultation: true, dialogue: [],
+                     can_message: true, consultation: true,
+                     dialogue: [{ kind: 'agent', id: 21, text: 'Уже ответил на первый вопрос.' },
+                                { kind: 'message', id: 'm1', text: 'Что проверять?', state: 'delivered' }],
+                     result: 'Общий диалог готов для проверки.',
                      checks: 'Проверены запуск и восстановление', cwd: 'D:\\work\\project' }
+  const workspace = { phase: 'delivered', detail: 'Откройте рабочую доску', cwd: dispatch.cwd }
   fetch.mockImplementation(async (url) => ({
-    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+    ok: true, json: async () => ({ ...serve(url), dispatch, workspace, dispatch_enabled: true }),
   }))
   open()
   const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
+  const dialogue = screen.getByRole('region', { name: 'Диалог с исполнителем' })
+  expect(readyBlock.nextElementSibling).toBe(dialogue)
   expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
-  expect(readyBlock.textContent).toContain(dispatch.checks)
-  expect(within(readyBlock).getByRole('textbox', { name: 'Сообщение исполнителю' })).toBeTruthy()
-  expect(within(readyBlock).getByText('Консультация · Только чтение')).toBeTruthy()
+  for (const text of [dispatch.result, dispatch.checks, workspace.detail]) {
+    expect(within(readyBlock).getByText(text)).toBeTruthy()
+  }
+  expect(within(readyBlock).queryByRole('textbox')).toBeNull()
+  const field = within(dialogue).getByRole('textbox', { name: 'Сообщение исполнителю' })
+  expect(within(dialogue).getByText('Консультация · Только чтение')).toBeTruthy()
   expect(within(readyBlock).getByText(dispatch.cwd)).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  const log = within(dialogue).getByRole('list', { name: 'Диалог с исполнителем' })
+  expect(log.closest('.dispatcher-thread').classList.contains('bg-[#0b0b0b]')).toBe(true)
+  expect(within(log).getByText('Агент').closest('li').classList.contains('bg-[#191919]')).toBe(true)
+  expect(within(log).getByText('Вы').closest('li').classList.contains('bg-[#122536]')).toBe(true)
+
+  const readyToggle = within(readyBlock).getByRole('button', { name: 'Готово к проверке' })
+  const dialogueToggle = within(dialogue).getByRole('button', { name: 'Диалог с исполнителем' })
+  fireEvent.change(field, { target: { value: 'С чего начать проверку?' } })
+  fireEvent.click(readyToggle)
+  expect(within(readyBlock).queryByText(workspace.detail)).toBeNull()
+  expect(within(dialogue).getByRole('textbox').value).toBe('С чего начать проверку?')
+  fireEvent.click(dialogueToggle)
+  expect(within(dialogue).queryByRole('textbox')).toBeNull()
+  fireEvent.click(readyToggle)
+  expect(within(readyBlock).getByText(workspace.detail)).toBeTruthy()
+  expect(within(dialogue).queryByRole('textbox')).toBeNull()
+  fireEvent.click(dialogueToggle)
+  expect(within(dialogue).getByRole('textbox').value).toBe('С чего начать проверку?')
+  expect(within(dialogue).getByText('Уже ответил на первый вопрос.')).toBeTruthy()
+  expect(within(dialogue).getByRole('button', { name: 'Отправить сообщение' }).disabled).toBe(false)
 })
 
 test.each([

@@ -1635,6 +1635,12 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                 if not (record["messages"] or record["previous_dialogue"]):
                     return None
                 run["state"] = "closed"
+            else:
+                # Итог относится к последней сдаче. После возврата новый
+                # отчёт может содержать только проверки без отдельного итога.
+                deliveries = [event for event in record["events"] if event["kind"] in {"result", "ready"}]
+                if len(deliveries) >= 2 and deliveries[-1]["kind"] == "ready" and deliveries[-2]["kind"] == "result":
+                    run["result"] = deliveries[-2]["text"]
         active = run["state"] not in FINISHED_STATES
         if active:
             run["recovery"] = record["recovery"]
