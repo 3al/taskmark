@@ -418,7 +418,8 @@ test('диспетчер показывает цветные блоки репл
   const [run] = dashboard.projects[0].runs
   run.dialogue.push({ kind: 'agent', id: 'markdown', text:
     '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
-    '1. **Общий диалог.**\n2. [Ссылка](javascript:alert%281%29) и [файл](file:///C:/test.txt).'
+    '1. **Общий диалог.**\n2. [Ссылка](javascript:alert%281%29) и [файл](file:///C:/test.txt).\n\n' +
+    '```text\nшаг 1\n  шаг 2\n```'
   })
   run.dialogue.push({ kind: 'message', id: 'message', text: 'Спасибо, проверю.' })
   const dialog = await openDispatcher()
@@ -431,6 +432,9 @@ test('диспетчер показывает цветные блоки репл
   expect(agentEntry.classList.contains('bg-[#191919]')).toBe(true)
   expect(userEntry.classList.contains('rounded-md')).toBe(true)
   expect(agentEntry.classList.contains('rounded-md')).toBe(true)
+  expect(agentEntry.querySelector('.dispatch-entry-text').classList.contains('whitespace-pre-wrap')).toBe(false)
+  expect(agentEntry.querySelector('p + ol')?.children).toHaveLength(2)
+  expect(agentEntry.querySelector('pre code')?.textContent).toBe('шаг 1\n  шаг 2\n')
   expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
   expect(within(thread).queryByRole('link')).toBeNull()

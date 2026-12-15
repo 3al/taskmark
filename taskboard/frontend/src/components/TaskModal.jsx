@@ -1286,7 +1286,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                             result={brainstormResult} onOpenLog={onOpenLog} />
         <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
           <div key={`${project}:${taskId}`}
-               className={`mb-4 grid gap-3 empty:hidden ${dispatchRun?.state === 'ready' ? '' : 'max-w-[44rem]'}`}>
+               className="mb-4 grid max-w-[44rem] grid-cols-1 gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
               reviewWorkspace={reviewWorkspace} taskId={taskId} project={project} />
             {task?.workspace && !reviewWorkspace && (

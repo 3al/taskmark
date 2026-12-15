@@ -94,6 +94,8 @@ select option {
 .md-body tbody tr:nth-child(even) { @apply bg-zinc-800/20; }
 
 .md-body.dispatch-entry-text :is(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, code, th, td, a) { color: inherit; }
+/* Сохраняем переносы внутри абзацев. Переносы между элементами Markdown схлопываются. */
+.dispatch-entry-text p { white-space: pre-wrap; }
 .dispatch-entry-text a { text-decoration: underline; }
 .dispatch-entry-text > :first-child { margin-top: 0; }
 .dispatch-entry-text > :last-child { margin-bottom: 0; }

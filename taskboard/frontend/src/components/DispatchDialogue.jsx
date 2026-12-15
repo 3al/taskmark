@@ -143,7 +143,7 @@ function DialogueEntries({ entries, label = 'Диалог с исполните�
               {state && <span className="text-zinc-400">{state}</span>}
               {entry.detail && <span className="text-zinc-400">{entry.detail}</span>}
             </div>
-            <div className="dispatch-entry-text md-body mt-1 whitespace-pre-wrap break-words text-[#dedee3]">
+            <div className="dispatch-entry-text md-body mt-1 break-words text-[#dedee3]">
               <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
             </div>
           </li>

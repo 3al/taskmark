@@ -275,6 +275,7 @@ test('на проверке отчёт и диалог сворачиваютс�
   const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
   const dialogue = screen.getByRole('region', { name: 'Диалог с исполнителем' })
   expect(readyBlock.nextElementSibling).toBe(dialogue)
+  expect([...readyBlock.parentElement.classList]).toEqual(expect.arrayContaining(['max-w-[44rem]', 'grid-cols-1']))
   expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
   for (const text of [dispatch.result, dispatch.checks, workspace.detail]) {
     expect(within(readyBlock).getByText(text)).toBeTruthy()
