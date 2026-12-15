@@ -2216,6 +2216,20 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
         self.assertEqual(self.request_run("status")["dispatch"]["events"], result["events"])
 
+    def test_ready_card_shows_saved_result_and_checks_separately(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        self.request_run("result", "Общий диалог готов для проверки.", session)
+        self.request_run("checked", "Проверки прошли.", session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+
+        for ready in (self.state(), api.api_dispatch_state("TASK-042")["dispatch"]):
+            self.assertEqual(ready["state"], "ready")
+            self.assertEqual(ready["result"], "Общий диалог готов для проверки.")
+            self.assertEqual(ready["checks"], "Проверки прошли.")
+
     def test_ready_board_marker_stays_visible_until_leaving_review_column(self):
         session = self.launch()
         board_file = self.tasks / "board.md"

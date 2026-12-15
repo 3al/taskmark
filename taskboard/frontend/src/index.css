@@ -93,6 +93,11 @@ select option {
 .md-body th { @apply bg-zinc-800/60 text-zinc-300 font-semibold text-left; }
 .md-body tbody tr:nth-child(even) { @apply bg-zinc-800/20; }
 
+.md-body.dispatch-entry-text :is(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, code, th, td, a) { color: inherit; }
+.dispatch-entry-text a { text-decoration: underline; }
+.dispatch-entry-text > :first-child { margin-top: 0; }
+.dispatch-entry-text > :last-child { margin-bottom: 0; }
+
 /* Метка заметки агента (дата, время, модель) — служебная шапка строки:
    приглушаем, чтобы взгляд шёл по сути, а не по одинаковым префиксам */
 .md-body .note-meta { @apply text-zinc-400 font-normal; }

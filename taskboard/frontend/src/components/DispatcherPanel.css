@@ -475,11 +475,9 @@
 .dispatcher-dialogue-header label::before { content: '>_' / ''; color: var(--blue); font-weight: bold; }
 .dispatcher-dialogue select { padding: 3px 5px; }
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
-.dispatcher-dialogue > p { padding: 11px 14px; }
-.dispatcher-dialogue .dispatcher-thread { font: inherit; background: transparent; border: 0; }
+.dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }
+.dispatcher-dialogue .dispatcher-thread { border: 0; }
 .dispatcher-dialogue form label { display: block; color: var(--blue); }
-.dispatcher-dialogue ol { padding: 11px 14px; }
-.dispatcher-dialogue p { color: #dddde5; }
 .dispatcher-dialogue p[role="alert"] { color: var(--red); }
 .dispatcher-dialogue form { padding: 10px 14px; border-color: #28282d; }
 .dispatcher-dialogue textarea { padding: 6px 9px; background: #121215; border-color: #38383e; }
