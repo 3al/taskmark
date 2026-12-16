@@ -905,7 +905,7 @@ class Store:
         elif reason in {"approval", "input", "limit", "busy", "uncertain", "stopped"}:
             owner = "human"
         elif event["delivery"] == "inbox":
-            owner, next_step = "human", "Откройте исходный ведущий чат и попросите разобрать остановку."
+            owner, next_step = "human", "Откройте текущий ведущий чат и попросите разобрать остановку."
         elif not next_step:
             next_step = "Ведущий разбирает, как продолжить поручение."
         return {"id": event["id"], "reason": reason, "text": event["text"], "owner": owner, "next_step": next_step}
@@ -1039,7 +1039,7 @@ class Store:
             if operation == "status":
                 return self._queue_view(db, queue) if queue else None
             if not queue:
-                raise DispatchError("Проход доступен в исходном ведущем чате выбранного проекта.", 404)
+                raise DispatchError("Проход доступен в текущем ведущем чате выбранного проекта.", 404)
             previous = db.execute("""
                 SELECT command FROM dispatch_queue_commands WHERE queue_id = ? AND request_id = ?
             """, (queue_id, request_id)).fetchone()
@@ -1516,7 +1516,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         return {"ok": True}
     run = store.find(tasks_dir, task_id)
     if not run or run["source_session_id"] != source or run["kind"] != "development":
-        raise DispatchError("Команда доступна в исходном ведущем чате поручения.", 403)
+        raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
     if not run["session_id"]:
         raise DispatchError("Сессия исполнителя ещё не открылась. Проверьте состояние поручения.")
     if not request_id.strip() or (operation in {"return", "recover", "recover-question"} and not text.strip()):
@@ -1546,7 +1546,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
             if not recovery:
                 raise DispatchError("Остановка отсутствует в этом поручении.")
             prompt = (f"{tasks_dir.parent.name} · {task_id}\n{recovery['text']}\n\n{text.strip()}\n\n"
-                      "Ответьте в карточке или в исходном ведущем чате.")
+                      "Ответьте в карточке или в текущем ведущем чате.")
             store.open_question(run["id"], prompt, f"{event_id}:{request_id.strip()}", recovery_id=event_id)
             action = None
         else:

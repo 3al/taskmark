@@ -52,7 +52,7 @@ export default function LeadTransfer({ project }) {
         <strong>{describe(item)}</strong>
         <div>{item.source} → {preview.target}</div>
       </div>) : <>
-        <label>ID нового чата Codex
+        <label>ID нового чата
           <input type="text" value={form.target}
                  onChange={event => setForm({ ...form, target: event.target.value })} />
         </label>

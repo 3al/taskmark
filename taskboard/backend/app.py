@@ -1167,7 +1167,7 @@ class TransferIn(BaseModel):
 
 @app.post("/api/dispatch/transfer")
 def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
-    """Сверить состав передачи или подтвердить смену ведущего Codex."""
+    """Сверить состав передачи или подтвердить смену ведущего чата."""
     if request.headers.get("X-Taskmark-Dispatch") == "board":
         tasks_dir = Path(body.tasks_dir).resolve()
         if not registry.find_project(tasks_dir) or body.operation != "transfer":
@@ -1176,10 +1176,10 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
         tasks_dir = _dispatch_project(body.tasks_dir, request)
     target = body.session_id.strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
-        raise HTTPException(400, "Укажите ID нового чата Codex.")
+        raise HTTPException(400, "Укажите ID нового чата.")
     if request.headers.get("X-Taskmark-Dispatch") == "board":
         if not dispatch.enabled(tasks_dir):
-            raise HTTPException(403, "Автономный режим Codex выключен.")
+            raise HTTPException(403, "Автономный режим выключен.")
         try:
             thread = dispatch.dispatch_codex.Codex().read(target, include_turns=False)
         except (dispatch.dispatch_codex.Rejected, dispatch.dispatch_codex.Unavailable) as exc:

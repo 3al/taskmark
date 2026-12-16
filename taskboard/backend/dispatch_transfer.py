@@ -58,7 +58,7 @@ def _apply(db, path, items, target):
 
 def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False):
     if not dispatch.enabled(tasks_dir):
-        raise dispatch.DispatchError("Автономный режим Codex выключен.", 403)
+        raise dispatch.DispatchError("Автономный режим выключен.", 403)
     if not target and not dispatch.store.path.is_file():
         return {"items": [], "history": []}
     path = str(tasks_dir)
