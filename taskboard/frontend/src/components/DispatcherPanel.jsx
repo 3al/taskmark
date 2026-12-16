@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
-import LeadTransfer from './LeadTransfer'
+import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
 import CopyButton from './CopyButton'
 import { PauseMark } from './TaskCard'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
@@ -77,7 +77,7 @@ function StateBadge({ state, revision = false }) {
   return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
 }
 
-function Hint({ label, symbol, className = '', children }) {
+function Hint({ label, symbol, className = '', children, onActivate }) {
   const [hint, setHint] = useState(null)
   const button = useRef(null)
   const pointer = useRef('')
@@ -117,7 +117,11 @@ function Hint({ label, symbol, className = '', children }) {
               onPointerEnter={event => { if (event.pointerType === 'mouse') show('hover') }}
               onPointerLeave={leave} onFocus={() => { if (pointer.current !== 'touch') show('focus') }}
               onBlur={() => { pointer.current = ''; close() }}
-              onClick={() => { if (hint?.trigger === 'tap') close(); else show('tap') }}
+              onClick={() => {
+                if (onActivate) { close(); onActivate() }
+                else if (hint?.trigger === 'tap') close()
+                else show('tap')
+              }}
               onKeyDown={event => {
                 if (event.key === 'Escape' && hint) { event.stopPropagation(); close() }
               }}>
@@ -200,13 +204,34 @@ function Assignment({ project, run, selected, onSelect, showProject }) {
   )
 }
 
+function transferGroups(projects) {
+  const groups = new Map()
+  for (const project of projects) {
+    for (const item of project.transfer?.items || []) {
+      const id = item.source
+      if (!groups.has(id)) groups.set(id, { id, projects: [] })
+      const group = groups.get(id)
+      group.name ||= project.transfer.leaders?.[id]
+      if (!group.projects.includes(project)) group.projects.push(project)
+    }
+  }
+  return groups
+}
+
+function ChangeLead({ group, onSelect }) {
+  return <Hint label={'Сменить ведущего · ' + (group.name || shortId(group.id))} symbol="⇄" className="transfer-icon"
+               onActivate={() => onSelect(group)}>
+    Сменить ведущего для выбранных поручений и проходов
+  </Hint>
+}
+
 function groupByLead(projects) {
   const groups = new Map()
   for (const project of projects) {
     for (const run of project.runs) {
       const lead = run.participants.find(participant => participant.role === 'lead')
       const key = lead?.session_id ? `chat:${lead.session_id}` : `project:${project.name}`
-      if (!groups.has(key)) groups.set(key, { key, project: project.name, name: lead?.chat_name,
+      if (!groups.has(key)) groups.set(key, { key, id: lead?.session_id, project: project.name, name: lead?.name || lead?.chat_name,
         assignments: [], executors: new Set(), active: new Map(), review: 0 })
       const group = groups.get(key)
       group.assignments.push({ project: project.name, run })
@@ -223,7 +248,7 @@ function groupByLead(projects) {
   return [...groups.values()]
 }
 
-function LeadGroup({ group, selected, onSelect }) {
+function LeadGroup({ group, selected, onSelect, transfer, onTransfer }) {
   const states = [...group.active.values()]
   const working = states.filter(state => state === 'working').length
   const waiting = states.filter(state => state === 'waiting').length
@@ -235,23 +260,26 @@ function LeadGroup({ group, selected, onSelect }) {
     group.review && countText(group.review, 'задача на проверке', 'задачи на проверке', 'задач на проверке'),
   ].filter(Boolean)
   return (
-    <details className="dispatcher-leader" open={group.assignments.some(({ run }) => run.run_id === selected) || undefined}>
-      <summary>
-        <strong>{group.name || `Ведущий · ${group.project}`}</strong>
-        <span className="dispatcher-leader-count">
-          {countText(group.executors.size, 'исполнитель', 'исполнителя', 'исполнителей')}
-        </span>
-        {activity.length > 0 && <span className="dispatcher-leader-activity">
-          {activity.map((label, index) => <span key={label}>{index > 0 && ' · '}<span>{label}</span></span>)}
-        </span>}
-      </summary>
-      <div>
-        {group.assignments.map(({ project, run }) => (
-          <Assignment key={run.run_id} project={project} run={run} selected={run.run_id === selected}
-                      onSelect={onSelect} showProject />
-        ))}
-      </div>
-    </details>
+    <div className="transfer-leader">
+      {transfer && <ChangeLead group={{ ...transfer, name: group.name || transfer.name }} onSelect={onTransfer} />}
+      <details className="dispatcher-leader" open={group.assignments.some(({ run }) => run.run_id === selected) || undefined}>
+        <summary>
+          <strong>{group.name || transfer?.name || 'Ведущий · ' + (group.id ? shortId(group.id) : group.project)}</strong>
+          <span className="dispatcher-leader-count">
+            {countText(group.executors.size, 'исполнитель', 'исполнителя', 'исполнителей')}
+          </span>
+          {activity.length > 0 && <span className="dispatcher-leader-activity">
+            {activity.map((label, index) => <span key={label}>{index > 0 && ' · '}<span>{label}</span></span>)}
+          </span>}
+        </summary>
+        <div>
+          {group.assignments.map(({ project, run }) => (
+            <Assignment key={run.run_id} project={project} run={run} selected={run.run_id === selected}
+                        onSelect={onSelect} showProject />
+          ))}
+        </div>
+      </details>
+    </div>
   )
 }
 
@@ -573,13 +601,16 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
   const [actionError, setActionError] = useState('')
+  const [transfer, setTransfer] = useState(null)
+  const [transferred, setTransferred] = useState(false)
   const [grouping, setGrouping] = useState('tasks')
   const [selection, setSelection] = useState(null)
   const tab = useRef(null)
   const drawer = useRef(null)
   const cleanup = useRef(null)
   useEffect(() => {
-    if (!open || covered) return
+    if (!open || covered) setTransfer(null)
+    if (!open || covered || transfer) return
     const onKey = event => {
       if (event.key === 'Escape') {
         onToggle(false)
@@ -601,7 +632,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onToggle, covered])
+  }, [open, onToggle, covered, transfer])
   useEffect(() => {
     if (!open) return
     const request = new AbortController()
@@ -620,9 +651,16 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
     }
     refresh()
     return () => { request.abort(); clearTimeout(timer) }
-  }, [open, revision])
+  }, [open, revision, transferred])
 
   const projects = data?.projects || []
+  const groups = grouping === 'leads' ? groupByLead(projects) : []
+  const transfers = transferGroups(projects)
+  const others = [...transfers.values()].filter(t => !groups.some(g => g.id === t.id))
+  function openTransfer(group) {
+    setTransferred(false)
+    setTransfer(group)
+  }
   const assignments = projects.flatMap(project => project.runs.map(run => ({ project: project.name, run })))
   const selected = assignments.find(({ run }) => run.run_id === selection) || assignments[0]
   const folders = data?.workspaces || []
@@ -692,13 +730,22 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                             onClick={() => setGrouping('leads')}>По ведущим</button>
                   </div>
                   <div>
-                    {grouping === 'leads' && groupByLead(projects).map(group => (
-                      <LeadGroup key={group.key} group={group} selected={selected?.run.run_id} onSelect={setSelection} />
+                    {transferred && <p role="status">Управление передано</p>}
+                    {groups.map(group => (
+                      <LeadGroup key={group.key} group={group} selected={selected?.run.run_id} onSelect={setSelection}
+                                 transfer={transfers.get(group.id)} onTransfer={openTransfer} />
                     ))}
+                    {grouping === 'leads' && others.length > 0 && <details className="transfer-others">
+                      <summary>Другие передачи</summary>
+                      {others.map(group => <div key={group.id}>
+                        <span>{group.name || shortId(group.id)}</span>
+                        <ChangeLead group={group} onSelect={openTransfer} />
+                      </div>)}
+                    </details>}
                     {projects.map(project => (
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>
-                        {project.transfer && <LeadTransfer project={project} />}
+                        <TransferHistory project={project} />
                         <Queue queue={project.queue} project={project.name} onOpenTask={openCard}>
                           {grouping === 'tasks' && project.runs.map(run => (
                             <Assignment key={run.run_id} project={project.name} run={run}
@@ -716,6 +763,10 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
             {data && !projects.length && <p className="dispatcher-empty">Нет проектов с включённым автономным режимом.</p>}
             {folders.length > 0 && <Workspaces folders={folders} onOpenTask={openCard} container={cleanup} />}
           </div>
+          {transfer && <LeadTransfer group={transfer} onClose={done => {
+            setTransfer(null)
+            setTransferred(done)
+          }} />}
           <footer aria-label="Состояние диспетчера" className="dispatcher-service">
             <strong>
               <span className="dispatcher-service-dot" data-running={Boolean(service?.running)} aria-hidden="true" />

@@ -256,6 +256,7 @@ def overview() -> dict:
         cfg = config.load_project_config(tasks_dir)
         pipeline = load_pipeline(cfg)
         assignments = []
+        titles = {}
         queue = queues.get(path)
         if queue:
             lead = _participant("lead", queue["source_session_id"], observations, cutoff)
@@ -267,6 +268,7 @@ def overview() -> dict:
             task = parse_task(tasks_dir, run["task_id"])
             if not task:
                 continue
+            titles[run["task_id"]] = task["meta"].get("title") or run["task_id"]
             stage = task["meta"].get("status", "")
             if is_terminal(pipeline, stage) or (run["state"] == "ready" and stage != dispatch._review_status(pipeline)):
                 continue
@@ -289,7 +291,20 @@ def overview() -> dict:
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
                 **dispatch._dialogue_controls(run, task, pipeline, True, workspace["phase"] if workspace else None),
             })
-        projects.append({"name": name, "tasks_dir": path, "transfer": transfer(tasks_dir), "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
+        # В выдаче для передачи могут быть поручения, скрытые фильтрами панели.
+        available = transfer(tasks_dir)
+        leaders = {}
+        for item in available["items"]:
+            source = item["source"]
+            leaders[source] = observations.get(source, {}).get("chat_name")
+            for member in item["runs"]:
+                task_id = member["task"]
+                if task_id not in titles:
+                    card = parse_task(tasks_dir, task_id)
+                    titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
+        available.update(harness="codex", titles=titles, leaders=leaders)
+        projects.append({"name": name, "tasks_dir": path, "transfer": available,
+                         "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]
     return {"projects": projects, "workspaces": folders, "working_agents": len(working), "service": service}
