@@ -1175,6 +1175,7 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
     else:
         tasks_dir = _dispatch_project(body.tasks_dir, request)
     target = body.session_id.strip()
+    target_name = None
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
         raise HTTPException(400, "Укажите ID нового чата.")
     if request.headers.get("X-Taskmark-Dispatch") == "board":
@@ -1184,6 +1185,7 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
             thread = dispatch.dispatch_codex.Codex().read(target, include_turns=False)
         except (dispatch.dispatch_codex.Rejected, dispatch.dispatch_codex.Unavailable) as exc:
             raise HTTPException(409, "Не удалось открыть новый чат. Проверьте ID и доступность Codex.") from exc
+        target_name = thread.get("name")
         cwd = thread.get("cwd")
         if not cwd or not Path(cwd).resolve().is_relative_to(tasks_dir.parent):
             raise HTTPException(409, "Откройте новый чат в папке выбранного проекта.")
@@ -1193,6 +1195,8 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
                                                 outgoing=body.operation == "outgoing")
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+    if target_name:
+        result["target_name"] = target_name
     if body.confirm:
         watcher.send("changed")
     return result

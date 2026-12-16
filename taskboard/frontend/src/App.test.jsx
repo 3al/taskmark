@@ -206,22 +206,81 @@ async function openDispatcher() {
   return dialog
 }
 
-test('передача управления требует подтверждения состава и обоих чатов', async () => {
+test('смена ведущего разделяет проходы и поручения и подтверждает только выбранное', async () => {
   const { dashboard } = mockDispatcher()
-  dashboard.projects[0].transfer = { items: [{ key: 'r1', task: 'TASK-007', source: 'old' }], history: [] }
-  const dialog = await openDispatcher()
-  fireEvent.click(dialog.getByRole('button', { name: 'Принять управление' }))
+  const items = [
+    { key: 'q13', source: 'lead-1', queue: 13, runs: [{ task: 'TASK-007', id: 7 }] },
+    { key: 'r9', source: 'lead-1', task: 'TASK-009' },
+    { key: 'r4', source: 'other', task: 'TASK-004' },
+  ]
+  dashboard.projects[0].transfer = { items, history: [], harness: 'codex' }
+  const panel = await openDispatcher()
+  expect(panel.queryByText('Принять управление')).toBeNull()
+  fireEvent.click(panel.getByText('По ведущим'))
+  const change = panel.getByRole('button', { name: 'Сменить ведущего · План работ' })
+  fireEvent.focus(change)
+  expect(screen.getByRole('tooltip').textContent).toBe('Сменить ведущего для выбранных поручений и проходов')
+  fireEvent.click(change)
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  expect(dialog.getByText('CODEX_THREAD_ID')).toBeTruthy()
+  expect(dialog.getAllByRole('checkbox')).toHaveLength(2)
+  expect(dialog.getByText(/TASK-007/)).toBeTruthy()
+  expect(dialog.queryByText(/TASK-004/)).toBeNull()
   fireEvent.change(dialog.getByLabelText('ID нового чата'), { target: { value: 'new' } })
-  fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-007/ }))
-  const preview = { ...dashboard.projects[0].transfer, token: 'token', target: 'new' }
+  fireEvent.click(dialog.getByRole('checkbox', { name: /Проход №13/ }))
+  const preview = { items: [items[0]], token: 'token', target: 'new' }
   fetch.mockResolvedValueOnce(jsonResponse(preview))
   fireEvent.click(dialog.getByText('Проверить состав'))
-  const confirm = await dialog.findByText('Подтвердить передачу')
-  expect(dialog.getByText(/old → new/)).toBeTruthy()
+  expect(await dialog.findByText('Новый ведущий')).toBeTruthy()
+  expect(dialog.getAllByText('План работ')).toHaveLength(1)
+  expect(dialog.queryByText(/TASK-009/)).toBeNull()
   fetch.mockResolvedValueOnce(jsonResponse({ ...preview, transferred: true }))
-  fireEvent.click(confirm)
-  expect(await dialog.findByText('Управление передано')).toBeTruthy()
-  expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['r1'])
+  fireEvent.click(dialog.getByRole('button', { name: 'Сменить ведущего' }))
+  expect(await screen.findByText('Управление передано')).toBeTruthy()
+  expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13'])
+})
+
+test('другие передачи доступны без пустых групп и без подсказки чужой среды', async () => {
+  const { dashboard } = mockDispatcher()
+  dashboard.projects[0].transfer = { items: Array.from({ length: 60 }, (_, i) =>
+    ({ key: 'r' + i, task: 'TASK-' + (100 + i), source: 'another' })), history: [] }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByText('Другие передачи'))
+  fireEvent.click(panel.getByRole('button', { name: 'Сменить ведущего · another' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  expect(dialog.queryByText('CODEX_THREAD_ID')).toBeNull()
+  expect(dialog.getAllByRole('checkbox')).toHaveLength(60)
+  fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-159/ }))
+  fireEvent.click(dialog.getByText('Отмена'))
+  expect(screen.queryByRole('dialog', { name: 'Сменить ведущего' })).toBeNull()
+  expect(fetch.mock.calls.some(([url]) => url.includes('/dispatch/transfer'))).toBe(false)
+})
+
+test('смена проекта сбрасывает выбор, самостоятельные поручения выбираются независимо', async () => {
+  const { dashboard } = mockDispatcher()
+  const first = dashboard.projects[0]
+  first.transfer = { items: [{ key: 'r7', task: 'TASK-007', source: 'lead-1' }] }
+  dashboard.projects.push({ ...first, name: 'Другой', tasks_dir: '/second/tasks', runs: [],
+    transfer: { items: [
+      { key: 'r31', task: 'TASK-031', source: 'lead-1' },
+      { key: 'r32', task: 'TASK-032', source: 'lead-1' },
+    ] } })
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: 'Сменить ведущего · План работ' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  fireEvent.click(dialog.getByRole('checkbox'))
+  fireEvent.change(dialog.getByLabelText('Проект'), { target: { value: '1' } })
+  expect(dialog.queryByText(/TASK-007/)).toBeNull()
+  fireEvent.change(dialog.getByLabelText('ID нового чата'), { target: { value: 'new' } })
+  expect(dialog.getByText('Проверить состав').disabled).toBe(true)
+  fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-032/ }))
+  fetch.mockResolvedValueOnce(jsonResponse({ items: [{ key: 'r32', source: 'changed' }] }))
+  fireEvent.click(dialog.getByText('Проверить состав'))
+  expect((await dialog.findByRole('alert')).textContent).toContain('Состав изменился')
+  const call = fetch.mock.calls.find(([url]) => url.includes('/dispatch/transfer'))
+  expect(JSON.parse(call[1].body)).toMatchObject({ tasks_dir: '/second/tasks', items: ['r32'] })
 })
 
 test('диспетчер обновляет живую очередь и объединяет поручения одного ведущего', async () => {
@@ -272,7 +331,7 @@ test('диспетчер обновляет живую очередь и объ�
   dashboard.projects[0].runs[0].participants[0].chat_name = null
   await act(async () => changed())
   expect(await dialog.findByText('Режим: автоматическая очередь')).toBeTruthy()
-  expect(dialog.getByText('Ведущий · Демо-проект')).toBeTruthy()
+  expect(dialog.getByText('Ведущий · lead-1')).toBeTruthy()
 
   dashboard.projects[0].queue.state = 'confirming'
   dashboard.projects[0].queue.mode = 'confirm'
