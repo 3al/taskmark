@@ -77,13 +77,13 @@ test('сохранённая связь с готовым блокером ви�
   expect(screen.getByRole('button', { name: 'TASK-002' })).toBeTruthy()
 })
 
-test('остановка показывает причину и помогает открыть исходный ведущий чат', async () => {
+test('остановка показывает причину и помогает открыть текущий ведущий чат', async () => {
   const dispatch = {
     state: 'idle', harness: 'codex', session_id: 'executor-session', source_session_id: 'lead-session',
     detail: 'Ход Codex завершился ошибкой.',
     recovery: {
       reason: 'failed', owner: 'human', text: 'Ход Codex завершился ошибкой.',
-      next_step: 'Откройте исходный ведущий чат и попросите разобрать остановку.',
+      next_step: 'Откройте текущий ведущий чат и попросите разобрать остановку.',
     },
   }
   fetch.mockImplementation(async (url) => ({

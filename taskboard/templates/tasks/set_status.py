@@ -3691,7 +3691,7 @@ def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
 
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     if argv[:1] == ["transfer"]:
-        parser = argparse.ArgumentParser(description="Сверить и принять управление в этом чате Codex")
+        parser = argparse.ArgumentParser(description="Проверить состав передачи и принять управление в этом чате")
         parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
         parser.add_argument("--items", help="Ключи поручений и проходов через запятую")
         parser.add_argument("--confirm", default="", help="Код проверенного состава после согласия человека")

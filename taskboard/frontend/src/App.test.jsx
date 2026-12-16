@@ -211,7 +211,7 @@ test('передача управления требует подтвержде�
   dashboard.projects[0].transfer = { items: [{ key: 'r1', task: 'TASK-007', source: 'old' }], history: [] }
   const dialog = await openDispatcher()
   fireEvent.click(dialog.getByRole('button', { name: 'Принять управление' }))
-  fireEvent.change(dialog.getByLabelText('ID нового чата Codex'), { target: { value: 'new' } })
+  fireEvent.change(dialog.getByLabelText('ID нового чата'), { target: { value: 'new' } })
   fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-007/ }))
   const preview = { ...dashboard.projects[0].transfer, token: 'token', target: 'new' }
   fetch.mockResolvedValueOnce(jsonResponse(preview))
