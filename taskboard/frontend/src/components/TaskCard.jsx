@@ -135,6 +135,33 @@ function stripeKind(task) {
   return task.paused ? 'paused' : null
 }
 
+function DispatchBadge({ task }) {
+  if (task.dispatch_question || task.dispatch_recovery) {
+    return (
+      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
+        <span aria-hidden="true">{task.dispatch_question ? '?' : '!'}</span>
+        {task.dispatch_question ? 'Есть вопрос' : 'Ход остановился'}
+      </span>
+    )
+  }
+  if (task.dispatch_ready) {
+    return (
+      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-xs font-medium text-emerald-200">
+        <span aria-hidden="true">✓</span> Готово к проверке
+      </span>
+    )
+  }
+  if (task.dispatch_running) {
+    return (
+      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
+        <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+        Агент работает
+      </span>
+    )
+  }
+  return null
+}
+
 export default function TaskCard({ task, status, onOpen, indicatorAllowed = true,
                                    query, match, onDelete, onOpenEpic, onContextMenu,
                                    brainstorming, brainstormResult, onOpenLog }) {
@@ -349,23 +376,7 @@ export default function TaskCard({ task, status, onOpen, indicatorAllowed = true
              title={task.title}>
           {highlight(task.title, query)}
         </div>
-        {task.dispatch_running && (
-          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
-            <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-            Агент работает
-          </span>
-        )}
-        {(task.dispatch_question || task.dispatch_recovery) && (
-          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
-            <span aria-hidden="true">{task.dispatch_question ? '?' : '!'}</span>
-            {task.dispatch_question ? 'Есть вопрос' : 'Ход остановился'}
-          </span>
-        )}
-        {task.dispatch_ready && (
-          <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-xs font-medium text-emerald-200">
-            <span aria-hidden="true">✓</span> Готово к проверке
-          </span>
-        )}
+        <DispatchBadge task={task} />
         {(brainstorming || brainstormResult) && (
           <div className="mt-1 text-[10px] text-violet-300/80">
             {brainstorming ? (

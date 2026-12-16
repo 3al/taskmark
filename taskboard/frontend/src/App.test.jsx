@@ -608,8 +608,44 @@ test.each([
   expect(mark.classList.contains(`text-${color}-400`)).toBe(true)
 })
 
-test('открытый вопрос появляется на превью и исчезает после обновления доски', async () => {
-  let questionOpen = false
+test('на открытой доске метка поручения сменяется в одном обновлении', async () => {
+  let dispatch = { dispatch_running: true }
+  let status = 'development'
+  const changed = mockNetwork({
+    active: project,
+    boardResponse: {
+      ok: true,
+      json: async () => ({
+        config: { autonomy_enabled: true },
+        columns: [{ title: status === 'testing' ? 'На проверке' : 'В работе', status, groups: [{
+          tasks: [{ id: 'TASK-042', title: 'Поручение', ...dispatch }],
+        }] }],
+      }),
+    },
+  })
+  await act(async () => { render(<App />) })
+  const dispatchLabels = /^(Есть вопрос|Агент работает|Готово к проверке|Ход остановился)$/
+  const visibleLabels = () => boardArea().queryAllByText(dispatchLabels).map(mark => mark.textContent.trim())
+  expect(visibleLabels()).toEqual(['Агент работает'])
+
+  dispatch = { dispatch_running: true, dispatch_question: true }
+  await act(async () => changed())
+  expect(visibleLabels()).toHaveLength(1)
+  expect(boardArea().getByText('Есть вопрос')).toBeTruthy()
+
+  dispatch = { dispatch_running: true }
+  await act(async () => changed())
+  expect(visibleLabels()).toEqual(['Агент работает'])
+
+  status = 'testing'
+  dispatch = { dispatch_ready: true }
+  await act(async () => changed())
+  expect(visibleLabels()).toHaveLength(1)
+  expect(boardArea().getByText('Готово к проверке')).toBeTruthy()
+})
+
+test('метка остановки поручения исчезает независимо от меток задачи', async () => {
+  let dispatch = { dispatch_recovery: true }
   const changed = mockNetwork({
     active: project,
     boardResponse: {
@@ -617,20 +653,24 @@ test('открытый вопрос появляется на превью и и
       json: async () => ({
         config: { autonomy_enabled: true },
         columns: [{ title: 'В работе', status: 'development', groups: [{
-          tasks: [{ id: 'TASK-042', title: 'Пример', dispatch_question: questionOpen }],
+          tasks: [{
+            id: 'TASK-042', title: 'Поручение', stalled: true,
+            blocked_by: ['TASK-013'], paused: 'Ждём публикации', ...dispatch,
+          }],
         }] }],
       }),
     },
   })
   await act(async () => { render(<App />) })
-  expect(boardArea().getByText('Пример')).toBeTruthy()
-  expect(boardArea().queryByText('Есть вопрос')).toBeNull()
-  questionOpen = true
+  const dispatchLabels = /^(Есть вопрос|Агент работает|Готово к проверке|Ход остановился)$/
+  expect(boardArea().queryAllByText(dispatchLabels)).toHaveLength(1)
+  expect(boardArea().getByText('Ход остановился')).toBeTruthy()
+
+  dispatch = {}
   await act(async () => changed())
-  expect(boardArea().getByText('Есть вопрос')).toBeTruthy()
-  questionOpen = false
-  await act(async () => changed())
-  expect(boardArea().queryByText('Есть вопрос')).toBeNull()
+  expect(boardArea().queryAllByText(dispatchLabels)).toHaveLength(0)
+  expect(boardArea().getByTitle('Ждёт: TASK-013')).toBeTruthy()
+  expect(boardArea().getByTitle('Пауза: Ждём публикации')).toBeTruthy()
 })
 
 test('метки блокировки и паузы обновляются на открытой доске', async () => {
