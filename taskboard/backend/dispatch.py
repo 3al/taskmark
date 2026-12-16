@@ -84,6 +84,10 @@ class Store:
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.row_factory = sqlite3.Row
             db.executescript(f"""
+                CREATE TABLE IF NOT EXISTS dispatch_transfers (
+                    id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
+                    created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), items TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS dispatch_runs (
                     id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL,
                     cwd TEXT NOT NULL, harness TEXT NOT NULL, request TEXT NOT NULL,
@@ -288,7 +292,7 @@ class Store:
 
     def accept_reply(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
                      question_id: str, version: int, source: str, request_id: str, text: str,
-                     refusal: DispatchError | None) -> dict:
+                     refusal: DispatchError | None, lead: str = "") -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("""
@@ -313,6 +317,8 @@ class Store:
             """, (run_id, version)).fetchone()
             if existing:
                 return dict(existing)
+            if source == "lead" and run["source_session_id"] != lead:
+                raise DispatchError("Ответ доступен только текущему ведущему.", 403)
             reply = {"id": uuid4().hex, "run_id": run_id, "question_id": question_id,
                      "question_version": version, "source": source, "request_id": request_id,
                      "text": text, "state": "queued"}
@@ -871,8 +877,13 @@ class Store:
                            ((event["id"],) for event in events))
             return events
 
-    def move_lead_event(self, event_id: int, before: str, after: str) -> bool:
+    def move_lead_event(self, event_id: int, before: str, after: str, lead: str = "") -> bool:
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if lead and not self._lead_events(db, """
+                event.id = ? AND COALESCE(run.source_session_id, queue.source_session_id) = ?
+            """, (event_id, lead)):
+                return False
             item = db.execute("UPDATE dispatch_lead_delivery SET state = ? WHERE event_id = ? AND state = ?",
                               (after, event_id, before))
             return bool(item.rowcount)
@@ -1220,7 +1231,7 @@ class Store:
             latest = db.execute("""
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
             """, (run["tasks_dir"], run["task_id"])).fetchone()
-            if latest["id"] != run["id"]:
+            if latest["id"] != run["id"] or latest["source_session_id"] != run["source_session_id"]:
                 raise DispatchError("Поручение изменилось. Сверьте его состояние.")
             run = latest
             fields = "id, kind, text, state, detail, turn_id"
@@ -1658,7 +1669,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
 
 
 def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: str,
-               question_id: str, version: int | None, source: str, request_id: str, text: str) -> dict:
+               question_id: str, version: int | None, source: str, request_id: str, text: str, lead: str = "") -> dict:
     if not (run_id and session_id and question_id and version):
         raise DispatchError("Укажите поручение, сессию и актуальную версию вопроса.", 400)
     if not (request_id.strip() and text.strip()) or source not in {"board", "lead", "telegram"}:
@@ -1671,7 +1682,7 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
     elif source == "board" and not enabled(tasks_dir):
         refusal = DispatchError("Автономный режим Codex выключен.", 403)
     reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
-                               source, request_id, text.strip(), refusal)
+                               source, request_id, text.strip(), refusal, lead)
     try:
         process.ensure()
     except OSError:
@@ -1844,6 +1855,17 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     return {"route": "dispatcher", "dispatch": snapshot(run)}
 
 
+def check_former_lead(run: dict | None, source: str) -> None:
+    # Независимый проверяющий может принять работу из своего чата.
+    if not run or run["source_session_id"] == source:
+        return
+    with store.connection() as db:
+        rows = db.execute("SELECT items FROM dispatch_transfers WHERE tasks_dir = ?", (run["tasks_dir"],))
+        if any(item["source"] == source and any(r["id"] == run["id"] for r in item["runs"])
+               for row in rows for item in json.loads(row["items"])):
+            raise DispatchError("Управление передано другому ведущему.", 403)
+
+
 def accept_workspace(tasks_dir: Path, task_id: str) -> dict:
     work = store.workspace(tasks_dir, task_id)
     if work is None:
@@ -2009,6 +2031,7 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         if operation in {"confirm", "cleanup"}:
             if not source:
                 raise DispatchError("Укажите сессию, в которой человек подтвердил проверку.", 403)
+            check_former_lead(run, source)
             if operation == "confirm":
                 if work["phase"] == "confirmed":
                     return status(tasks_dir, task_id)
@@ -2546,7 +2569,7 @@ class Worker:
                 if turn and turn.get("status") == "completed" and any(
                         item.get("type") == "agentMessage" and item.get("phase") != "commentary"
                         and item.get("text") for item in turn.get("items", ())):
-                    self.store.move_lead_event(event["id"], state, "seen")
+                    self.store.move_lead_event(event["id"], state, "seen", lead)
                 elif status in {"idle", "notLoaded"} and (not turn or turn.get("status") != "inProgress"):
                     self._lead_inbox(event)
                 continue
@@ -2566,7 +2589,7 @@ class Worker:
                 continue
             if status != "idle" or not in_project:
                 continue
-            if not self.store.move_lead_event(event["id"], state, "verifying"):
+            if not self.store.move_lead_event(event["id"], state, "verifying", lead):
                 continue
             payload = lead_payload(event)
             payload.setdefault("instruction", (
@@ -2589,7 +2612,7 @@ class Worker:
                 pass  # Исход асинхронно сверяется по записи в исходной сессии.
 
     def _lead_inbox(self, event: dict) -> None:
-        if self.store.move_lead_event(event["id"], event["delivery"], "inbox") and self.on_change is not None:
+        if self.store.move_lead_event(event["id"], event["delivery"], "inbox", event["source_session_id"]) and self.on_change is not None:
             self.on_change()
 
     @staticmethod

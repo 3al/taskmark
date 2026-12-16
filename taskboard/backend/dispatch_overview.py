@@ -233,6 +233,7 @@ def _workspace(work: dict, project: str) -> dict:
 
 
 def overview() -> dict:
+    from backend.dispatch_transfer import transfer
     runs, workspaces, queues, observations = _read_overview()
     service = dispatch.process.service()
     now = datetime.now(timezone.utc)
@@ -288,7 +289,7 @@ def overview() -> dict:
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
                 **dispatch._dialogue_controls(run, task, pipeline, True, workspace["phase"] if workspace else None),
             })
-        projects.append({"name": name, "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
+        projects.append({"name": name, "tasks_dir": path, "transfer": transfer(tasks_dir), "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]
     return {"projects": projects, "workspaces": folders, "working_agents": len(working), "service": service}

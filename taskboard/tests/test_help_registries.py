@@ -324,6 +324,7 @@ AGENT_ONLY_FLAGS = {
     "--work-hint": "зовёт хук подсказки при коммите",
     "--handoff-write": "ведёт скилл write-handoff",
     "--handoff-read": "ведёт скилл read-handoff",
+    "--items": "выбранные поручения и проходы передаёт скилл read-handoff",
     "--handoff-clear": "ведёт скилл read-handoff",
     "--harness": "параметр буфера перехода, ставит скилл",
     "--tasks": "параметр буфера перехода, ставит скилл",

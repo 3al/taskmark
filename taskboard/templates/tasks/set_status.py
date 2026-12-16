@@ -3216,6 +3216,27 @@ def _handoff_task(tasks_dir: Path, task_id: str) -> dict:
             "file": path.name}
 
 
+def _handoff_transfer(tasks_dir: Path, refs: str | None = None) -> dict:
+    session = _dispatch_session()
+    if not session or _stored_project_config(tasks_dir).get("autonomy_enabled") is not True:
+        return {}
+    payload = {"session_id": session, "operation": "outgoing" if refs is None else "transfer"}
+    if refs is not None:
+        source, _, keys = refs.partition(":")
+        if not keys or session == source:
+            return {}
+        payload["items"] = keys.split(",")
+    result = {}
+    if _dispatch_http(tasks_dir, "transfer", payload, result=result):
+        return {}
+    if refs is None:
+        keys = ",".join(i["key"] for i in result["items"])
+        return {"dispatch_refs": f"{session}:{keys}"} if keys else {}
+    if result["items"] and all(i["source"] == source for i in result["items"]):
+        return {"transfer": {k: result[k] for k in ("items", "target", "token")}}
+    return {}
+
+
 def handoff_read(tasks_dir: Path) -> dict:
     """Что лежит в буфере: возраст, свежесть и тело.
 
@@ -3242,6 +3263,7 @@ def handoff_read(tasks_dir: Path) -> dict:
             "agent": str(meta.get("agent", "") or ""),
             "harness": str(meta.get("harness", "") or ""),
             "tasks": tasks,
+            **_handoff_transfer(tasks_dir, str(meta.get("dispatch_refs", ""))),
             "body": _handoff_body(text),
             "path": str(path)}
 
@@ -3284,6 +3306,7 @@ def handoff_write(tasks_dir: Path, draft: Path, agent: str = "",
               f"agent: {agent.strip() or '~'}",
               f"harness: {harness.strip() or '~'}",
               f"tasks: {', '.join(tasks_line) if tasks_line else '~'}",
+              *(f"{k}: {v}" for k, v in _handoff_transfer(tasks_dir).items()),
               "---", ""]
     path = handoff_path(tasks_dir)
     path.write_text("\n".join(header) + body + "\n", encoding="utf-8")
@@ -3667,6 +3690,16 @@ def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
 
 
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
+    if argv[:1] == ["transfer"]:
+        parser = argparse.ArgumentParser(description="Сверить и принять управление в этом чате Codex")
+        parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
+        parser.add_argument("--items", help="Ключи поручений и проходов через запятую")
+        parser.add_argument("--confirm", default="", help="Код проверенного состава после согласия человека")
+        args = parser.parse_args(argv[1:])
+        return _dispatch_http(args.tasks_dir.resolve(), "transfer", {
+            "operation": "transfer", "session_id": _dispatch_session(),
+            "items": args.items.split(",") if args.items else None, "confirm": args.confirm,
+        })
     if argv[:1] == ["queue"]:
         return _dispatch_queue(argv[1:])
     parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
@@ -3740,7 +3773,7 @@ def _dispatch_queue(argv: list[str]) -> int:
 
 
 def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
-                   quiet: bool = False, standalone: bool = False) -> int:
+                   quiet: bool = False, standalone: bool = False, result: dict | None = None) -> int:
     port = load_config(tasks_dir).get("port", 8765)
     request = Request(f"http://127.0.0.1:{port}/api/dispatch/{route}",
                       data=json.dumps({**payload, "tasks_dir": str(tasks_dir)}).encode("utf-8"), method="POST",
@@ -3748,7 +3781,9 @@ def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
     try:
         timeout = {"prepare": 90, "integrate": 90, "delivered": 90, "inbox": 2}.get(payload["operation"], 5)
         with urlopen(request, timeout=timeout) as response:
-            if not quiet:
+            if result is not None:
+                result.update(json.load(response))
+            elif not quiet:
                 print(response.read().decode("utf-8"))
     except HTTPError as exc:
         if standalone and exc.code == 404:
