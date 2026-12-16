@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
+import LeadTransfer from './LeadTransfer'
 import CopyButton from './CopyButton'
 import { PauseMark } from './TaskCard'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
@@ -697,6 +698,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                     {projects.map(project => (
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>
+                        {project.transfer && <LeadTransfer project={project} />}
                         <Queue queue={project.queue} project={project.name} onOpenTask={openCard}>
                           {grouping === 'tasks' && project.runs.map(run => (
                             <Assignment key={run.run_id} project={project.name} run={run}

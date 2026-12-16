@@ -57,6 +57,16 @@ class EnvironmentPartsTest(unittest.TestCase):
             "skills": False, "commands": False,
             "rules_agents": False, "rules_claude": False})
 
+    def test_transfer_skills_follow_autonomy(self):
+        for enabled in (False, True):
+            self.root = Path(self._tmp.name) / str(enabled)
+            self.tasks_dir = self.root / "tasks"
+            self.cfg["autonomy_enabled"] = enabled
+            self._deploy({"codex": True})
+            for name in ("write-handoff", "read-handoff"):
+                path = self.root / ".codex" / "skills" / name / "SKILL.md"
+                self.assertEqual("dispatch transfer" in path.read_text(encoding="utf-8"), enabled)
+
     def test_deployed_rules_keep_check_artifacts_and_processes_separate(self) -> None:
         self.cfg["autonomy_enabled"] = True
         self._deploy({"codex": True})

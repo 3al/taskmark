@@ -1,0 +1,91 @@
+"""Сверка состава и смена ведущего в одной транзакции диспетчера."""
+
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+
+from backend import dispatch
+
+
+def _items(db, path):
+    groups = {}
+    for queue in db.execute("""
+        SELECT id, source_session_id, current_run FROM dispatch_queues
+        WHERE tasks_dir = ? AND state <> 'finished' ORDER BY id
+    """, (path,)):
+        key = f"q{queue['id']}"
+        groups[key] = dict(key=key, queue=queue["id"], source=queue["source_session_id"],
+                           current=queue["current_run"], runs=[])
+    for run in db.execute("""
+        SELECT id, task_id, source_session_id, queue_id FROM dispatch_runs r
+        WHERE tasks_dir = ? AND kind = 'development' AND source_session_id IS NOT NULL
+          AND state NOT IN ('closed', 'paused') AND source_session_id IS NOT session_id
+          AND id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ?
+                     AND kind IN ('development', 'local') GROUP BY task_id)
+          AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = r.id AND kind IN ('accepted', 'completed'))
+          AND NOT EXISTS (SELECT 1 FROM dispatch_workspaces w WHERE w.tasks_dir = r.tasks_dir
+                          AND w.task_id = r.task_id AND w.phase IN ('confirmed', 'cleaning'))
+        ORDER BY id
+    """, (path, path)):
+        key = f"q{run['queue_id']}"
+        if key not in groups:
+            key = f"r{run['id']}"
+            groups[key] = dict(key=key, task=run["task_id"], source=run["source_session_id"], runs=[])
+        groups[key]["runs"].append({"id": run["id"], "task": run["task_id"]})
+    return list(groups.values())
+
+
+def _apply(db, path, items, target):
+    for item in items:
+        if "queue" in item:
+            db.execute("UPDATE dispatch_queues SET source_session_id = ? WHERE id = ?", (target, item["queue"]))
+            db.execute("""
+                UPDATE dispatch_lead_delivery SET state = 'queued'
+                WHERE event_id IN (SELECT id FROM dispatch_events WHERE queue_id = ? AND run_id IS NULL)
+                  AND (state <> 'seen' OR event_id IN (SELECT proposal_id FROM dispatch_queues WHERE id = ?))
+            """, (item["queue"], item["queue"]))
+        for run in item["runs"]:
+            db.execute("UPDATE dispatch_runs SET source_session_id = ? WHERE id = ?", (target, run["id"]))
+            db.execute("""
+                UPDATE dispatch_lead_delivery SET state = 'queued'
+                WHERE event_id IN (SELECT id FROM dispatch_events WHERE run_id = ?)
+                  AND (state <> 'seen' OR event_id IN (SELECT question_version FROM dispatch_runs WHERE id = ?))
+            """, (run["id"], run["id"]))
+    db.execute("INSERT INTO dispatch_transfers(tasks_dir, target, items) VALUES (?, ?, ?)",
+               (path, target, json.dumps(items, ensure_ascii=False)))
+
+
+def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False):
+    if not dispatch.enabled(tasks_dir):
+        raise dispatch.DispatchError("Автономный режим Codex выключен.", 403)
+    if not target and not dispatch.store.path.is_file():
+        return {"items": [], "history": []}
+    path = str(tasks_dir)
+    with dispatch.store.connection() as db:
+        db.execute("BEGIN IMMEDIATE" if confirm else "BEGIN")
+        rows = db.execute("""
+            SELECT * FROM dispatch_transfers WHERE tasks_dir = ? ORDER BY id DESC
+        """, (path,))
+        history = []
+        for row in rows:
+            saved = json.loads(row["items"])
+            history.append(dict(id=row["id"], time=row["created"], target=row["target"],
+                                previous=sorted({i["source"] for i in saved}), items=saved))
+        items = [i for i in _items(db, path) if (i["source"] == target) == outgoing
+                 and (keys is None or i["key"] in keys)]
+        if outgoing:
+            return {"items": items}
+        version = history[0]["id"] if history else 0
+        token = hashlib.sha256(json.dumps([path, version, target, items], sort_keys=True).encode()).hexdigest()
+        if confirm:
+            if not target or not items or not keys or set(keys) != {i["key"] for i in items} or token != confirm:
+                raise dispatch.DispatchError("Состав или ведущий изменился. Проверьте передачу заново.")
+            if db.execute("SELECT 1 FROM dispatch_runs WHERE session_id = ? AND kind = 'development'",
+                          (target,)).fetchone():
+                raise dispatch.DispatchError("Выберите ведущий чат, а не сессию исполнителя.")
+            try:
+                _apply(db, path, items, target)
+            except sqlite3.IntegrityError as exc:
+                raise dispatch.DispatchError("Этот чат уже запускал проход с таким идентификатором.") from exc
+        return dict(items=items, history=history, target=target, token=token, transferred=bool(confirm))

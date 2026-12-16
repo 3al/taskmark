@@ -1,3 +1,13 @@
+.dispatcher-transfer { overflow-wrap: anywhere; font-size: 13px; color: var(--quiet); }
+.dispatcher-transfer fieldset { min-width: 0; border: 1px solid var(--line); padding: 8px; }
+.dispatcher-transfer label, .dispatcher-transfer details { display: block; margin: 8px 0; }
+.dispatcher-transfer summary { cursor: pointer; color: var(--blue); }
+.dispatcher-transfer input[type=text] {
+  display: block; width: 100%; padding: 6px; background: var(--paper); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 5px;
+}
+.dispatcher-transfer button { margin: 4px 4px 4px 0; }
+
 .dispatcher-drawer {
   --paper: #17171b;
   --subtle: #222228;

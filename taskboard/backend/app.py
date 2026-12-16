@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, dispatch_transfer, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -1157,6 +1157,47 @@ def _dispatch_project(path: str, request: Request) -> Path:
     return tasks_dir
 
 
+class TransferIn(BaseModel):
+    tasks_dir: str
+    session_id: str
+    operation: Literal["transfer", "outgoing"] = "transfer"
+    items: list[str] | None = None
+    confirm: str = ""
+
+
+@app.post("/api/dispatch/transfer")
+def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
+    """Сверить состав передачи или подтвердить смену ведущего Codex."""
+    if request.headers.get("X-Taskmark-Dispatch") == "board":
+        tasks_dir = Path(body.tasks_dir).resolve()
+        if not registry.find_project(tasks_dir) or body.operation != "transfer":
+            raise HTTPException(404, "Проект недоступен.")
+    else:
+        tasks_dir = _dispatch_project(body.tasks_dir, request)
+    target = body.session_id.strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
+        raise HTTPException(400, "Укажите ID нового чата Codex.")
+    if request.headers.get("X-Taskmark-Dispatch") == "board":
+        if not dispatch.enabled(tasks_dir):
+            raise HTTPException(403, "Автономный режим Codex выключен.")
+        try:
+            thread = dispatch.dispatch_codex.Codex().read(target, include_turns=False)
+        except (dispatch.dispatch_codex.Rejected, dispatch.dispatch_codex.Unavailable) as exc:
+            raise HTTPException(409, "Не удалось открыть новый чат. Проверьте ID и доступность Codex.") from exc
+        cwd = thread.get("cwd")
+        if not cwd or not Path(cwd).resolve().is_relative_to(tasks_dir.parent):
+            raise HTTPException(409, "Откройте новый чат в папке выбранного проекта.")
+    try:
+        with dispatch._delivery_lock:
+            result = dispatch_transfer.transfer(tasks_dir, target, body.items, body.confirm,
+                                                outgoing=body.operation == "outgoing")
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    if body.confirm:
+        watcher.send("changed")
+    return result
+
+
 @app.post("/api/dispatch/queue/control")
 def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
     """Запустить или настроить ограниченный проход Codex по живой очереди проекта."""
@@ -1279,14 +1320,16 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
         if body.operation == "reply":
             result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.executor_session_id,
                                          body.question_id, body.question_version, body.reply_source,
-                                         body.request_id, body.text)
+                                         body.request_id, body.text, body.session_id)
             watcher.send("changed")
             return result
         if body.operation == "gate":
             dispatch.check_handoff(tasks_dir, task_id, body.text)
             return {"ok": True}
         if body.operation == "accept":
-            result = dispatch.accept_workspace(tasks_dir, task_id)
+            with dispatch._delivery_lock:
+                dispatch.check_former_lead(dispatch.store.find(tasks_dir, task_id), body.session_id)
+                result = dispatch.accept_workspace(tasks_dir, task_id)
             watcher.send("changed")
             return result
         if body.operation in {"prepare", "integrate", "delivered", "confirm", "cleanup"}:

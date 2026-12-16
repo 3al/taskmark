@@ -31,6 +31,8 @@ DISPATCH_SKILLS = {
     "fix-task": "dispatch start",
     "handoff-task": "dispatch prepare",
     "finalize-task": "dispatch confirm",
+    "read-handoff": "dispatch transfer",
+    "write-handoff": "dispatch transfer",
 }
 
 
@@ -760,7 +762,9 @@ class DispatchTest(unittest.TestCase):
         def send(request, timeout):
             task_id = request.full_url.rsplit("/", 1)[-1]
             data = json.loads(request.data)
-            if request.full_url.endswith("/queue/control"):
+            if request.full_url.endswith("/transfer"):
+                result = api.api_dispatch_transfer(api.TransferIn(**data), self.request)
+            elif request.full_url.endswith("/queue/control"):
                 result = api.api_dispatch_queue(api.DispatchQueueIn(**data), self.request)
             else:
                 result = api.api_dispatch_request(task_id, api.DispatchIn(**data), self.request)
@@ -2288,6 +2292,95 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                          [(next_question["question_version"], "Какой оттенок?")])
         self.command("seen", "TASK-042", "--event-id", str(events[0]["id"]))
         self.assertEqual(self.command("inbox")["events"], [])
+
+    def test_transfer_handoff(self):
+        session = self.launch()
+        question = self.open_reply_target(session)
+        draft = self.home / "draft.md"
+        draft.write_text("Контекст", encoding="utf-8")
+        self.run_script("--handoff-write", str(draft))
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        disabled = json.loads(self.run_script("--handoff-read", source="new"))
+        self.assertNotIn("transfer", disabled)
+        self.assertIn("Контекст", disabled["body"])
+        self.enable()
+        preview = json.loads(self.run_script("--handoff-read", source="new"))["transfer"]
+        self.assertEqual(preview["items"][0]["task"], "TASK-042")
+        self.assertEqual(self.state()["source_session_id"], "sender")
+        args = ("transfer", "--items", preview["items"][0]["key"], "--confirm", preview["token"])
+        self.command(*args, source="new")
+        with self.assertRaises(HTTPException):
+            self.command(*args, source="new")
+        self.assertEqual(self.state()["session_id"], session)
+        self.assertFalse(self.command("inbox")["events"])
+        self.assertEqual(self.command("inbox", source="new")["events"][0]["question_id"], question["question_id"])
+        question["executor_session_id"] = question.pop("session_id")
+        with self.assertRaises(HTTPException):
+            self.request_run("reply", "Да", request_id="old", **question)
+        self.request_run("reply", "Да", source="new", request_id="new", **question)
+        self.assertEqual(self.command("transfer", source="new")["history"][0]["previous"], ["sender"])
+
+    def test_transfer_board_and_return(self):
+        session = self.launch()
+        original = self.state()
+        self.task("TASK-042", "development")
+        self.command("checked", "TASK-042", "Проверено", source=session)
+        self.codex.turn(session, "first", "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+        body = api.TransferIn(tasks_dir=str(self.tasks), session_id="new")
+        with patch.object(dispatch.dispatch_codex.Codex, "read", return_value={"cwd": str(self.tasks.parent)}):
+            preview = api.api_dispatch_transfer(body, request)
+            body.items = [preview["items"][0]["key"]]
+            body.confirm = preview["token"]
+            api.api_dispatch_transfer(body, request)
+        with self.assertRaises(HTTPException):
+            self.command("return", "TASK-042", "Ещё", "--request-id", "old")
+        with self.assertRaisesRegex(HTTPException, "передано"):
+            self.request_run("confirm", "Принял")
+        self.command("return", "TASK-042", "Ещё", "--request-id", "new", source="new")
+        self.worker.tick()
+        state = self.state()
+        for key in ("run_id", "session_id", "cwd"):
+            self.assertEqual(state[key], original[key])
+        self.assertEqual(state["state"], "running")
+
+    def test_transfer_queue(self):
+        self.enable()
+        self.queue_board("TASK-042")
+        self.command("queue", "start", "Взять", "--mode", "once", "--all", "--request-id", "one")
+        preview = self.command("transfer", source="new")
+        key = preview["items"][0]["key"]
+        self.command("transfer", "--items", key, "--confirm", preview["token"], source="new")
+        self.assertIsNone(self.command("queue", "status")["queue"])
+        self.assertEqual(self.command("queue", "status", source="new")["queue"]["state"], "active")
+        self.tick_queue()
+        self.assertEqual(self.state()["source_session_id"], "new")
+
+    def test_transfer_active_queue_rechecks_members_and_accepts_work(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        before = self.command("transfer", source="new")
+        key = before["items"][0]["key"]
+        self.tick_queue()
+        with self.assertRaises(HTTPException):
+            self.command("transfer", "--items", key, "--confirm", before["token"], source="new")
+        active = self.command("transfer", source="new")
+        self.assertEqual(active["items"][0]["runs"][0]["task"], "TASK-042")
+        self.command("transfer", "--items", key, "--confirm", active["token"], source="new")
+        session, _ = self.queue_handoff("TASK-042", "work.txt")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        self.assertFalse(self.command("inbox")["events"])
+        self.assertIn("ready", [e["kind"] for e in self.command("inbox", source="new")["events"]])
+        self.request_run("confirm", "Проверил", source="new")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+
+    def test_transfer_disabled(self):
+        with self.assertRaises(HTTPException) as error:
+            self.command("transfer")
+        self.assertEqual(error.exception.status_code, 403)
 
     def test_lead_handoff_and_board_reply_stay_with_the_original_chat(self):
         session = self.launch()

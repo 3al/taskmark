@@ -206,6 +206,24 @@ async function openDispatcher() {
   return dialog
 }
 
+test('передача управления требует подтверждения состава и обоих чатов', async () => {
+  const { dashboard } = mockDispatcher()
+  dashboard.projects[0].transfer = { items: [{ key: 'r1', task: 'TASK-007', source: 'old' }], history: [] }
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('button', { name: 'Принять управление' }))
+  fireEvent.change(dialog.getByLabelText('ID нового чата Codex'), { target: { value: 'new' } })
+  fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-007/ }))
+  const preview = { ...dashboard.projects[0].transfer, token: 'token', target: 'new' }
+  fetch.mockResolvedValueOnce(jsonResponse(preview))
+  fireEvent.click(dialog.getByText('Проверить состав'))
+  const confirm = await dialog.findByText('Подтвердить передачу')
+  expect(dialog.getByText(/old → new/)).toBeTruthy()
+  fetch.mockResolvedValueOnce(jsonResponse({ ...preview, transferred: true }))
+  fireEvent.click(confirm)
+  expect(await dialog.findByText('Управление передано')).toBeTruthy()
+  expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['r1'])
+})
+
 test('диспетчер обновляет живую очередь и объединяет поручения одного ведущего', async () => {
   const { dashboard, changed } = mockDispatcher()
   const dialog = await openDispatcher()
