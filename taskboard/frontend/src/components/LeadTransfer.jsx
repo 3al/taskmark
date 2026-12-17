@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api } from '../api'
 import QueueComposition from './QueueComposition'
 
@@ -7,12 +8,43 @@ export function shortId(id) {
 }
 
 function Chat({ label, name, id }) {
+  const hint = useId()
+  const [popup, setPopup] = useState(null)
+  function show(event) {
+    const trigger = event.currentTarget
+    const dialog = trigger.closest('dialog')
+    const bounds = dialog.getBoundingClientRect()
+    const rect = trigger.getBoundingClientRect()
+    setPopup({ dialog, top: rect.bottom - bounds.top + 4 })
+  }
+  useLayoutEffect(() => {
+    if (!popup) return
+    const hide = () => setPopup(null)
+    const escape = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        hide()
+      }
+    }
+    const node = popup.dialog
+    node.addEventListener('keydown', escape, true)
+    node.addEventListener('scroll', hide, true)
+    window.addEventListener('resize', hide)
+    return () => {
+      node.removeEventListener('keydown', escape, true)
+      node.removeEventListener('scroll', hide, true)
+      window.removeEventListener('resize', hide)
+    }
+  }, [popup])
   return <div className="transfer-chat">
     <span>{label}</span>
-    <details>
-      <summary>{name || shortId(id)}</summary>
-      <code>{id}</code>
-    </details>
+    <span className="transfer-address" tabIndex={0} aria-describedby={popup ? hint : undefined}
+          onMouseEnter={show} onFocus={show} onBlur={() => setPopup(null)}
+          onMouseLeave={() => setPopup(null)}>{name || shortId(id)}</span>
+    {popup && createPortal(
+      <code className="transfer-tooltip" id={hint} role="tooltip" style={{ top: popup.top }}>{id}</code>,
+      popup.dialog)}
   </div>
 }
 
@@ -28,7 +60,7 @@ function taskLabel(task, titles) {
   return title && title !== task ? task + ' · ' + title : task
 }
 
-function Item({ item, titles, composition, checked, onChange }) {
+function Item({ item, titles, composition, checked, onChange, expanded, onExpand }) {
   const title = item.queue ? 'Проход №' + item.queue : taskLabel(item.task, titles)
   return <div className="transfer-item">
     {onChange ? <label>
@@ -36,7 +68,7 @@ function Item({ item, titles, composition, checked, onChange }) {
       {title}
     </label> : <strong>{title}</strong>}
     {item.queue && (composition?.id === item.queue
-      ? <QueueComposition composition={composition} />
+      ? <QueueComposition composition={composition} expanded={expanded} onExpand={onExpand} />
       : item.runs.map(run =>
         <div className="transfer-child" key={run.id}>{taskLabel(run.task, titles)}</div>))}
   </div>
@@ -62,6 +94,10 @@ export default function LeadTransfer({ group, onClose }) {
   const [target, setTarget] = useState('')
   const [keys, setKeys] = useState([])
   const [preview, setPreview] = useState(null)
+  const list = useRef(null)
+  const savedScroll = useRef({ body: 0, list: 0 })
+  const [expanded, setExpanded] = useState(false)
+  const [targetError, setTargetError] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const project = group.projects[index]
@@ -82,14 +118,24 @@ export default function LeadTransfer({ group, onClose }) {
     else node.open = true
     return () => node.close?.()
   }, [])
-  useEffect(() => {
-    body.current.scrollTop = 0
-    if (preview || error) body.current.focus()
-  }, [preview, error])
+  useLayoutEffect(() => {
+    body.current.scrollTop = preview ? 0 : savedScroll.current.body
+    list.current.scrollTop = preview ? 0 : savedScroll.current.list
+    if (preview) body.current.focus({ preventScroll: true })
+  }, [preview])
+
+  function clearErrors() {
+    setError('')
+    setTargetError('')
+  }
 
   async function submit() {
+    clearErrors()
+    if (target.trim() === group.id) {
+      setTargetError('Укажите ID другого чата.')
+      return
+    }
     setBusy(true)
-    setError('')
     try {
       const result = await api.transfer({
         tasks_dir: project.tasks_dir, session_id: target.trim(), items: keys,
@@ -101,11 +147,16 @@ export default function LeadTransfer({ group, onClose }) {
                  !result.items.every(matchesSelection)) {
         setError('Состав изменился. Откройте смену ведущего заново.')
       } else {
+        savedScroll.current = { body: body.current.scrollTop, list: list.current.scrollTop }
         setPreview(result)
       }
     } catch (e) {
-      setError(e.message)
-      setPreview(null)
+      if (e.code === 'transfer_target') {
+        setTargetError(e.message)
+        setPreview(null)
+      } else {
+        setError(e.message)
+      }
     } finally {
       setBusy(false)
     }
@@ -122,8 +173,10 @@ export default function LeadTransfer({ group, onClose }) {
       <p>{hint}</p>
       <div className="transfer-box">
         {list.map(item => <Item key={item.key} item={item} titles={titles} composition={project.queue?.composition}
-          checked={keys.includes(item.key)} onChange={event => setKeys(event.target.checked
-            ? [...keys, item.key] : keys.filter(key => key !== item.key))} />)}
+          expanded={expanded} onExpand={setExpanded} checked={keys.includes(item.key)} onChange={event => {
+            setError('')
+            setKeys(event.target.checked ? [...keys, item.key] : keys.filter(key => key !== item.key))
+          }} />)}
       </div>
     </section>
   }
@@ -135,38 +188,56 @@ export default function LeadTransfer({ group, onClose }) {
       <button type="button" disabled={busy} aria-label="Закрыть" onClick={() => onClose(false)}>×</button>
     </header>
     <div className="transfer-body" ref={body} tabIndex={-1}>
-      {error && <p role="alert" className="dispatcher-error">{error}</p>}
       <div className="transfer-row">
         {group.projects.length > 1 && !preview
           ? <select aria-label="Проект" disabled={busy} value={index} onChange={e => {
-              setIndex(Number(e.target.value)); setKeys([]); setTarget(''); setError('')
+              setIndex(Number(e.target.value)); setKeys([]); setTarget(''); setExpanded(false); clearErrors()
             }}>
               {group.projects.map((p, i) => <option key={p.name} value={i}>{p.name}</option>)}
             </select>
           : <strong>{project.name}</strong>}
         <Chat label="Текущий ведущий" name={group.name} id={group.id} />
       </div>
-      {preview ? <>
-        <Chat label="Новый ведущий" name={preview.target_name} id={preview.target} />
-        <section>
-          <h3>Что перейдёт новому ведущему</h3>
-          <div className="transfer-box">
-            {preview.items.map(item => <Item key={item.key} item={item} titles={titles} composition={project.queue?.composition} />)}
+      {preview ? <Chat label="Новый ведущий" name={preview.target_name} id={preview.target} />
+        : <fieldset disabled={busy}>
+          <label htmlFor="transfer-target">ID нового чата</label>
+          <input id="transfer-target" type="text" aria-invalid={!!targetError}
+                 aria-describedby={targetError ? 'transfer-target-error' : 'transfer-hint'} value={target}
+                 onChange={e => { setTarget(e.target.value); clearErrors() }} />
+          <div className="transfer-feedback">
+            {targetError
+              ? <p id="transfer-target-error" role="alert">{targetError}</p>
+              : <TargetHint harness={harness} />}
           </div>
-        </section>
-        <p>Новый ведущий получит открытые вопросы и непрочитанные события. Прежний потеряет управление выбранными поручениями. Исполнители продолжат работу в тех же сессиях.</p>
-      </> : <fieldset disabled={busy}>
-        <label htmlFor="transfer-target">ID нового чата</label>
-        <input id="transfer-target" type="text" aria-describedby="transfer-hint" value={target}
-               onChange={e => setTarget(e.target.value)} />
-        <TargetHint harness={harness} />
-        {section(true, 'Активные проходы', 'Проход передаётся целиком. Новый ведущий получит открытые поручения и будущие задачи по правилам прохода. Принятые задачи останутся в истории.')}
-        {section(false, 'Отдельные поручения', 'Можно выбрать каждое по отдельности.')}
-      </fieldset>}
+        </fieldset>}
+      <div className="transfer-list" ref={list}>
+        {preview ? <>
+          <section>
+            <h3>Что перейдёт новому ведущему</h3>
+            <div className="transfer-box">
+              {preview.items.map(item => <Item key={item.key} item={item} titles={titles}
+                composition={project.queue?.composition} expanded={expanded} onExpand={setExpanded} />)}
+            </div>
+          </section>
+          <p>Новый ведущий получит открытые вопросы и непрочитанные события. Прежний потеряет управление выбранными поручениями. Исполнители продолжат работу в тех же сессиях.</p>
+        </> : <fieldset disabled={busy}>
+          {section(true, 'Активные проходы', 'Проход передаётся целиком. Новый ведущий получит открытые поручения и будущие задачи по правилам прохода. Принятые задачи останутся в истории.')}
+          {section(false, 'Отдельные поручения', 'Можно выбрать каждое по отдельности.')}
+        </fieldset>}
+      </div>
     </div>
     <footer>
-      {!preview && <p>Смена ведущего потребует подтверждения</p>}
-      <button type="button" disabled={busy} onClick={() => preview ? setPreview(null) : onClose(false)}>
+      {error ? <p role="alert" className="transfer-error">{error}</p>
+        : <p>
+          {targetError && <a className="transfer-field-link" href="#transfer-target" onClick={event => {
+            event.preventDefault()
+            document.getElementById('transfer-target').focus()
+          }}>Исправьте ID нового чата</a>}
+          <span className="transfer-reminder">
+            {preview ? 'Проверьте выбор перед сменой ведущего' : 'Смена ведущего потребует подтверждения'}
+          </span>
+        </p>}
+      <button type="button" disabled={busy} onClick={() => { clearErrors(); if (preview) setPreview(null); else onClose(false) }}>
         {preview ? 'Назад' : 'Отмена'}
       </button>
       <button type="button" disabled={busy || !target.trim() || !keys.length} onClick={submit}>

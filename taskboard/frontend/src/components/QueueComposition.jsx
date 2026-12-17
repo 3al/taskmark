@@ -2,7 +2,7 @@ import './QueueComposition.css'
 
 // Сводка и строки берутся из одного снимка обзора. Для живой очереди
 // длина списка на экране не задаёт размер всего прохода.
-export default function QueueComposition({ composition }) {
+export default function QueueComposition({ composition, expanded, onExpand }) {
   const { counts, members, all_tasks, max_tasks, started } = composition
   return <div className="queue-composition">
     <div className="queue-composition-stats">
@@ -19,7 +19,7 @@ export default function QueueComposition({ composition }) {
       {max_tasks != null && <span>Лимит запусков: {max_tasks}</span>}
     </div>
     {!counts.open && <p>Сейчас нет открытых поручений</p>}
-    <details>
+    <details open={expanded} onToggle={event => onExpand?.(event.currentTarget.open)}>
       <summary>Состав прохода{all_tasks && ' на данный момент'}</summary>
       {members.length ? <ul>
         {members.map(task => <li key={task.id}>

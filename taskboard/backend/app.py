@@ -1177,22 +1177,27 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
     target = body.session_id.strip()
     target_name = None
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
-        raise HTTPException(400, "Укажите ID нового чата.")
+        raise HTTPException(400, {"code": "transfer_target", "message": "Укажите ID нового чата."})
     if request.headers.get("X-Taskmark-Dispatch") == "board":
         if not dispatch.enabled(tasks_dir):
             raise HTTPException(403, "Автономный режим выключен.")
         try:
             thread = dispatch.dispatch_codex.Codex().read(target, include_turns=False)
-        except (dispatch.dispatch_codex.Rejected, dispatch.dispatch_codex.Unavailable) as exc:
-            raise HTTPException(409, "Не удалось открыть новый чат. Проверьте ID и доступность Codex.") from exc
+        except dispatch.dispatch_codex.Rejected as exc:
+            raise HTTPException(409, {"code": "transfer_target", "message": "Чат не найден. Проверьте ID."}) from exc
+        except dispatch.dispatch_codex.Unavailable as exc:
+            raise HTTPException(503, "Codex недоступен. Проверьте подключение и повторите попытку.") from exc
         target_name = thread.get("name")
         cwd = thread.get("cwd")
         if not cwd or not Path(cwd).resolve().is_relative_to(tasks_dir.parent):
-            raise HTTPException(409, "Откройте новый чат в папке выбранного проекта.")
+            raise HTTPException(409, {"code": "transfer_target",
+                                      "message": "Укажите ID чата в папке выбранного проекта."})
     try:
         with dispatch._delivery_lock:
             result = dispatch_transfer.transfer(tasks_dir, target, body.items, body.confirm,
                                                 outgoing=body.operation == "outgoing")
+    except dispatch_transfer.InvalidTarget as exc:
+        raise HTTPException(exc.status, {"code": "transfer_target", "message": str(exc)}) from exc
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     if target_name:

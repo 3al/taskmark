@@ -2323,6 +2323,23 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.request_run("reply", "Да", source="new", request_id="new", **question)
         self.assertEqual(self.command("transfer", source="new")["history"][0]["previous"], ["sender"])
 
+    def test_transfer_target_errors(self):
+        self.enable()
+        request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+        body = api.TransferIn(tasks_dir=str(self.tasks), session_id="bad id")
+        with self.assertRaises(HTTPException) as error:
+            api.api_dispatch_transfer(body, request)
+        self.assertEqual(error.exception.detail["code"], "transfer_target")
+        body.session_id = "another"
+        with patch.object(dispatch.dispatch_codex.Codex, "read", return_value={"cwd": str(self.second.parent)}):
+            with self.assertRaises(HTTPException) as error:
+                api.api_dispatch_transfer(body, request)
+        self.assertEqual(error.exception.detail["code"], "transfer_target")
+        with patch.object(dispatch.dispatch_codex.Codex, "read", side_effect=dispatch.dispatch_codex.Unavailable()):
+            with self.assertRaises(HTTPException) as error:
+                api.api_dispatch_transfer(body, request)
+        self.assertIsInstance(error.exception.detail, str)
+
     def test_transfer_board_and_return(self):
         session = self.launch()
         original = self.state()
