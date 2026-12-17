@@ -303,7 +303,17 @@ def _renumber_rules(rules_text: str, target_text: str) -> str:
     )
 
 
-def render_rules(cfg: dict) -> str:
+_START_ROUTE_RULES = {
+    "claude": "- **Claude Code.** Перед правками и переводом карточки выполни "
+              "`py tasks/set_status.py dispatch start TASK-NNN --harness claude`.",
+    "opencode": "- **OpenCode.** Перед правками и переводом карточки выполни "
+                "`py tasks/set_status.py dispatch start TASK-NNN --harness opencode`.",
+    "codex": "- **Codex.** Перед запуском проверь поле `start_route` в ответе "
+             "`py tasks/set_status.py --list` и следуй его указанию.",
+}
+
+
+def render_rules(cfg: dict, name: str = "AGENTS.md") -> str:
     """Секция правил под жизненный цикл конкретного проекта.
 
     Жёстко вписанный «backlog → development → review → testing → completed»
@@ -319,12 +329,20 @@ def render_rules(cfg: dict) -> str:
     if offramps:
         line += "  (+ вне маршрута: " + ", ".join(s["key"] for s in offramps) + ")"
 
-    # Про выключенную возможность в правилах не пишем: иначе агент читает
-    # инструкцию к тому, чего в проекте нет
+    active = cfg.get("harnesses")
+    if name == "CLAUDE.md":
+        rule_harnesses = ("claude",)
+    else:
+        rule_harnesses = tuple(h for h in ("opencode", "codex")
+                               if not isinstance(active, dict) or active.get(h))
+    features = _enabled_features(cfg)
+    if "codex" not in rule_harnesses:
+        features.discard("autonomy_enabled")
     template = (AGENTIC_TEMPLATES / "rules_section.md").read_text(encoding="utf-8")
-    template = strip_optional_blocks(template, _enabled_features(cfg))
+    template = strip_optional_blocks(template, features)
 
     return template.format(
+        start_route_rules="\n".join(_START_ROUTE_RULES[h] for h in rule_harnesses),
         pipeline_line=line,
         statuses_line=" | ".join(s["key"] for s in statuses),
         sections_line=", ".join(s["section"] for s in statuses),
@@ -353,7 +371,7 @@ def sync_rules(project_root: Path, cfg: dict, names: list[str] | None = None) ->
         span = _rules_span(content)
         if not span:
             continue
-        section = _renumber_rules(render_rules(cfg), content[:span[0]])
+        section = _renumber_rules(render_rules(cfg, name), content[:span[0]])
         current = content[span[2]:span[3]]
         # Сравниваем текст секции, а не файл: иначе файл, развёрнутый до
         # маркеров, переписывался бы ради одних маркеров — молча, без повода
@@ -472,8 +490,6 @@ def _append_rules(project_root: Path, names: list[str], cfg: dict) -> tuple[list
 
     Вернуть (дописано, уже_было).
     """
-    rules_text = render_rules(cfg)
-
     appended: list[str] = []
     present: list[str] = []
     for name in names:
@@ -485,7 +501,7 @@ def _append_rules(project_root: Path, names: list[str], cfg: dict) -> tuple[list
         if _rules_span(content):
             present.append(name)  # существующую секцию обновляет sync_rules
             continue
-        section = _renumber_rules(rules_text, content)
+        section = _renumber_rules(render_rules(cfg, name), content)
         target.write_text(_put_rules(content, section), encoding="utf-8")
         _remember(project_root, "rules", name, _current_text("rules", target) or "", cfg)
         appended.append(name)
@@ -1652,7 +1668,7 @@ def _rules_targets(project_root: Path, cfg: dict) -> list[tuple[str, Path, str]]
         content = target.read_text(encoding="utf-8-sig")
         bounds = _rules_bounds(content)
         if bounds:
-            out.append((name, target, _renumber_rules(render_rules(cfg), content[:bounds[0]])))
+            out.append((name, target, _renumber_rules(render_rules(cfg, name), content[:bounds[0]])))
     return out
 
 
