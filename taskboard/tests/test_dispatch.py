@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, ExitStack, redirect_stdout
+from contextlib import closing, ExitStack, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
 import os
@@ -756,7 +756,7 @@ class DispatchTest(unittest.TestCase):
     def command(self, *args, source="sender"):
         return json.loads(self.run_script("dispatch", *args, source=source))
 
-    def run_script(self, *args, source="sender"):
+    def run_script(self, *args, source="sender", expected_exit=0):
         stdout = StringIO()
 
         def send(request, timeout):
@@ -780,8 +780,46 @@ class DispatchTest(unittest.TestCase):
             try:
                 runpy.run_path(str(STATUS_SCRIPT), run_name="__main__")
             except SystemExit as result:
-                self.assertEqual(result.code, 0)
+                self.assertEqual(result.code, expected_exit)
         return stdout.getvalue()
+
+    def test_command_refuses_unsupported_harnesses_before_start(self):
+        self.enable()
+        self.queue_board("TASK-042")
+        card = self.tasks / "TASK-042-fixture.md"
+        board = self.tasks / "board.md"
+        root = self.tasks.parent
+        before = (card.read_bytes(), board.read_bytes(), self.git("status", "--porcelain", cwd=root))
+        worktrees = self.git("worktree", "list", "--porcelain", cwd=root)
+        self.assertIsNone(self.state())
+
+        for harness, name in (("claude", "Claude Code"), ("opencode", "OpenCode")):
+            for options in ((), ("--local",)):
+                with self.subTest(harness=harness, options=options):
+                    stderr = StringIO()
+                    with redirect_stderr(stderr):
+                        output = self.run_script("dispatch", "start", "TASK-042", "--harness",
+                                                 harness, *options, expected_exit=1)
+                    self.assertEqual(output, "")
+                    self.assertIn(name, stderr.getvalue())
+                    self.assertIn("Откройте Codex", stderr.getvalue())
+                    self.assertIn("выключите автономный режим и повторите поручение", stderr.getvalue())
+                    self.assertEqual(
+                        (card.read_bytes(), board.read_bytes(), self.git("status", "--porcelain", cwd=root)),
+                        before,
+                    )
+                    self.assertIsNone(self.state())
+                    self.assertIsNone(self.request_run("status")["workspace"])
+                    self.assertEqual(self.git("worktree", "list", "--porcelain", cwd=root), worktrees)
+
+    def test_command_allows_unsupported_harnesses_when_autonomy_is_off(self):
+        config.save_project_config(self.tasks, {"autonomy_enabled": False})
+        for harness in ("claude", "opencode"):
+            with self.subTest(harness=harness):
+                self.assertEqual(self.command("start", "TASK-042", "--harness", harness),
+                                 {"route": "local"})
+        self.assertIsNone(self.state())
+        self.assertIsNone(self.request_run("status")["workspace"])
 
     def test_agent_notes_distinguish_dispatch_roles_for_same_model(self):
         executor = self.launch()

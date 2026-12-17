@@ -3717,15 +3717,27 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--event-id", type=int, help="прочитанное событие ведущего чата")
     parser.add_argument("--executor-session-id", default="", help="сессия исполнителя, которой адресован ответ")
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
+    parser.add_argument("--harness", choices=("codex", "claude", "opencode"),
+                        help="среда, из которой запрошен запуск задачи")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
     parser.add_argument("--constraints", default="", help="границы работы исполнителя")
     parser.add_argument("--only-task", default="", help="номер задачи, согласованной для запуска")
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     args = parser.parse_args(argv)
     tasks_dir = args.tasks_dir.resolve()
-    session = _dispatch_session()
     project = _stored_project_config(tasks_dir)
-    standalone = args.operation == "start" and project.get("autonomy_enabled") is not True
+    autonomy = project.get("autonomy_enabled") is True
+    unsupported = {"claude": "Claude Code", "opencode": "OpenCode"}
+    if args.operation == "start" and args.harness in unsupported:
+        if autonomy:
+            print(f"[ERROR] Автономный запуск из {unsupported[args.harness]} пока недоступен. "
+                  "Откройте Codex или выключите автономный режим и повторите поручение.",
+                  file=sys.stderr)
+            return 1
+        print(json.dumps({"route": "local"}))
+        return 0
+    session = _dispatch_session()
+    standalone = args.operation == "start" and not autonomy
     if standalone and not session:
         print(json.dumps({"route": "local"}))
         return 0
