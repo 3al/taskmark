@@ -231,13 +231,20 @@ function ChangeLead({ group, onSelect }) {
 
 function groupByLead(projects) {
   const groups = new Map()
+  function getGroup(project, id) {
+    const key = id ? `chat:${id}` : `project:${project.name}`
+    if (!groups.has(key)) groups.set(key, { key, id, project: project.name, queues: [],
+      assignments: [], executors: new Set(), active: new Map(), review: 0 })
+    return groups.get(key)
+  }
   for (const project of projects) {
+    for (const item of project.transfer?.items || []) {
+      if (item.queue) getGroup(project, item.source).queues.push({ project, id: item.queue })
+    }
     for (const run of project.runs) {
       const lead = run.participants.find(participant => participant.role === 'lead')
-      const key = lead?.session_id ? `chat:${lead.session_id}` : `project:${project.name}`
-      if (!groups.has(key)) groups.set(key, { key, id: lead?.session_id, project: project.name, name: lead?.name || lead?.chat_name,
-        assignments: [], executors: new Set(), active: new Map(), review: 0 })
-      const group = groups.get(key)
+      const group = getGroup(project, lead?.session_id)
+      group.name ||= lead?.name || lead?.chat_name
       group.assignments.push({ project: project.name, run })
       const review = (run.display_state || run.state) === 'ready'
       if (review) group.review += 1
@@ -250,6 +257,18 @@ function groupByLead(projects) {
     }
   }
   return [...groups.values()]
+}
+
+function LeadQueue({ project, id }) {
+  const { composition, state, candidate } = project.queue
+  const progress = composition?.id !== id ? '' : composition.all_tasks
+    ? ` · запусков: ${composition.started}`
+    : ` · ${composition.counts.accepted} из ${composition.members.length} принято`
+  const status = state === 'confirming' ? `Ожидает подтверждения ${candidate || ''}`
+    : state === 'paused' ? 'Приостановлен' : 'Активен'
+  return <span className="dispatcher-leader-activity">
+    {project.name} · Проход №{id}{progress} · {status}
+  </span>
 }
 
 function LeadGroup({ group, selected, onSelect, transfer, onTransfer }) {
@@ -272,6 +291,9 @@ function LeadGroup({ group, selected, onSelect, transfer, onTransfer }) {
           <span className="dispatcher-leader-count">
             {countText(group.executors.size, 'исполнитель', 'исполнителя', 'исполнителей')}
           </span>
+          {group.queues.map(({ project, id }) => (
+            <LeadQueue key={id} project={project} id={id} />
+          ))}
           {activity.length > 0 && <span className="dispatcher-leader-activity">
             {activity.map((label, index) => <span key={label}>{index > 0 && ' · '}<span>{label}</span></span>)}
           </span>}
@@ -660,7 +682,6 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   const projects = data?.projects || []
   const groups = grouping === 'leads' ? groupByLead(projects) : []
   const transfers = transferGroups(projects)
-  const others = [...transfers.values()].filter(t => !groups.some(g => g.id === t.id))
   function openTransfer(group) {
     setTransferred(false)
     setTransfer(group)
@@ -739,13 +760,6 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                       <LeadGroup key={group.key} group={group} selected={selected?.run.run_id} onSelect={setSelection}
                                  transfer={transfers.get(group.id)} onTransfer={openTransfer} />
                     ))}
-                    {grouping === 'leads' && others.length > 0 && <details className="transfer-others">
-                      <summary>Другие передачи</summary>
-                      {others.map(group => <div key={group.id}>
-                        <span>{group.name || shortId(group.id)}</span>
-                        <ChangeLead group={group} onSelect={openTransfer} />
-                      </div>)}
-                    </details>}
                     {projects.map(project => (
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>

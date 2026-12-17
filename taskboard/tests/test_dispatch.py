@@ -2414,6 +2414,47 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("seen", "TASK-042", "--event-id", str(events[0]["id"]))
         self.assertEqual(self.command("inbox")["events"], [])
 
+    def test_transfer_excludes_old_cards_without_events(self):
+        self.enable()
+        config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing",
+                                                              "ready_for_release", "done"]})
+        with dispatch.store.connection() as db:
+            for i, stage in enumerate(["ready_for_release"] * 11 + ["cancelled"] * 4 + ["done"]):
+                task = f"TASK-{300+i}"
+                self.task(task, stage)
+                db.execute("""INSERT INTO dispatch_runs
+                    (tasks_dir, task_id, cwd, harness, request, state, source_session_id)
+                    VALUES (?, ?, ?, 'codex', '{}', 'ready', ?)""",
+                           (str(self.tasks), task, str(self.tasks.parent), f"old-{i % 9}"))
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        self.assertEqual(project["runs"], [])
+        self.assertEqual(project["transfer"]["items"], [])
+        self.assertEqual(self.command("transfer", source="new")["items"], [])
+        draft = self.home / "draft.md"
+        draft.write_text("Контекст", encoding="utf-8")
+        self.run_script("--handoff-write", str(draft))
+        handoff = json.loads(self.run_script("--handoff-read", source="new"))
+        self.assertFalse(handoff.get("transfer", {}).get("items"))
+
+    def test_transfer_rechecks_cards_before_confirmation(self):
+        self.launch()
+        self.task("TASK-041", "testing")
+        with dispatch.store.connection() as db:
+            db.execute("""INSERT INTO dispatch_runs
+                (tasks_dir, task_id, cwd, harness, request, state, source_session_id)
+                VALUES (?, 'TASK-041', ?, 'codex', '{}', 'ready', 'sender')""",
+                       (str(self.tasks), str(self.tasks.parent)))
+        preview = self.command("transfer", source="new")
+        keys = [item["key"] for item in preview["items"]]
+        self.assertEqual(len(keys), 2)
+        self.task("TASK-042", "done")
+        with self.assertRaises(HTTPException):
+            self.command("transfer", "--items", ",".join(keys), "--confirm", preview["token"], source="new")
+        self.assertEqual(self.state()["source_session_id"], "sender")
+        remaining = self.command("transfer", source="new")
+        self.assertEqual(remaining["history"], [])
+        self.assertEqual([item["task"] for item in remaining["items"]], ["TASK-041"])
+
     def test_transfer_handoff(self):
         session = self.launch()
         question = self.open_reply_target(session)

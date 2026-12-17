@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import sqlite3
 
-from backend import dispatch
+from backend import config, dispatch
+from backend.statuses import load_pipeline
+from backend.task_parser import parse_task
 
 
 class InvalidTarget(dispatch.DispatchError):
@@ -13,6 +15,8 @@ class InvalidTarget(dispatch.DispatchError):
 
 
 def _items(db, path):
+    tasks_dir = Path(path)
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
     groups = {}
     for queue in db.execute("""
         SELECT id, source_session_id, current_run FROM dispatch_queues
@@ -22,16 +26,19 @@ def _items(db, path):
         groups[key] = dict(key=key, queue=queue["id"], source=queue["source_session_id"],
                            current=queue["current_run"], runs=[])
     for run in db.execute("""
-        SELECT id, task_id, source_session_id, queue_id FROM dispatch_runs r
+        SELECT id, task_id, source_session_id, queue_id, state FROM dispatch_runs r
         WHERE tasks_dir = ? AND kind = 'development' AND source_session_id IS NOT NULL
           AND state NOT IN ('closed', 'paused') AND source_session_id IS NOT session_id
           AND id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ?
-                     AND kind IN ('development', 'local') GROUP BY task_id)
+                     AND kind <> 'discard' AND resolution IS NOT 'queue_invalidated' GROUP BY task_id)
           AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = r.id AND kind IN ('accepted', 'completed'))
           AND NOT EXISTS (SELECT 1 FROM dispatch_workspaces w WHERE w.tasks_dir = r.tasks_dir
                           AND w.task_id = r.task_id AND w.phase IN ('confirmed', 'cleaning'))
         ORDER BY id
     """, (path, path)):
+        card = parse_task(tasks_dir, run["task_id"])
+        if not card or not dispatch.assignment_open(pipeline, card["meta"].get("status", ""), run["state"]):
+            continue
         key = f"q{run['queue_id']}"
         if key not in groups:
             key = f"r{run['id']}"

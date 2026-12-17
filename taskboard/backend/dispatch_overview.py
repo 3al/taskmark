@@ -10,7 +10,7 @@ from pathlib import Path
 from backend import config, dispatch, registry
 from backend.board_parser import parse_board
 from backend.stall import annotate_stall, stall_of
-from backend.statuses import is_terminal, load_pipeline
+from backend.statuses import load_pipeline
 from backend.task_parser import parse_task
 
 
@@ -110,7 +110,7 @@ def _composition(tasks_dir, pipeline, current, tasks):
         stall = entry or stall_of(meta)
         if run and run["id"] in current["accepted"]:
             state, detail = "accepted", "Принята"
-        elif run and run["state"] not in {"closed", "paused"} and not is_terminal(pipeline, status):
+        elif run and run["state"] not in {"closed", "paused"} and task and dispatch.assignment_open(pipeline, status, run["state"]):
             state = "open"
             detail = {"ready": "На проверке", "failed": "Ошибка запуска", "queued": "Запуск в очереди",
                       "starting": "Запускается", "idle": "Остановлена"}.get(run["state"], "В работе")
@@ -153,6 +153,7 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
     return {"composition": _composition(tasks_dir, pipeline, current, tasks) if current else None,
             "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
             "state": state, "mode": current["mode"] if current else None,
+            "candidate": current["candidate"] if state == "confirming" else None,
             "detail": current["detail"] if current else None}
 
 
@@ -323,7 +324,7 @@ def overview() -> dict:
                 continue
             titles[run["task_id"]] = task["meta"].get("title") or run["task_id"]
             stage = task["meta"].get("status", "")
-            if is_terminal(pipeline, stage) or (run["state"] == "ready" and stage != dispatch._review_status(pipeline)):
+            if not dispatch.assignment_open(pipeline, stage, run["state"]):
                 continue
             lead = _participant("lead", run["source_session_id"], observations, cutoff)
             executor = _participant("executor", run["session_id"], observations, cutoff)
