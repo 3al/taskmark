@@ -756,7 +756,8 @@ class DispatchTest(unittest.TestCase):
     def command(self, *args, source="sender"):
         return json.loads(self.run_script("dispatch", *args, source=source))
 
-    def run_script(self, *args, source="sender", expected_exit=0):
+    def run_script(self, *args, source="sender", expected_exit=0, environment=None,
+                   script=STATUS_SCRIPT):
         stdout = StringIO()
 
         def send(request, timeout):
@@ -773,12 +774,15 @@ class DispatchTest(unittest.TestCase):
         with ExitStack() as context:
             context.enter_context(redirect_stdout(stdout))
             context.enter_context(patch.object(sys, "argv",
-                [str(STATUS_SCRIPT), *args, "--tasks-dir", str(self.tasks)]))
+                [str(script), *args, "--tasks-dir", str(self.tasks)]))
             context.enter_context(patch.object(Path, "home", return_value=self.home))
-            context.enter_context(patch.dict(os.environ, {"CODEX_SESSION_ID": "", "CODEX_THREAD_ID": source}))
+            context.enter_context(patch.dict(os.environ, {
+                "CODEX_SESSION_ID": "", "CODEX_THREAD_ID": source, "CLAUDECODE": "",
+                "CLAUDE_CODE_SESSION_ID": "", "OPENCODE_SESSION_ID": "", **(environment or {}),
+            }))
             context.enter_context(patch("urllib.request.urlopen", send))
             try:
-                runpy.run_path(str(STATUS_SCRIPT), run_name="__main__")
+                runpy.run_path(str(script), run_name="__main__")
             except SystemExit as result:
                 self.assertEqual(result.code, expected_exit)
         return stdout.getvalue()
@@ -820,6 +824,80 @@ class DispatchTest(unittest.TestCase):
                                  {"route": "local"})
         self.assertIsNone(self.state())
         self.assertIsNone(self.request_run("status")["workspace"])
+
+    def test_enabling_autonomy_in_an_open_session_blocks_direct_start(self):
+        config.save_project_config(self.tasks, {"autonomy_enabled": False})
+        api.api_scaffold(api.ScaffoldIn(harnesses={"claude": True, "opencode": True},
+                                        parts=["skills", "rules", "status_script"]))
+        script = self.tasks / "set_status.py"
+        card = self.task("TASK-042", "backlog", "type: discussion\n")
+        self.queue_board()
+        board = self.tasks / "board.md"
+        board.write_text(
+            "## Backlog\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n\n"
+            + board.read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        root = self.tasks.parent
+        worktrees = self.git("worktree", "list", "--porcelain", cwd=root)
+        before = (card.read_bytes(), board.read_bytes())
+        environments = (
+            ({"CLAUDECODE": "1"}, "Claude Code"),
+            ({"OPENCODE_SESSION_ID": "ses-42"}, "OpenCode"),
+            ({}, "этой среды"),
+        )
+        for environment, name in environments:
+            with self.subTest(name=name, autonomy=False):
+                reply = json.loads(self.run_script("--list", source="", environment=environment,
+                                                   script=script))
+                self.assertEqual(reply["start_route"]["route"], "local")
+
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(parts=["skills", "rules", "status_script"]))
+        for environment, name in environments:
+            with self.subTest(name=name, autonomy=True):
+                stderr = StringIO()
+                with redirect_stderr(stderr):
+                    self.run_script("TASK-042", "development", "--via", "start-task",
+                                    "--agent", "Codex", "--size", "M", source="",
+                                    environment=environment, expected_exit=1, script=script)
+                    self.run_script("dispatch", "start", "TASK-042", source="",
+                                    environment=environment, expected_exit=1, script=script)
+                self.assertIn(name, stderr.getvalue())
+                self.assertIn("Откройте Codex", stderr.getvalue())
+                for args in (("--list",), ("--targets", "TASK-042")):
+                    reply = json.loads(self.run_script(*args, source="", environment=environment,
+                                                       script=script))
+                    self.assertEqual(reply["start_route"]["route"], "blocked")
+                    self.assertIn(name, reply["start_route"]["guidance"])
+                self.assertEqual((card.read_bytes(), board.read_bytes()), before)
+                self.assertIsNone(self.state())
+                self.assertIsNone(self.request_run("status")["workspace"])
+                self.assertEqual(self.git("worktree", "list", "--porcelain", cwd=root), worktrees)
+
+    def test_transition_uses_configured_start_and_refuses_inherited_codex_context(self):
+        cfg = config.load_project_config(self.tasks)
+        config.save_project_config(self.tasks, {
+            "autonomy_enabled": True, "actions": {**cfg["actions"], "start": "testing"},
+        })
+        self.queue_board("TASK-042")
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            self.run_script("TASK-042", "testing", "--via", "start-task",
+                            environment={"CLAUDECODE": "1"}, expected_exit=1)
+        self.assertIn("Claude Code", stderr.getvalue())
+        self.assertEqual(self.task_status("TASK-042"), "todo")
+
+    def test_direct_command_preserves_manual_returns_and_disabled_mode(self):
+        self.enable()
+        self.queue_board("TASK-042", "TASK-041")
+        self.run_script("TASK-042", "development", "--manual", "ручной перевод", source="")
+        self.run_script("TASK-042", "testing", "--via", "handoff-task", source="")
+        self.run_script("TASK-042", "development", "--via", "fix-task", source="")
+        self.assertEqual(self.task_status("TASK-042"), "development")
+        config.save_project_config(self.tasks, {"autonomy_enabled": False})
+        self.run_script("TASK-041", "development", "--via", "start-task", source="",
+                        environment={"OPENCODE_SESSION_ID": "ses-41"})
+        self.assertEqual(self.task_status("TASK-041"), "development")
 
     def test_agent_notes_distinguish_dispatch_roles_for_same_model(self):
         executor = self.launch()
@@ -914,7 +992,9 @@ class DispatchTest(unittest.TestCase):
                     "board", "skills", "rules", "commands",
                 ]))
                 rules_text = (root / rules).read_text(encoding="utf-8")
-                self.assertNotIn("dispatch ", rules_text)
+                self.assertNotIn("dispatch queue", rules_text)
+                if harness != "codex":
+                    self.assertIn(f"dispatch start TASK-NNN --harness {harness}", rules_text)
                 self.assertNotIn("выделенной рабочей копии", rules_text)
                 self.assertIn("Состояние обычной задачи", rules_text)
                 self.assertIn("integration_branch", rules_text)
@@ -942,7 +1022,7 @@ class DispatchTest(unittest.TestCase):
         root = self.tasks.parent
         rules = ("AGENTS.md", "CLAUDE.md")
         skills = tuple(f"{prefix}{skill}" for prefix in ("", "codex/") for skill in DISPATCH_SKILLS)
-        expected = {("rules", name) for name in rules} | {("skills", name) for name in skills}
+        expected = {("rules", "AGENTS.md")} | {("skills", name) for name in skills}
 
         def banner():
             return {(item["part"], item["name"]) for item in api.api_agentic_stale()["items"]
@@ -956,7 +1036,8 @@ class DispatchTest(unittest.TestCase):
 
         self.assertEqual(banner(), set())
         initial = task_instructions()
-        self.assertTrue(all("<!-- autonomy -->" in text for text in initial))
+        self.assertTrue(all("<!-- autonomy -->" in text for text in (initial[0], *initial[2:])))
+        self.assertNotIn("<!-- autonomy -->", initial[1])
         self.assertFalse(any("<!-- release -->" in text for text in initial))
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
@@ -969,7 +1050,9 @@ class DispatchTest(unittest.TestCase):
                 self.assertEqual(task_instructions(), before)
                 for part, name in sorted(expected):
                     api.api_agentic_resolve(api.ResolveIn(part=part, name=name, action="template"))
-                for text in task_instructions():
+                updated = task_instructions()
+                self.assertEqual(updated[1], initial[1])
+                for text in (updated[0], *updated[2:]):
                     self.assertEqual("<!-- autonomy -->" in text, enabled)
                 self.assertEqual(banner(), set())
         self.assertEqual(task_instructions(), initial)

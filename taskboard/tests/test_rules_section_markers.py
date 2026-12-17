@@ -66,7 +66,7 @@ class RulesMarkersTestCase(unittest.TestCase):
             "skills": False, "commands": False, "rules": False, "parts": ["rules"]})
 
     def _section(self, before: str = "") -> str:
-        return _renumber_rules(render_rules(self.cfg), before)
+        return _renumber_rules(render_rules(self.cfg, self.path.name), before)
 
     def _legacy_deploy(self, before: str) -> str:
         """Файл, развёрнутый версией без маркеров: секция дописана в конец, слепок — она сама."""

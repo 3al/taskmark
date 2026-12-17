@@ -78,15 +78,24 @@ class EnvironmentPartsTest(unittest.TestCase):
             self.assertIn(instruction, rules)
 
     def test_deployed_rules_check_start_in_claude_and_opencode(self) -> None:
-        self.cfg["autonomy_enabled"] = True
-        self._deploy(BOTH)
-
-        for file, harness in (("CLAUDE.md", "claude"), ("AGENTS.md", "opencode")):
-            with self.subTest(file=file):
-                rules = (self.root / file).read_text(encoding="utf-8")
-                self.assertIn(f"dispatch start TASK-NNN --harness {harness}", rules)
-                self.assertIn("до правок и перевода статуса", rules)
-                self.assertIn("текст отказа", rules)
+        for enabled in (False, True):
+            with self.subTest(autonomy=enabled):
+                self.root = Path(self._tmp.name) / str(enabled)
+                self.tasks_dir = self.root / "tasks"
+                self.cfg["autonomy_enabled"] = enabled
+                self._deploy({**BOTH, "codex": True})
+                claude_rules = (self.root / "CLAUDE.md").read_text(encoding="utf-8")
+                agents_rules = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+                self.assertIn("dispatch start TASK-NNN --harness claude", claude_rules)
+                self.assertNotIn("--harness opencode", claude_rules)
+                self.assertIn("dispatch start TASK-NNN --harness opencode", agents_rules)
+                self.assertNotIn("--harness claude", agents_rules)
+                self.assertNotIn("dispatch queue", claude_rules)
+                self.assertEqual("dispatch queue" in agents_rules, enabled)
+                for directory in (".claude", ".codex"):
+                    skill = self.root / directory / "skills/start-task/SKILL.md"
+                    start = skill.read_text(encoding="utf-8").split("## Шаг 1.", 1)[0]
+                    self.assertIn("start_route", start)
 
     # --- Выбор сред спрашивается, а не угадывается ---
 

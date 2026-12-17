@@ -3548,6 +3548,7 @@ def describe(tasks_dir: Path, task_id: str | None = None) -> dict:
                       "offramp": bool(s.get("offramp")),
                       "assignee": bool(s.get("assignee"))} for s in pipeline],
         "actions": actions_of(cfg, pipeline),
+        "start_route": _start_route(Path(tasks_dir), task_id),
         # Чем проект выпускает версии. Пусто — своего механизма нет, скилл
         # выпуска доводит подготовку и останавливается, а не гадает
         "release_script": (cfg.get("release_script") or "").strip(),
@@ -3608,6 +3609,59 @@ def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
 
 def _dispatch_session() -> str:
     return os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+
+
+_UNSUPPORTED_START_HARNESSES = {"claude": "Claude Code", "opencode": "OpenCode"}
+
+
+def _start_harness(requested: str | None) -> str:
+    if requested in _UNSUPPORTED_START_HARNESSES:
+        return requested
+    if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude"
+    if os.environ.get("OPENCODE_SESSION_ID"):
+        return "opencode"
+    return "codex" if _dispatch_session() else ""
+
+
+def _start_route(tasks_dir: Path, task_id: str | None = None,
+                 harness: str | None = None) -> dict:
+    harness = _start_harness(harness)
+    if _stored_project_config(tasks_dir).get("autonomy_enabled") is not True:
+        return {"route": "local", "harness": harness,
+                "guidance": "Начните работу в текущем чате по обычным правилам проекта."}
+    if harness == "codex":
+        task = task_id or "TASK-NNN"
+        return {
+            "route": "codex", "harness": harness,
+            "guidance": f"Для нового поручения сначала вызовите `py tasks/set_status.py dispatch start {task}`. "
+                        "Выданное поручение продолжайте в рабочей папке задачи.",
+        }
+    name = _UNSUPPORTED_START_HARNESSES.get(harness, "этой среды")
+    return {
+        "route": "blocked", "harness": harness,
+        "guidance": f"Автономный запуск из {name} пока недоступен. "
+                    "Откройте Codex или выключите автономный режим и повторите поручение.",
+    }
+
+
+def _start_transition_refusal(tasks_dir: Path, task_id: str, target: str,
+                              manual: str | None) -> str:
+    """Запрет первого агентского входа в работу, включая прямой вызов скрипта."""
+    if _one_line(manual):
+        return ""
+    route = _start_route(tasks_dir, task_id)
+    if route["route"] != "blocked":
+        return ""
+    cfg = load_config(tasks_dir)
+    pipeline = pipeline_of(cfg)
+    if target != actions_of(cfg, pipeline).get("start"):
+        return ""
+    current = current_status(tasks_dir, task_id)
+    if current == target:
+        return ""
+    owner = task_moment_skill(cfg, pipeline, find_task_file(tasks_dir, task_id), current, target)
+    return "" if owner == FIX_SKILL else route["guidance"]
 
 
 def _agent_note_role(tasks_dir: Path, task_id: str) -> str:
@@ -3725,22 +3779,17 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     args = parser.parse_args(argv)
     tasks_dir = args.tasks_dir.resolve()
-    project = _stored_project_config(tasks_dir)
-    autonomy = project.get("autonomy_enabled") is True
-    unsupported = {"claude": "Claude Code", "opencode": "OpenCode"}
-    if args.operation == "start" and args.harness in unsupported:
-        if autonomy:
-            print(f"[ERROR] Автономный запуск из {unsupported[args.harness]} пока недоступен. "
-                  "Откройте Codex или выключите автономный режим и повторите поручение.",
-                  file=sys.stderr)
+    standalone = False
+    if args.operation == "start":
+        route = _start_route(tasks_dir, args.task_id, args.harness)
+        if route["route"] == "blocked":
+            print(f"[ERROR] {route['guidance']}", file=sys.stderr)
             return 1
-        print(json.dumps({"route": "local"}))
-        return 0
+        standalone = route["route"] == "local"
+        if standalone and route["harness"] != "codex":
+            print(json.dumps({"route": "local"}))
+            return 0
     session = _dispatch_session()
-    standalone = args.operation == "start" and not autonomy
-    if standalone and not session:
-        print(json.dumps({"route": "local"}))
-        return 0
     if args.operation == "inbox":
         if args.task_id:
             parser.error("входящие читаются для ведущего чата целиком")
@@ -4171,6 +4220,12 @@ def main() -> None:
             parser.error("нужен TASK-NNN для --targets")
         print(json.dumps(describe(tasks_dir, task_id), ensure_ascii=False, indent=2))
         return
+
+    if args.task_id and args.status:
+        refusal = _start_transition_refusal(tasks_dir, args.task_id, args.status, args.manual)
+        if refusal:
+            print(f"[ERROR] {refusal}", file=sys.stderr)
+            sys.exit(1)
 
     # Подтверждение и списание — факты о задаче, а не этап: идут и сами по себе,
     # и вместе со сменой статуса (погасить долг и двинуть задачу за один вызов)
