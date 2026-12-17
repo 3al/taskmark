@@ -1,0 +1,14 @@
+.queue-composition { margin-top: 8px; overflow-wrap: anywhere; font-size: 13px; }
+.queue-composition-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  color: #c1c6d0;
+  font-variant-numeric: tabular-nums;
+}
+.queue-composition-stats strong { width: 100%; color: var(--ink); font-weight: 500; }
+.queue-composition details { margin-top: 6px; }
+.queue-composition summary { color: var(--blue); cursor: pointer; }
+.queue-composition li { padding: 7px 0; border-top: 1px solid var(--line); }
+.queue-composition li:first-child { margin-top: 6px; }
+.queue-composition li span { color: var(--quiet); font-size: 12px; }

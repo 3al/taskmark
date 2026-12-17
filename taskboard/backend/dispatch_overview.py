@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 
 from backend import config, dispatch, registry
 from backend.board_parser import parse_board
-from backend.stall import annotate_stall
+from backend.stall import annotate_stall, stall_of
 from backend.statuses import is_terminal, load_pipeline
 from backend.task_parser import parse_task
 
@@ -71,14 +72,65 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             ORDER BY accepted_at, work.tasks_dir, work.task_id
         """)]
         queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
-            SELECT tasks_dir, source_session_id, mode, state, detail, candidate,
+            SELECT id, tasks_dir, task_ids, max_tasks, source_session_id, mode, state, detail, candidate,
                    proposal_id, approved, current_run
             FROM dispatch_queues WHERE state <> 'finished'
         """)}
+        for queue in queues.values():
+            queue["history"] = dispatch.Store._queue_history(db, queue["id"])
+            queue["accepted"] = {row[0] for row in db.execute("""
+                SELECT run.id FROM dispatch_runs run JOIN dispatch_events event ON event.run_id = run.id
+                WHERE run.queue_id = ? AND event.kind = 'accepted'
+            """, (queue["id"],))}
         observations = {row["session_id"]: dict(row) for row in db.execute("""
             SELECT session_id, state, model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
     return runs, workspaces, queues, observations
+
+
+def _composition(tasks_dir, pipeline, current, tasks):
+    """Состав прохода для обзора и передачи. Запуск и приёмка учитываются отдельно."""
+    allowed = json.loads(current["task_ids"])
+    history = current["history"]
+    runs = {run["task_id"]: run for run in history}
+    todo = {task["id"]: task for task in tasks}
+    # Вся To Do меняется. Показываем её текущий срез и выданные поручения.
+    scope = set(allowed) if allowed else set(todo) | set(runs)
+    order = dict.fromkeys([*todo, *runs, *allowed])
+    members = []
+    counts = dict(accepted=0, open=0, waiting=0)
+    for task_id in order:
+        if task_id not in scope:
+            continue
+        run = runs.get(task_id)
+        entry = todo.get(task_id, {})
+        task = None if entry and not run else parse_task(tasks_dir, task_id)
+        meta = (task or {}).get("meta", {})
+        status = meta.get("status", "")
+        stall = entry or stall_of(meta)
+        if run and run["id"] in current["accepted"]:
+            state, detail = "accepted", "Принята"
+        elif run and run["state"] not in {"closed", "paused"} and not is_terminal(pipeline, status):
+            state = "open"
+            detail = {"ready": "На проверке", "failed": "Ошибка запуска", "queued": "Запуск в очереди",
+                      "starting": "Запускается", "idle": "Остановлена"}.get(run["state"], "В работе")
+            if run["question_id"]:
+                detail = "Ждёт ответа"
+        elif not entry and (not task or status != pipeline.action("pick")):
+            state, detail = "other", pipeline.label_of(status) if status else "Карточка недоступна"
+        else:
+            state, detail = "waiting", "Ожидает запуска"
+            if current["candidate"] == task_id:
+                detail = "Запуск подтверждён" if current["approved"] else "Ждёт подтверждения"
+        if state == "waiting" and stall.get("paused"):
+            detail = "Пауза · " + stall["paused"]
+        if state == "waiting" and stall.get("blocked_by"):
+            detail = "Ждёт " + ", ".join(stall["blocked_by"])
+        counts[state] = counts.get(state, 0) + 1
+        members.append(dict(id=task_id, title=meta.get("title") or entry.get("title"),
+                            state=state, detail=detail))
+    return dict(id=current["id"], all_tasks=not allowed, max_tasks=current["max_tasks"],
+                started=sum(run["state"] != "queued" for run in history), counts=counts, members=members)
 
 
 def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
@@ -98,7 +150,8 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
     state = current["state"] if current else "idle"
     if state == "active" and current["proposal_id"] and not current["approved"]:
         state = "confirming"
-    return {"tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
+    return {"composition": _composition(tasks_dir, pipeline, current, tasks) if current else None,
+            "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
             "state": state, "mode": current["mode"] if current else None,
             "detail": current["detail"] if current else None}
 
