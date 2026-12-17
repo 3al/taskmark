@@ -2349,6 +2349,40 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertEqual(state[key], original[key])
         self.assertEqual(state["state"], "running")
 
+    def test_transfer_fixed_composition(self):
+        ids = [f"TASK-{i:03}" for i in range(41, 56)]
+        for task_id in ids[2:]:
+            self.task(task_id, extra="blocked_by: TASK-042\n" if task_id == "TASK-043" else "")
+        self.queue_board(*ids)
+        self.start_queue(allowed_task_ids=ids)
+        self.tick_queue()
+        session, _ = self.queue_handoff(ids[0], "first.txt")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+
+        def composition():
+            project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+            return project["queue"]["composition"]
+
+        self.assertEqual(composition()["counts"]["accepted"], 0)
+        self.request_run("confirm", "Проверил", task_id=ids[0])
+        view = composition()
+        self.assertEqual(view["counts"], {"accepted": 1, "open": 1, "waiting": 13})
+        self.assertEqual(view["started"], 2)
+        self.assertEqual({row["id"] for row in view["members"]}, set(ids))
+        self.assertIn("TASK-042", next(row for row in view["members"] if row["id"] == "TASK-043")["detail"])
+        self.assertEqual(self.command("transfer", source="new")["items"][0]["runs"][0]["task"], "TASK-042")
+
+    def test_transfer_live_composition(self):
+        self.queue_board("TASK-041")
+        self.start_queue(all_tasks=True, max_tasks=4)
+        self.tick_queue()
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        view = project["queue"]["composition"]
+        self.assertTrue(view["all_tasks"])
+        self.assertEqual((view["started"], view["max_tasks"]), (1, 4))
+        self.assertNotIn("total", view)
+
     def test_transfer_queue(self):
         self.enable()
         self.queue_board("TASK-042")

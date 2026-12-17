@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import QueueComposition from './QueueComposition'
 
 export function shortId(id) {
   return id.length > 16 ? id.slice(0, 8) + '…' + id.slice(-4) : id
@@ -27,15 +28,17 @@ function taskLabel(task, titles) {
   return title && title !== task ? task + ' · ' + title : task
 }
 
-function Item({ item, titles, checked, onChange }) {
+function Item({ item, titles, composition, checked, onChange }) {
   const title = item.queue ? 'Проход №' + item.queue : taskLabel(item.task, titles)
   return <div className="transfer-item">
     {onChange ? <label>
       <input type="checkbox" checked={checked} onChange={onChange} />
       {title}
     </label> : <strong>{title}</strong>}
-    {item.queue && item.runs.map(run =>
-      <div className="transfer-child" key={run.id}>{taskLabel(run.task, titles)}</div>)}
+    {item.queue && (composition?.id === item.queue
+      ? <QueueComposition composition={composition} />
+      : item.runs.map(run =>
+        <div className="transfer-child" key={run.id}>{taskLabel(run.task, titles)}</div>))}
   </div>
 }
 
@@ -65,6 +68,14 @@ export default function LeadTransfer({ group, onClose }) {
   const { titles, harness } = project.transfer
   const items = project.transfer.items.filter(item => item.source === group.id)
 
+  function matchesSelection(item) {
+    const original = items.find(row => row.key === item.key)
+    if (!original || item.source !== group.id || !keys.includes(item.key)) return false
+    // За время выбора могло стартовать или уйти в историю поручение прохода.
+    return !item.queue || (original.runs.length === item.runs.length &&
+      original.runs.every((run, i) => run.id === item.runs[i].id))
+  }
+
   useLayoutEffect(() => {
     const node = dialog.current
     if (node.showModal) node.showModal()
@@ -87,7 +98,7 @@ export default function LeadTransfer({ group, onClose }) {
       if (result.transferred) {
         onClose(true)
       } else if (result.items.length !== keys.length ||
-                 result.items.some(item => item.source !== group.id || !keys.includes(item.key))) {
+                 !result.items.every(matchesSelection)) {
         setError('Состав изменился. Откройте смену ведущего заново.')
       } else {
         setPreview(result)
@@ -102,12 +113,15 @@ export default function LeadTransfer({ group, onClose }) {
 
   function section(queue, heading, hint) {
     const list = items.filter(item => Boolean(item.queue) === queue)
-    if (!list.length) return null
+    if (!list.length) return queue ? null : <section>
+      <h3>{heading}</h3>
+      <p>У этого ведущего в проекте нет поручений вне прохода.</p>
+    </section>
     return <section>
       <h3>{heading}</h3>
       <p>{hint}</p>
       <div className="transfer-box">
-        {list.map(item => <Item key={item.key} item={item} titles={titles}
+        {list.map(item => <Item key={item.key} item={item} titles={titles} composition={project.queue?.composition}
           checked={keys.includes(item.key)} onChange={event => setKeys(event.target.checked
             ? [...keys, item.key] : keys.filter(key => key !== item.key))} />)}
       </div>
@@ -137,7 +151,7 @@ export default function LeadTransfer({ group, onClose }) {
         <section>
           <h3>Что перейдёт новому ведущему</h3>
           <div className="transfer-box">
-            {preview.items.map(item => <Item key={item.key} item={item} titles={titles} />)}
+            {preview.items.map(item => <Item key={item.key} item={item} titles={titles} composition={project.queue?.composition} />)}
           </div>
         </section>
         <p>Новый ведущий получит открытые вопросы и непрочитанные события. Прежний потеряет управление выбранными поручениями. Исполнители продолжат работу в тех же сессиях.</p>
@@ -146,16 +160,17 @@ export default function LeadTransfer({ group, onClose }) {
         <input id="transfer-target" type="text" aria-describedby="transfer-hint" value={target}
                onChange={e => setTarget(e.target.value)} />
         <TargetHint harness={harness} />
-        {section(true, 'Активные проходы', 'Проход передаётся целиком со всеми открытыми поручениями.')}
+        {section(true, 'Активные проходы', 'Проход передаётся целиком. Новый ведущий получит открытые поручения и будущие задачи по правилам прохода. Принятые задачи останутся в истории.')}
         {section(false, 'Отдельные поручения', 'Можно выбрать каждое по отдельности.')}
       </fieldset>}
     </div>
     <footer>
+      {!preview && <p>Смена ведущего потребует подтверждения</p>}
       <button type="button" disabled={busy} onClick={() => preview ? setPreview(null) : onClose(false)}>
         {preview ? 'Назад' : 'Отмена'}
       </button>
       <button type="button" disabled={busy || !target.trim() || !keys.length} onClick={submit}>
-        {preview ? 'Сменить ведущего' : 'Проверить состав'}
+        {preview ? 'Сменить ведущего' : 'Предпросмотр'}
       </button>
     </footer>
   </dialog>

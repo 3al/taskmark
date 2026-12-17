@@ -230,14 +230,57 @@ test('смена ведущего разделяет проходы и пору�
   fireEvent.click(dialog.getByRole('checkbox', { name: /Проход №13/ }))
   const preview = { items: [items[0]], token: 'token', target: 'new' }
   fetch.mockResolvedValueOnce(jsonResponse(preview))
-  fireEvent.click(dialog.getByText('Проверить состав'))
+  fireEvent.click(dialog.getByText('Предпросмотр'))
   expect(await dialog.findByText('Новый ведущий')).toBeTruthy()
+  expect(JSON.parse(fetch.mock.calls.find(([url]) => url.includes('/dispatch/transfer'))[1].body).confirm).toBe('')
   expect(dialog.getAllByText('План работ')).toHaveLength(1)
   expect(dialog.queryByText(/TASK-009/)).toBeNull()
   fetch.mockResolvedValueOnce(jsonResponse({ ...preview, transferred: true }))
   fireEvent.click(dialog.getByRole('button', { name: 'Сменить ведущего' }))
   expect(await screen.findByText('Управление передано')).toBeTruthy()
   expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13'])
+})
+
+test('полный состав прохода раскрывается без выбора отдельных задач', async () => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  p.transfer = { items: [{ key: 'q13', source: 'lead-1', queue: 13, runs: [{ task: 'TASK-007', id: 7 }] }] }
+  p.queue.composition = {
+    id: 13, all_tasks: false, started: 2, counts: { accepted: 1, open: 1, waiting: 13 },
+    members: Array.from({ length: 15 }, (_, i) => ({
+      id: 'TASK-' + (100 + i), title: 'Проверка', detail: i === 2 ? 'Ждёт TASK-391' : 'Ожидает запуска',
+    })),
+  }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  expect(dialog.getByText(/Смена ведущего потребует подтверждения/)).toBeTruthy()
+  expect(dialog.getByText(/нет поручений вне прохода/)).toBeTruthy()
+  expect(dialog.getByText(/Принято: 1/)).toBeTruthy()
+  expect(dialog.getByText(/Открыто: 1/)).toBeTruthy()
+  expect(dialog.getByText(/Ожидают: 13/)).toBeTruthy()
+  fireEvent.click(dialog.getByText(/Состав прохода/))
+  expect(dialog.getAllByRole('listitem')).toHaveLength(15)
+  expect(dialog.getByText('Ждёт TASK-391')).toBeTruthy()
+  expect(dialog.getAllByRole('checkbox')).toHaveLength(1)
+  expect(dialog.getByRole('checkbox').checked).toBe(false)
+})
+
+test('живая очередь показывает запуски и лимит без итогового количества задач', async () => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  p.transfer = { items: [{ key: 'q13', source: 'lead-1', queue: 13, runs: [] }] }
+  p.queue.composition = { id: 13, all_tasks: true, started: 2, max_tasks: 4, counts: { open: 0 }, members: [] }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  expect(dialog.getByText('Вся живая очередь')).toBeTruthy()
+  expect(dialog.getByText('Запусков: 2')).toBeTruthy()
+  expect(dialog.getByText('Лимит запусков: 4')).toBeTruthy()
+  expect(dialog.getByText('Сейчас нет открытых поручений')).toBeTruthy()
+  expect(dialog.queryByText(/Разрешено задач/)).toBeNull()
 })
 
 test('другие передачи доступны без пустых групп и без подсказки чужой среды', async () => {
@@ -274,10 +317,10 @@ test('смена проекта сбрасывает выбор, самосто�
   fireEvent.change(dialog.getByLabelText('Проект'), { target: { value: '1' } })
   expect(dialog.queryByText(/TASK-007/)).toBeNull()
   fireEvent.change(dialog.getByLabelText('ID нового чата'), { target: { value: 'new' } })
-  expect(dialog.getByText('Проверить состав').disabled).toBe(true)
+  expect(dialog.getByText('Предпросмотр').disabled).toBe(true)
   fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-032/ }))
   fetch.mockResolvedValueOnce(jsonResponse({ items: [{ key: 'r32', source: 'changed' }] }))
-  fireEvent.click(dialog.getByText('Проверить состав'))
+  fireEvent.click(dialog.getByText('Предпросмотр'))
   expect((await dialog.findByRole('alert')).textContent).toContain('Состав изменился')
   const call = fetch.mock.calls.find(([url]) => url.includes('/dispatch/transfer'))
   expect(JSON.parse(call[1].body)).toMatchObject({ tasks_dir: '/second/tasks', items: ['r32'] })

@@ -2,10 +2,10 @@
 .transfer-leader > .transfer-icon { position: absolute; right: 0; top: 9px; }
 .transfer-icon + .dispatcher-leader summary { padding-right: 36px; }
 .dispatcher-drawer .transfer-icon {
-  width: 30px; height: 28px; font-size: 19px; cursor: pointer;
-  border: 1px solid var(--line); background: var(--subtle); border-radius: 6px;
+  width: 30px; height: 28px; color: #95c7e5; cursor: pointer;
+  background: transparent; border: 0;
 }
-.dispatcher-drawer .transfer-icon:hover { border-color: var(--blue); }
+.dispatcher-drawer .transfer-icon:is(:hover, :focus-visible) { color: #d0eeff; }
 .transfer-others, .transfer-history { margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
 .transfer-others summary, .transfer-history summary, .transfer-chat summary { color: var(--blue); cursor: pointer; }
 .transfer-others > div, .transfer-row, .transfer-dialog header, .transfer-dialog footer, .transfer-chat {
@@ -25,7 +25,11 @@
 .transfer-dialog header { border-bottom: 1px solid var(--line); }
 .transfer-dialog h2 { font-size: 18px; font-weight: 600; }
 .transfer-dialog header button { font-size: 21px; padding: 0 5px; }
-.transfer-dialog footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.transfer-dialog footer { justify-content: flex-end; flex-wrap: wrap; border-top: 1px solid var(--line); }
+.transfer-dialog footer p { flex: 1 1 170px; color: #c1c6d0; font-size: 12px; line-height: 1.4; }
+@media (max-width: 470px) {
+  .transfer-dialog footer p { flex-basis: 100%; }
+}
 .transfer-dialog footer button, .transfer-dialog select {
   border-radius: 7px; padding: 8px 12px; background: var(--subtle); border: 1px solid var(--line);
   max-width: 100%; min-width: 0;

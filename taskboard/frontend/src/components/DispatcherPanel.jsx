@@ -219,7 +219,11 @@ function transferGroups(projects) {
 }
 
 function ChangeLead({ group, onSelect }) {
-  return <Hint label={'Сменить ведущего · ' + (group.name || shortId(group.id))} symbol="⇄" className="transfer-icon"
+  const arrows = <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                      strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 5h12m-3-3 3 3-3 3M14 11H2m3-3-3 3 3 3" />
+  </svg>
+  return <Hint label={'Сменить ведущего · ' + (group.name || shortId(group.id))} symbol={arrows} className="transfer-icon"
                onActivate={() => onSelect(group)}>
     Сменить ведущего для выбранных поручений и проходов
   </Hint>
