@@ -77,6 +77,17 @@ class EnvironmentPartsTest(unittest.TestCase):
                             "внешние процессы"):
             self.assertIn(instruction, rules)
 
+    def test_deployed_rules_check_start_in_claude_and_opencode(self) -> None:
+        self.cfg["autonomy_enabled"] = True
+        self._deploy(BOTH)
+
+        for file, harness in (("CLAUDE.md", "claude"), ("AGENTS.md", "opencode")):
+            with self.subTest(file=file):
+                rules = (self.root / file).read_text(encoding="utf-8")
+                self.assertIn(f"dispatch start TASK-NNN --harness {harness}", rules)
+                self.assertIn("до правок и перевода статуса", rules)
+                self.assertIn("текст отказа", rules)
+
     # --- Выбор сред спрашивается, а не угадывается ---
 
     def test_without_choice_only_asks_for_it(self) -> None:
