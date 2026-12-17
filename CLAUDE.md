@@ -447,6 +447,16 @@ python3 tasks/set_status.py TASK-014 testing --agent "Модель" --assignee "
   `set_status.py`. При просьбе «поставь в очередь и возьми» после перевода
   отправь поручение диспетчеру. Если диспетчер уже поручил тебе именно эту
   задачу, выполняй её в своей сессии по обычным скиллам.
+- **Запуск задачи в Claude Code и OpenCode.** На просьбу взять конкретную
+  задачу, в том числе через `start-task` или с просьбой о работе в текущем
+  чате, сначала проверь маршрут до правок и перевода статуса. Подставь номер
+  задачи вместо `TASK-NNN` и выполни команду для своей среды:
+  - Claude Code — `py tasks/set_status.py dispatch start TASK-NNN --harness claude`
+  - OpenCode — `py tasks/set_status.py dispatch start TASK-NNN --harness opencode`
+
+  На macOS и Linux используй `python3`, а в Windows при отсутствии `py` —
+  `python`. При ответе `route: local` продолжай через `start-task`. При ошибке
+  передай пользователю текст отказа и остановись до новой просьбы.
 - **Проход по очереди из ведущего чата Codex.** На «Возьми следующую»
   используй `py tasks/set_status.py dispatch queue start "просьба" --mode once --all --request-id ID`.
   На «Разбери очередь» запусти разовый проход выбранного проекта с
