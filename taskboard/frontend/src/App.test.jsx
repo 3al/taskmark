@@ -241,6 +241,60 @@ test('смена ведущего разделяет проходы и пору�
   expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13'])
 })
 
+test('полный ID ведущего появляется в подсказке и закрывается независимо от окна', async () => {
+  const { dashboard } = mockDispatcher()
+  const source = '01234567-89ab-cdef-0123-456789abcdef'
+  const p = dashboard.projects[0]
+  p.runs[0].participants[0].session_id = source
+  p.transfer = { items: [{ key: 'r7', task: 'TASK-007', source }] }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  const chat = dialog.getByText('План работ')
+  expect(dialog.queryByText(source)).toBeNull()
+  fireEvent.mouseEnter(chat)
+  expect(dialog.getByRole('tooltip').textContent).toBe(source)
+  fireEvent.mouseLeave(chat)
+  fireEvent.focus(chat)
+  expect(chat.getAttribute('aria-describedby')).toBe(dialog.getByRole('tooltip').id)
+  fireEvent.keyDown(chat, { key: 'Escape' })
+  expect(dialog.queryByRole('tooltip')).toBeNull()
+  expect(dialog.getByLabelText('ID нового чата')).toBeTruthy()
+})
+
+test('ошибка адреса связана с полем, общая ошибка остаётся у действий до исправления', async () => {
+  const { dashboard } = mockDispatcher()
+  const items = [{ key: 'r7', task: 'TASK-007', source: 'lead-1' }]
+  dashboard.projects[0].transfer = { items }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  const input = dialog.getByLabelText('ID нового чата')
+  const box = dialog.getByRole('checkbox')
+  fireEvent.click(box)
+  fireEvent.change(input, { target: { value: 'bad' } })
+  fetch.mockResolvedValueOnce({ ok: false, json: async () => ({ detail: { code: 'transfer_target', message: 'Проверьте ID' } }) })
+  fireEvent.click(dialog.getByText('Предпросмотр'))
+  const alert = await dialog.findByRole('alert')
+  expect(input.getAttribute('aria-invalid')).toBe('true')
+  expect(input.getAttribute('aria-describedby')).toBe(alert.id)
+  fireEvent.change(input, { target: { value: 'new' } })
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(box.checked).toBe(true)
+  fetch.mockResolvedValueOnce(jsonResponse({ items, token: 'token', target: 'new' }))
+  fireEvent.click(dialog.getByText('Предпросмотр'))
+  const confirm = await dialog.findByRole('button', { name: 'Сменить ведущего' })
+  fetch.mockRejectedValueOnce(new Error('Ошибка передачи'))
+  fireEvent.click(confirm)
+  expect((await dialog.findByRole('alert')).closest('footer')).toBe(confirm.closest('footer'))
+  expect(dialog.getByText('Новый ведущий')).toBeTruthy()
+  fireEvent.click(dialog.getByText('Назад'))
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(dialog.getByRole('checkbox').checked).toBe(true)
+})
+
 test('полный состав прохода раскрывается без выбора отдельных задач', async () => {
   const { dashboard } = mockDispatcher()
   const p = dashboard.projects[0]

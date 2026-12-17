@@ -8,6 +8,10 @@ import sqlite3
 from backend import dispatch
 
 
+class InvalidTarget(dispatch.DispatchError):
+    """Для продолжения нужен другой адрес ведущего чата."""
+
+
 def _items(db, path):
     groups = {}
     for queue in db.execute("""
@@ -76,14 +80,15 @@ def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=Fals
                  and (keys is None or i["key"] in keys)]
         if outgoing:
             return {"items": items}
+        if (keys or confirm) and db.execute(
+            "SELECT 1 FROM dispatch_runs WHERE session_id = ? AND kind = 'development'", (target,)
+        ).fetchone():
+            raise InvalidTarget("Укажите ID ведущего чата вместо ID исполнителя.")
         version = history[0]["id"] if history else 0
         token = hashlib.sha256(json.dumps([path, version, target, items], sort_keys=True).encode()).hexdigest()
         if confirm:
             if not target or not items or not keys or set(keys) != {i["key"] for i in items} or token != confirm:
                 raise dispatch.DispatchError("Состав или ведущий изменился. Проверьте передачу заново.")
-            if db.execute("SELECT 1 FROM dispatch_runs WHERE session_id = ? AND kind = 'development'",
-                          (target,)).fetchone():
-                raise dispatch.DispatchError("Выберите ведущий чат, а не сессию исполнителя.")
             try:
                 _apply(db, path, items, target)
             except sqlite3.IntegrityError as exc:
