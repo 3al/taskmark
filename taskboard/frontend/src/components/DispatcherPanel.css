@@ -6,13 +6,11 @@
   background: transparent; border: 0;
 }
 .dispatcher-drawer .transfer-icon:is(:hover, :focus-visible) { color: #d0eeff; }
-.transfer-others, .transfer-history { margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
-.transfer-others summary, .transfer-history summary, .transfer-address { color: var(--blue); cursor: pointer; }
-.transfer-others > div, .transfer-row, .transfer-dialog header, .transfer-dialog footer, .transfer-chat {
+.transfer-history { margin: 10px 0; font-size: 13px; overflow-wrap: anywhere; }
+.transfer-history summary, .transfer-address { color: var(--blue); cursor: pointer; }
+.transfer-row, .transfer-dialog header, .transfer-dialog footer, .transfer-chat {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
-.transfer-others > div { margin-block: 8px; }
-.transfer-others button { flex: none; }
 .transfer-dialog {
   width: min(510px, 100vw - 20px); max-width: none;
   height: min(680px, 100dvh - 24px); max-height: none;

@@ -307,6 +307,9 @@ test('полный состав прохода раскрывается без �
   }
   const panel = await openDispatcher()
   fireEvent.click(panel.getByText('По ведущим'))
+  const summary = panel.getByText(/Проход №13 · 1 из 15/).closest('summary')
+  expect(within(summary).getByText('План работ')).toBeTruthy()
+  expect(panel.getAllByText('План работ', { selector: 'summary strong' })).toHaveLength(1)
   fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
   const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
   expect(dialog.getByText(/Смена ведущего потребует подтверждения/)).toBeTruthy()
@@ -319,6 +322,23 @@ test('полный состав прохода раскрывается без �
   expect(dialog.getByText('Ждёт TASK-391')).toBeTruthy()
   expect(dialog.getAllByRole('checkbox')).toHaveLength(1)
   expect(dialog.getByRole('checkbox').checked).toBe(false)
+})
+
+test('проход без поручений доступен в обычной группе ведущего', async () => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  p.runs = []
+  p.transfer = { items: [{ key: 'q13', source: 'lead-1', queue: 13, runs: [] }] }
+  Object.assign(p.queue, { state: 'confirming', candidate: 'TASK-383',
+    composition: { id: 13, all_tasks: false, started: 0, counts: { accepted: 0, waiting: 1 },
+      members: [{ id: 'TASK-383', detail: 'Ждёт подтверждения' }] } })
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  expect(panel.queryByText('Другие передачи')).toBeNull()
+  expect(panel.getByText(/Проход №13 · 0 из 1/)).toBeTruthy()
+  expect(panel.getByText(/Ожидает подтверждения TASK-383/)).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  expect(screen.getByRole('dialog', { name: 'Сменить ведущего' })).toBeTruthy()
 })
 
 test('живая очередь показывает запуски и лимит без итогового количества задач', async () => {
@@ -337,14 +357,14 @@ test('живая очередь показывает запуски и лими�
   expect(dialog.queryByText(/Разрешено задач/)).toBeNull()
 })
 
-test('другие передачи доступны без пустых групп и без подсказки чужой среды', async () => {
+test('большой выбор поручений доступен в группе ведущего и без подсказки чужой среды', async () => {
   const { dashboard } = mockDispatcher()
   dashboard.projects[0].transfer = { items: Array.from({ length: 60 }, (_, i) =>
-    ({ key: 'r' + i, task: 'TASK-' + (100 + i), source: 'another' })), history: [] }
+    ({ key: 'r' + i, task: 'TASK-' + (100 + i), source: 'lead-1' })), history: [] }
   const panel = await openDispatcher()
   fireEvent.click(panel.getByText('По ведущим'))
-  fireEvent.click(panel.getByText('Другие передачи'))
-  fireEvent.click(panel.getByRole('button', { name: 'Сменить ведущего · another' }))
+  expect(panel.queryByText('Другие передачи')).toBeNull()
+  fireEvent.click(panel.getByRole('button', { name: 'Сменить ведущего · План работ' }))
   const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
   expect(dialog.queryByText('CODEX_THREAD_ID')).toBeNull()
   expect(dialog.getAllByRole('checkbox')).toHaveLength(60)

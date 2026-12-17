@@ -74,6 +74,14 @@ def _review_status(pipeline: Pipeline) -> str | None:
     return "testing" if pipeline.has("testing") else pipeline.next_expected(pipeline.action("start"))
 
 
+def assignment_open(pipeline: Pipeline, stage: str, state: str) -> bool:
+    """Сверяем запуск с карточкой даже при неполной истории событий."""
+    review = _review_status(pipeline)
+    if is_terminal(pipeline, stage) or (review and pipeline.is_forward(review, stage)):
+        return False
+    return state != "ready" or stage == review
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = path
