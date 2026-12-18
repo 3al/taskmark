@@ -10,6 +10,7 @@ import stat
 import subprocess
 from uuid import uuid4
 
+from backend import dispatch_env
 from backend.proc import no_window_flags
 
 
@@ -101,6 +102,22 @@ def _unlink_tasks(path: Path) -> None:
         path.unlink()
 
 
+def _environment(cwd: Path, tasks: Path, action: str = "verify") -> dict:
+    record = Path(value(cwd, "rev-parse", "--absolute-git-dir")) / "taskmark-env.json"
+    try:
+        if action == "provision":
+            dispatch_env.provision(cwd, tasks, record, git, _link_tasks, _unlink_tasks)
+        owned = dispatch_env.verify(cwd, tasks.parent, record)
+        if owned and (value(cwd, "ls-files", "--", *owned) or
+                      set(git(cwd, "check-ignore", "--", *owned, check=False).stdout.splitlines()) != set(owned)):
+            raise WorkspaceError("Подключения среды должны оставаться вне Git.")
+        if action == "detach" and owned:
+            dispatch_env.detach(cwd, tasks.parent, record, _unlink_tasks)
+        return owned
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkspaceError(f"Не удалось подключить окружение: {exc}") from exc
+
+
 def provision(work: dict) -> None:
     tasks_dir = Path(work["tasks_dir"])
     root, cwd = tasks_dir.parent, Path(work["cwd"])
@@ -131,6 +148,7 @@ def provision(work: dict) -> None:
     if not shared.exists() and not shared.is_symlink():
         _link_tasks(shared, tasks_dir)
     verify(work)
+    _environment(cwd, tasks_dir, "provision")
 
 
 def verify(work: dict) -> Path:
@@ -140,7 +158,15 @@ def verify(work: dict) -> Path:
             or registered_worktrees(tasks_dir.parent).get("refs/heads/" + work["branch"]) != cwd
             or value(cwd, "symbolic-ref", "-q", "HEAD") != "refs/heads/" + work["branch"]):
         raise WorkspaceError("Рабочая папка, общая папка задач или ветка задачи изменилась.")
+    _environment(cwd, tasks_dir)
     return cwd
+
+
+def _check_incoming(work: dict, tree: str) -> None:
+    cwd = Path(work["cwd"])
+    owned = _environment(cwd, Path(work["tasks_dir"]))
+    if owned and value(cwd, "ls-tree", "-r", tree, "--", *owned):
+        raise WorkspaceError("Входящие изменения затрагивают общее окружение рабочей копии.")
 
 
 def snapshot(work: dict, *, conflict: bool = False) -> str:
@@ -192,6 +218,7 @@ def prepare(work: dict) -> tuple[str, str, str | None]:
 
 def open_conflict(work: dict) -> None:
     cwd = verify(work)
+    _check_incoming(work, work["merge_tip"])
     merging = git(cwd, "rev-parse", "--verify", "MERGE_HEAD", check=False)
     if merging.returncode == 0:
         if merging.stdout.strip() != work["merge_tip"]:
@@ -210,6 +237,7 @@ def stage_delivery(work: dict) -> str:
     """Доставить объединённое дерево в выделенную папку для прогона проверок."""
     cwd = verify(work)
     target_tree = value(cwd, "rev-parse", work["integration_commit"] + "^{tree}")
+    _check_incoming(work, target_tree)
     current = snapshot(work)
     if current == target_tree:
         return target_tree
@@ -285,6 +313,7 @@ def cleanup(work: dict, *, idle_server=None) -> None:
                 accepted = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: принятый снимок")
                 git(cwd, "reset", "--soft", accepted)
                 git(cwd, "read-tree", work["review_tree"])
+            _detach_environment(cwd, shared, tasks_dir)
             if _shared_link(shared, tasks_dir):
                 _unlink_tasks(shared)
         try:
@@ -376,7 +405,26 @@ def _local_status(cwd: Path, shared: Path, *, has_shared_link: bool) -> list[str
     # Git for Windows может показать junction на репозиторий карточек
     # даже с исключающим pathspec. Исключаем только проверенную ссылку.
     shared_entries = {f"!! {shared.name}", f"!! {shared.name}/"} if has_shared_link else set()
+    owned = _environment(cwd, shared.resolve())
+    for name in owned:
+        shared_entries.update({f"!! {name}", f"!! {name}/"})
+    # Git может свернуть игнорируемый родительский каталог в одну строку.
+    for folder in {Path(name).parent for name in owned}:
+        entry = f"!! {folder}/"
+        if entry in status and all(item.relative_to(cwd).as_posix() in owned
+                                   for item in (cwd / folder).iterdir()):
+            shared_entries.add(entry)
     return [entry for entry in status.split("\0") if entry and entry not in shared_entries]
+
+
+def _detach_environment(cwd: Path, shared: Path, tasks_dir: Path) -> None:
+    owned = _environment(cwd, tasks_dir, "detach")
+    if owned:
+        empty = {f"!! {folder}/" for folder in {Path(name).parent for name in owned}
+                 if not any((cwd / folder).iterdir())}
+        remaining = _local_status(cwd, shared, has_shared_link=_shared_link(shared, tasks_dir))
+        if set(remaining) - empty:
+            raise UnsavedWorkspace("В каталоге среды остались локальные файлы.")
 
 
 def discard_cancelled(work: dict) -> None:
@@ -418,6 +466,7 @@ def discard_cancelled(work: dict) -> None:
             raise UnsavedWorkspace("В рабочей папке остались незакоммиченные правки или новые файлы.")
         if not saved:
             raise UnsavedWorkspace("У временной ветки есть коммиты, которые ещё не сохранены в другой ветке или теге.")
+        _detach_environment(cwd, shared, tasks_dir)
         if has_link:
             _unlink_tasks(shared)
         try:
