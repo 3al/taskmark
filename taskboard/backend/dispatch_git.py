@@ -102,11 +102,23 @@ def _unlink_tasks(path: Path) -> None:
         path.unlink()
 
 
+def _exclude(root: Path, *ignores: str) -> None:
+    exclude = root / value(root, "rev-parse", "--git-path", "info/exclude")
+    # Исключение действует только в этом локальном репозитории.
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a+b") as stream:
+        stream.seek(0)
+        existing = stream.read().splitlines()
+        for ignore in ignores:
+            if ignore.encode() not in existing:
+                stream.write(f"\n{ignore}\n".encode())
+
+
 def _environment(cwd: Path, tasks: Path, action: str = "verify") -> dict:
     record = Path(value(cwd, "rev-parse", "--absolute-git-dir")) / "taskmark-env.json"
     try:
         if action == "provision":
-            dispatch_env.provision(cwd, tasks, record, git, _link_tasks, _unlink_tasks)
+            dispatch_env.provision(cwd, tasks, record, git, _link_tasks, _unlink_tasks, _exclude)
         owned = dispatch_env.verify(cwd, tasks.parent, record)
         if owned and (value(cwd, "ls-files", "--", *owned) or
                       set(git(cwd, "check-ignore", "--", *owned, check=False).stdout.splitlines()) != set(owned)):
@@ -131,16 +143,7 @@ def provision(work: dict) -> None:
             raise WorkspaceError("Каталог рабочих копий перенаправлен.")
         if value(root, "ls-files", "--", WORKTREES):
             raise WorkspaceError("Каталог рабочих копий занят отслеживаемыми файлами.")
-        exclude = root / value(root, "rev-parse", "--git-path", "info/exclude")
-        # Исключение действует только в этом локальном репозитории.
-        ignores = (f"/{WORKTREES}/", f"/{tasks_dir.name}")
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        with exclude.open("a+b") as stream:
-            stream.seek(0)
-            existing = stream.read().splitlines()
-            for ignore in ignores:
-                if ignore.encode() not in existing:
-                    stream.write(f"\n{ignore}\n".encode())
+        _exclude(root, f"/{WORKTREES}/", f"/{tasks_dir.name}")
         git(root, "worktree", "add", "-b", work["branch"], str(cwd), work["base"])
     elif linked != cwd:
         raise WorkspaceError("Ветка задачи открыта в другой рабочей папке.")

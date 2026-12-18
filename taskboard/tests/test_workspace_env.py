@@ -40,6 +40,92 @@ class WorkspaceEnvTest(unittest.TestCase):
         self.work = dict(tasks_dir=str(tasks), cwd=str(self.cwd), target=target,
                          branch="taskmark/test", base=base, integration_commit=None)
 
+    def vault(self, enabled=True):
+        (self.root / "tasks/.taskboard.json").write_text(json.dumps({"vault": enabled}))
+        (self.root / "vault/SYS").mkdir(parents=True)
+        (self.root / "vault/SYS/rules").write_text("rules")
+        (self.root / ".gitignore").write_text("/vault/\n")
+        return self.cwd / "vault"
+
+    def test_vault_accept(self):
+        vault = self.vault()
+        dg.provision(self.work)
+        self.assertEqual((vault / "SYS/rules").read_text(), "rules")
+        (vault / "note").write_text("shared")
+        self.assertEqual((self.root / "vault/note").read_text(), "shared")
+        self.work["review_tree"] = dg.snapshot(self.work)
+        self.assertEqual(self.work["review_tree"], dg.value(self.root, "rev-parse", "HEAD^{tree}"))
+        dg.cleanup(self.work)
+        self.assertFalse(self.cwd.exists())
+        self.assertEqual((self.root / "vault/note").read_text(), "shared")
+
+    def test_vault_cancel(self):
+        vault = self.vault()
+        dg.provision(self.work)
+        (vault / "note").write_text("saved")
+        dg.discard_cancelled(self.work)
+        self.assertFalse(self.cwd.exists())
+        self.assertEqual((self.root / "vault/note").read_text(), "saved")
+
+    def test_vault_disabled(self):
+        vault = self.vault(False)
+        dg.provision(self.work)
+        self.assertFalse(os.path.lexists(vault))
+
+    def test_vault_tracked(self):
+        vault = self.vault()
+        dg.git(self.root, "add", "-f", "vault/SYS/rules")
+        dg.git(self.root, "-c", "user.name=test", "-c", "user.email=t@example.org",
+               "commit", "-m", "tracked")
+        self.work["base"] = dg.head(self.root)
+        dg.provision(self.work)
+        self.assertEqual(vault.resolve(), vault)
+        self.assertEqual((vault / "SYS/rules").read_text(), "rules")
+
+    def test_vault_conflict(self):
+        vault = self.vault()
+        dg.git(self.root, "worktree", "add", "-b", self.work["branch"], str(self.cwd))
+        vault.write_text("foreign")
+        with self.assertRaisesRegex(dg.WorkspaceError, "vault"):
+            dg.provision(self.work)
+        self.assertEqual(vault.read_text(), "foreign")
+
+    def test_vault_denied(self):
+        vault = self.vault()
+        create = dg._link_tasks
+        def guarded(path, target):
+            if path == vault:
+                raise PermissionError(str(path))
+            create(path, target)
+        with patch.object(dg, "_link_tasks", guarded), self.assertRaisesRegex(dg.WorkspaceError, "vault"):
+            dg.provision(self.work)
+        self.assertFalse(os.path.lexists(vault))
+        self.assertEqual((self.root / "vault/SYS/rules").read_text(), "rules")
+
+    def test_vault_readonly(self):
+        vault = self.vault()
+        original = self.root / "vault/SYS/rules"
+        original.chmod(0o444)
+        self.addCleanup(original.chmod, 0o644)
+        dg.provision(self.work)
+        if os.name != "nt" and os.geteuid() == 0:
+            self.skipTest("root может писать в защищённый файл")
+        with self.assertRaises(PermissionError):
+            (vault / "SYS/rules").write_text("changed")
+        self.assertEqual(original.read_text(), "rules")
+
+    def test_vault_replaced(self):
+        vault = self.vault()
+        dg.provision(self.work)
+        dg._unlink_tasks(vault)
+        other = self.root / ".codex/private"
+        dg._link_tasks(vault, other)
+        with self.assertRaises(dg.WorkspaceError):
+            dg.discard_cancelled(self.work)
+        self.assertEqual(vault.resolve(), other)
+        self.assertTrue((other / "helper.py").exists())
+        self.assertEqual((self.root / "vault/SYS/rules").read_text(), "rules")
+
     def test_roundtrip(self):
         dg.provision(self.work)
         dg.provision(self.work)
