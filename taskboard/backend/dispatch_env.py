@@ -21,6 +21,7 @@ DIRECTORIES = {
     "opencode": ("skills", "commands", "plugin"),
 }
 LINKS = {f".{key}/{name}" for key, names in DIRECTORIES.items() for name in names}
+LINKS.add(scaffold.VAULT_DIR)
 FILES = {f".{key}/.gitignore" for key in DIRECTORIES} | set(scaffold.HOOK_REGISTRATION_FILE.values())
 
 
@@ -88,17 +89,24 @@ def detach(cwd, root, record, unlink):
         record.write_text(json.dumps(owned), encoding="utf-8")
 
 
-def provision(cwd, tasks, record, git, link, unlink):
+def provision(cwd, tasks, record, git, link, unlink, exclude):
     root = tasks.parent
     if record.exists():
         verify(cwd, root, record)
         return
-    active = scaffold.harness_choice(stored_project_config(tasks))
-    if not active:
-        return
+    cfg = stored_project_config(tasks)
+    active = scaffold.harness_choice(cfg)
     planned = {}
+    vault = scaffold.VAULT_DIR
+    if (scaffold.uses_vault(root, cfg) and os.path.lexists(root / vault)
+            and not git(root, "ls-files", "--", vault).stdout
+            and not git(cwd, "ls-files", "--", vault).stdout):
+        if not _plain(root / vault) or not (root / vault).is_dir():
+            raise EnvironmentError(f"Неверная цель подключения: {root / vault}")
+        if not git(root, "check-ignore", "-q", "--", vault, check=False).returncode:
+            planned[vault] = None
     for key, names in DIRECTORIES.items():
-        if not active[key]:
+        if not active or not active[key]:
             continue
         folder = f".{key}"
         for parent in (root / folder, cwd / folder):
@@ -133,6 +141,9 @@ def provision(cwd, tasks, record, git, link, unlink):
     for name in planned:
         if os.path.lexists(cwd / name):
             raise EnvironmentError(f"Место подключения занято: {name}")
+    if vault in planned:
+        # Правило /vault/ исключает каталог, но не символьную ссылку на него.
+        exclude(root, f"/{vault}")
     owned = {}
     try:
         for name, content in planned.items():
