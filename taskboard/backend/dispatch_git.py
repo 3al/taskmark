@@ -10,7 +10,7 @@ import stat
 import subprocess
 from uuid import uuid4
 
-from backend import dispatch_env
+from backend import config, dispatch_env, scaffold
 from backend.proc import no_window_flags
 
 
@@ -152,6 +152,42 @@ def provision(work: dict) -> None:
         _link_tasks(shared, tasks_dir)
     verify(work)
     _environment(cwd, tasks_dir, "provision")
+
+
+def check_instructions(tasks: Path, cwd: Path) -> None:
+    """Сверить поставку и видимые исполнителю файлы без обновления проекта."""
+    root = tasks.parent
+    cfg = config.load_project_config(tasks)
+    selected = scaffold.harness_choice(cfg)
+    if selected is not None and not selected["codex"]:
+        raise WorkspaceError("В настройках окружения проекта не выбран Codex.")
+    for issue in scaffold.environment_issues(tasks, cfg):
+        if selected is None and issue["part"] != "status_script":
+            continue
+        if issue["part"] in {"logs", "epics", "vault", "template"} or issue["state"] == "extra":
+            continue
+        names = ", ".join(issue["names"][:4])
+        raise WorkspaceError(f"Проверьте окружение проекта: {names}. "
+                             "Попросите пользователя проверить баннер обновления и повторите запрос.")
+    paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
+             if (root / name).exists() or (cwd / name).exists()}
+    if selected:
+        missing = scaffold.hooks_unregistered(cwd, cfg)
+        if missing:
+            raise WorkspaceError(f"В рабочей копии не подключены хуки: {', '.join(missing)}. "
+                                 "Сверьте окружение обеих папок.")
+        parts = ["skills", "hooks"]
+        if selected["opencode"]:
+            parts.append("commands")
+        for part in parts:
+            paths.update(path for _, path, _ in scaffold.part_targets(root, part, cfg))
+    for path in sorted(paths):
+        relative = path.relative_to(root)
+        copy = cwd / relative
+        if (not path.is_file() or not copy.is_file()
+                or path.read_bytes().replace(b"\r\n", b"\n") != copy.read_bytes().replace(b"\r\n", b"\n")):
+            raise WorkspaceError(f"Файл {relative} недоступен или отличается в рабочей копии. "
+                                 "Сверьте обе папки и сохраните правки перед повтором.")
 
 
 def verify(work: dict) -> Path:
