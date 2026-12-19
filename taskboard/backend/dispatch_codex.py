@@ -37,6 +37,16 @@ REACTION_PREFIX = "Реакция на сообщение из карточки:
 CONSULTATION_SERVER = re.compile(r"^codex-[\w-]+/0\.177\.4(?:\s|$)")
 
 
+RULES_SUFFIX = (
+    "\n\n"
+    "Сверь маршрут через tasks/set_status.py --list и прочитай AGENTS.md целиком с диска, "
+    "даже если уведомление показало часть изменений. Используй актуальные навыки. "
+    "Не правь развёрнутые скрипты, навыки, команды, хуки и управляемые секции. "
+    "При проблеме окружения остановись и сообщи ведущему. Если чат не может применить "
+    "действующие правила, объясни ведущему, почему нужна новая сессия."
+)
+
+
 def message_input(message: dict) -> str:
     if message.get("consultation"):
         return (
@@ -58,7 +68,7 @@ def message_input(message: dict) -> str:
 def is_message_input(item: dict, message: dict) -> bool:
     return item.get("type") == "userMessage" and (
         item.get("clientId") == message["id"] or any(
-            part.get("type") == "text" and part.get("text") == message_input(message)
+            part.get("type") == "text" and part.get("text") in (message_input(message), message_input(message) + RULES_SUFFIX)
             for part in item.get("content", ())
         )
     )
@@ -77,7 +87,7 @@ def reply_input(reply: dict) -> str:
 def has_user_input(thread: dict, message: str) -> bool:
     return any(
         item.get("type") == "userMessage" and any(
-            part.get("type") == "text" and part.get("text") == message for part in item.get("content", [])
+            part.get("type") == "text" and part.get("text") in (message, message + RULES_SUFFIX) for part in item.get("content", [])
         )
         for turn in thread.get("turns", [])
         for item in turn.get("items", [])

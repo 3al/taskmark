@@ -203,6 +203,7 @@ class DispatchTest(unittest.TestCase):
     def project(self, name, activate=False):
         tasks = self.home / name / "tasks"
         tasks.mkdir(parents=True)
+        (tasks / "set_status.py").write_bytes(STATUS_SCRIPT.read_bytes())
         root = tasks.parent
         self.git("init", "--initial-branch=dev", cwd=root)
         self.git("config", "user.name", "Taskmark tests", cwd=root)
@@ -746,6 +747,76 @@ class DispatchTest(unittest.TestCase):
 
     def state(self):
         return api.api_task("TASK-042")["dispatch"]
+
+    def test_route_changed_before_worker_start(self):
+        self.enable()
+        self.request_run(text="Возьми TASK-042")
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.worker.tick()
+        self.assertFalse(self.codex.sent)
+        self.assertIn("режим", self.state()["detail"])
+
+    def test_local_dispatch_requires_current_script(self):
+        self.enable()
+        (self.tasks / "set_status.py").unlink()
+        with self.assertRaisesRegex(HTTPException, "set_status.py"):
+            self.request_run(local=True)
+        self.assertIsNone(self.request_run("status")["dispatch"])
+
+    def test_rules_changed_before_resume(self):
+        rules = self.tasks.parent / "AGENTS.md"
+        rules.write_text("Правила проекта", encoding="utf-8")
+        self.git("add", "AGENTS.md")
+        self.git("commit", "-m", "Правила")
+        session = self.launch()
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.command("resume", "TASK-042", "--request-id", "resume-stale")
+        rules.write_text("Новые правила", encoding="utf-8")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertIn("AGENTS.md", json.dumps(self.command("status", "TASK-042"), ensure_ascii=False))
+
+    def deployed_codex(self):
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
+        self.git("add", "AGENTS.md")
+        self.git("commit", "-m", "Правила")
+        self.request_run(text="Возьми TASK-042")
+
+    def test_deployed_codex_launch_and_resume(self):
+        self.deployed_codex()
+        self.worker.tick()
+        session = self.state()["session_id"]
+        self.assertTrue(session, self.state())
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.command("resume", "TASK-042", "--request-id", "resume-current")
+        self.worker.tick()
+        self.assertEqual([s for s, _ in self.codex.sent], [session, session])
+        for _, prompt in self.codex.sent:
+            self.assertIn("AGENTS.md целиком", prompt)
+
+    def test_missing_skill_before_launch(self):
+        self.deployed_codex()
+        (self.tasks.parent / ".codex/skills/start-task/SKILL.md").unlink()
+        self.worker.tick()
+        self.assertFalse(self.codex.sent)
+        self.assertIn("start-task", self.state()["detail"])
+
+    def test_stale_rules_after_switch(self):
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
+        rules = self.tasks.parent / "AGENTS.md"
+        original = rules.read_bytes()
+        self.git("add", "AGENTS.md")
+        self.git("commit", "-m", "Локальные правила")
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(parts=["skills"]))
+        self.request_run(text="Возьми TASK-042")
+        self.worker.tick()
+        self.assertFalse(self.codex.sent)
+        self.assertIn("AGENTS.md", self.state()["detail"])
+        self.assertEqual(rules.read_bytes(), original)
 
     def launch(self):
         self.enable()
@@ -1704,6 +1775,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         assigned = self.command("start", "TASK-042")["dispatch"]
         work = self.request_run("status")["workspace"]
         cwd = Path(work["cwd"])
+        self.worker.tick()
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
         self.worker.tick()
         run = self.request_run("status")["dispatch"]
@@ -2198,6 +2270,20 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(self.send_message(target, request_id="next")["state"], "failed")
         self.assertNotEqual(first["id"], second["id"])
         self.assertEqual(self.codex.consultations, [])
+
+    def test_reply_waits_for_current_status_script(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        self.send_reply(target)
+        (self.tasks / "set_status.py").unlink()
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertIn("set_status.py", self.state()["detail"])
+        self.assertEqual(self.state()["question_id"], target["question_id"])
+        (self.tasks / "set_status.py").write_bytes(STATUS_SCRIPT.read_bytes())
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
 
     def test_addressed_reply_is_persisted_before_delivery_and_only_once(self):
         session = self.launch()

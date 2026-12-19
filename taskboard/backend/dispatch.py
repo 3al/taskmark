@@ -1843,8 +1843,11 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
             raise DispatchError("Для поручения откройте Codex в доверенной папке проекта.")
         try:
             work = store.prepare_workspace(tasks_dir, task_id)
+            # У --local нет фонового запуска, который мог бы остановить выдачу.
+            if local:
+                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]))
             run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local)
-        except (OSError, dispatch_git.WorkspaceError) as exc:
+        except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
             raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
     if source and run["session_id"] == source:
         if work is not None:
@@ -2352,6 +2355,22 @@ class Worker:
         if (changed or queued) and self.on_change is not None:
             self.on_change()
 
+    def _environment_problem(self, run: dict) -> str | None:
+        tasks = Path(run["tasks_dir"])
+        try:
+            if run["kind"] != "discard" and not enabled(tasks):
+                return "Автономный режим выключен. Сверьте маршрут через --list перед повтором."
+            if not registry.find_project(tasks) or not dispatch_codex.trusted(tasks.parent):
+                return "Проект должен быть зарегистрирован и доверен в Codex."
+            work = self.store.workspace(tasks, run["task_id"])
+            cwd = Path(run["cwd"])
+            if work and dispatch_git.verify(work) != cwd:
+                return "Рабочая папка поручения изменилась. Сверьте запуск."
+            dispatch_git.check_instructions(tasks, cwd)
+        except (dispatch_git.WorkspaceError, OSError, ValueError) as exc:
+            return f"Не удалось проверить окружение: {exc}"
+        return None
+
     def _start(self, run: dict) -> None:
         run_id = run["id"]
         cwd = Path(run["cwd"])
@@ -2366,8 +2385,9 @@ class Worker:
                 raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
             if from_queue:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
-            elif work:
-                dispatch_git.verify(work)
+            problem = self._environment_problem(run)
+            if problem:
+                raise DispatchError(problem)
             if run["kind"] == "discard":
                 if not work or work["phase"] != "discard_blocked" or not _is_offramp(work):
                     raise DispatchError("Карточка больше не ждёт очистки после отмены.")
@@ -2393,6 +2413,11 @@ class Worker:
         except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
             self._fail(run, "Не удалось открыть сессию в локальном Codex App Server.")
             return
+        # Пока Codex открывал сессию, пользователь мог переключить режим или применить баннер.
+        problem = self._environment_problem(run)
+        if problem:
+            self._fail(run, problem)
+            return
         # Запись до отправки сохраняет инвариант при выключении процесса и при
         # потере ответа. Восстановление читается только через thread/read.
         if from_queue:
@@ -2401,7 +2426,7 @@ class Worker:
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
-            turn_id = self.codex.start_turn(session, _prompt(run))
+            turn_id = self.codex.start_turn(session, _prompt(run) + dispatch_codex.RULES_SUFFIX)
         except dispatch_codex.Rejected:
             self._fail(run, "Codex отклонил запуск хода.")
         except dispatch_codex.Unavailable:
@@ -2467,6 +2492,8 @@ class Worker:
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
             return
         reply_started = self._deliver_replies(run, thread)
+        if reply_started is None:
+            return  # Ответ ждёт восстановления окружения, сохраним причину.
         if self._deliver_lead_action(run, thread):
             return
         if message and not reply_started and self._deliver_message(run, thread, message):
@@ -2715,6 +2742,10 @@ class Worker:
                     or not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent)):
                 self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
                 return False
+        problem = self._environment_problem(run)
+        if problem:
+            self.store.update_lead_action(action, "failed", detail=problem)
+            return False
         try:
             if status == "notLoaded":
                 self.codex.resume_thread(run["session_id"])
@@ -2724,9 +2755,10 @@ class Worker:
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
             if permissions:
-                turn_id = self.codex.start_turn(run["session_id"], message, permissions=permissions)
+                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX,
+                                                permissions=permissions)
             else:
-                turn_id = self.codex.start_turn(run["session_id"], message)
+                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
         except dispatch_codex.Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
             if run["in_open_queue"] and run["turn_id"] and "active writer" in str(exc).casefold():
@@ -2742,7 +2774,7 @@ class Worker:
             self.store.observe_participant(run["session_id"], "working")
         return True
 
-    def _deliver_replies(self, run: dict, thread: dict) -> bool:
+    def _deliver_replies(self, run: dict, thread: dict) -> bool | None:
         started = False
         for reply in self.store.pending_replies(run["id"]):
             message = dispatch_codex.reply_input(reply)
@@ -2764,6 +2796,14 @@ class Worker:
             pipeline = load_pipeline(config.load_project_config(tasks_dir))
             if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
                 continue
+            if status not in {"idle", "notLoaded"}:
+                continue
+            problem = self._environment_problem(run)
+            if problem:
+                if run["detail"] != problem:
+                    self.store.record_blocked(run["id"], problem, f"environment:{reply['id']}:{problem}")
+                    self._update_state(run, "idle", detail=problem)
+                return None
             if status == "notLoaded":
                 try:
                     self.codex.resume_thread(run["session_id"])
@@ -2774,7 +2814,7 @@ class Worker:
                 continue
             started = True
             try:
-                self.codex.start_turn(run["session_id"], message)
+                self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
             except dispatch_codex.Rejected:
                 self.store.set_reply_state(reply, "failed")
             except dispatch_codex.Unavailable:
@@ -2931,6 +2971,12 @@ class Worker:
             if (turn.get("status") == "inProgress"
                     or any(reply["state"] == "queued" for reply in self.store.pending_replies(run["id"]))):
                 return False
+            problem = self._environment_problem(run)
+            if problem:
+                if self.store.claim_message(message, turn.get("id"), active):
+                    self.store.update_message(message, "failed", detail=problem)
+                    self.store.record_blocked(run["id"], problem, f"environment:{message['id']}")
+                return False
             if status.get("type") == "notLoaded":
                 try:
                     self.codex.resume_thread(run["session_id"])
@@ -2947,7 +2993,7 @@ class Worker:
             if active:
                 turn_id = self.codex.steer(session_id, turn["id"], prompt, message["id"])
             else:
-                turn_id = self.codex.start_turn(session_id, prompt, message_id=message["id"])
+                turn_id = self.codex.start_turn(session_id, prompt + dispatch_codex.RULES_SUFFIX, message_id=message["id"])
         except (dispatch_codex.Rejected, dispatch_codex.NotSent):
             self.store.update_message(message, "queued")
             return False  # Состояние хода перечитывается при следующей итерации.
