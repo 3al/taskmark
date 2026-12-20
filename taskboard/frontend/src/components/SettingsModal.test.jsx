@@ -24,7 +24,7 @@ beforeEach(() => {
     if (path === '/api/config/autonomy') {
       const { integration_branch, autonomy_branch } = JSON.parse(options.body).updates
       const target = integration_branch || autonomy_branch
-      body = { ready: !!target && !checkError, target, branches: ['main', 'other'], current: 'main', error: checkError }
+      body = { ready: !!target && !checkError, target, branches: ['dev', 'main', 'other'], current: 'main', error: checkError }
     }
     if (path === '/api/config') {
       if (options.method === 'POST') {
@@ -69,7 +69,7 @@ test('автономность проекта выключена до выбор
   fireEvent.click(mode)
   const saved = () => fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
   expect(saved()).toBeUndefined()
-  await screen.findByText(/Правки попадут в ветку «dev»/)
+  await screen.findByText('Настроена интеграционная ветка dev. Правки сначала будут попадать в нее.')
   fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
   expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
@@ -96,6 +96,48 @@ test('после исправления ошибки ветку поручени
       integration_branch: '', release_script: 'release.py', autonomy_branch: 'other',
     })
   })
+})
+
+test('снятие интеграционной ветки предлагает прежнюю и ведёт к выбору поручений', async () => {
+  configValues = { autonomy_enabled: true, integration_branch: 'dev' }
+  render(<SettingsModal initialTab="agentic" onClose={() => {}} />)
+  fireEvent.click(await screen.findByText('Изменить'))
+  const release = screen.getByLabelText('Интеграционная ветка')
+  expect(document.activeElement).toBe(release)
+  expect(screen.getByText('Не настроена')).toBeTruthy()
+  fireEvent.change(release, { target: { value: '' } })
+  expect(screen.getByRole('button', { name: 'Сохранить' }).disabled).toBe(true)
+  fireEvent.click(screen.getByText('Выбрать в «Агентах»'))
+  const choice = screen.getByLabelText('Ветка для поручений')
+  expect(document.activeElement).toBe(choice)
+  fireEvent.click(await screen.findByText('Использовать «dev»'))
+  await screen.findByText(/Правки попадут в ветку «dev»/)
+  fireEvent.click(screen.getByRole('checkbox', { name: /Автономный режим Codex/ }))
+  expect(choice.disabled).toBe(true)
+  expect(choice.isConnected).toBe(true)
+})
+
+test('явный выбор сохраняется при включении интеграционной ветки и после открытия', async () => {
+  configValues = { autonomy_enabled: true, integration_branch: '' }
+  const view = render(<SettingsModal initialTab="agentic" onClose={() => {}} onSaved={() => {}} />)
+  await screen.findByText('Использовать «main»')
+  fireEvent.change(screen.getByLabelText('Ветка для поручений'), { target: { value: 'other' } })
+  await screen.findByText(/Правки попадут в ветку «other»/)
+  fireEvent.click(screen.getByText('Выпуск'))
+  fireEvent.change(screen.getByLabelText('Интеграционная ветка'), { target: { value: 'dev' } })
+  const save = screen.getByRole('button', { name: 'Сохранить' })
+  await waitFor(() => expect(save.disabled).toBe(false))
+  fireEvent.click(save)
+  const saved = () => fetch.mock.calls.find(([url, opts]) => url === '/api/config' && opts?.method === 'POST')
+  await waitFor(() => expect(saved()).toBeTruthy())
+  configValues = JSON.parse(saved()[1].body).updates
+  expect(configValues).toMatchObject({ integration_branch: 'dev', autonomy_branch: 'other' })
+  view.unmount()
+  render(<SettingsModal initialTab="release" onClose={() => {}} />)
+  await screen.findByText('Не настроена')
+  fireEvent.change(screen.getByLabelText('Интеграционная ветка'), { target: { value: '' } })
+  fireEvent.click(screen.getByText('Агенты'))
+  await screen.findByText(/Правки попадут в ветку «other»/)
 })
 
 test('галочка остаётся черновиком и отменяется при закрытии', async () => {

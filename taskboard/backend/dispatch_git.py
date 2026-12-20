@@ -108,9 +108,10 @@ def readiness(tasks_dir: Path, cfg: dict) -> dict:
     target = target_branch(cfg)
     result = {"ready": False, "target": target, "branches": [], "current": ""}
     try:
+        refs = git(root, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/", check=False).stdout
+        result["branches"] = [name for name in refs.splitlines() if not name.startswith("taskmark/")]
         check_repository(tasks_dir)
         if not (cfg.get("integration_branch") or "").strip():
-            result["branches"] = value(root, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/").splitlines()
             result["current"] = git(root, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
             if not target and result["branches"]:
                 return result

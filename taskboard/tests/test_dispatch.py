@@ -238,15 +238,18 @@ class DispatchTest(unittest.TestCase):
 
     def test_autonomy_readiness(self):
         self.git("branch", "main")
+        self.git("branch", "taskmark/TASK-123-123456789abc")
         before = self.git("branch", "--list")
         check = api.api_autonomy_check(api.ConfigIn(updates={}))
         self.assertEqual(check["target"], "dev")
+        self.assertEqual(check["branches"], ["dev", "main"])
         self.assertTrue(check["ready"])
         config.save_project_config(self.tasks, {"integration_branch": "", "release_script": ""})
         check = api.api_autonomy_check(api.ConfigIn(updates={}))
         self.assertFalse(check["ready"])
         self.assertEqual(check["current"], "dev")
         self.assertIn("main", check["branches"])
+        self.assertEqual(check["branches"], ["dev", "main"])
         self.assertEqual(before, self.git("branch", "--list"))
         self.assertFalse(self.path.exists())
         with self.assertRaises(HTTPException):
