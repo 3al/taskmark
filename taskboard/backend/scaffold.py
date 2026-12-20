@@ -309,7 +309,9 @@ _START_ROUTE_RULES = {
     "opencode": "- **OpenCode.** Перед правками и переводом карточки выполни "
                 "`py tasks/set_status.py dispatch start TASK-NNN --harness opencode`.",
     "codex": "- **Codex.** Перед запуском проверь поле `start_route` в ответе "
-             "`py tasks/set_status.py --list` и следуй его указанию.",
+             "`py tasks/set_status.py --list` и следуй его указанию. "
+             "`route: dispatcher` и прежнее `route: codex` означают запуск через диспетчер. "
+             "Среда указана в `harness`.",
 }
 
 

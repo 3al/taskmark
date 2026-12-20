@@ -748,6 +748,76 @@ class DispatchTest(unittest.TestCase):
     def state(self):
         return api.api_task("TASK-042")["dispatch"]
 
+    def test_dispatcher_route_separates_harness(self):
+        self.enable()
+        for args in [("--list",), ("--targets", "TASK-042")]:
+            route = json.loads(self.run_script(*args))["start_route"]
+            self.assertEqual((route["route"], route["harness"]), ("dispatcher", "codex"))
+            self.assertIn("dispatch start", route["guidance"])
+
+    def test_environment_lists_all_groups(self):
+        self.deployed_codex()
+        root = self.tasks.parent
+        skills = sorted((root / ".codex/skills").glob("*/SKILL.md"))[:6]
+        self.assertEqual(len(skills), 6)
+        for path in skills + [root / "AGENTS.md", self.tasks / "set_status.py"]:
+            path.unlink()
+        self.worker.tick()
+        self.assertFalse(self.codex.sent)
+        detail = self.state()["detail"]
+        for name in [p.parent.name for p in skills] + ["AGENTS.md", "set_status.py"]:
+            self.assertIn(name, detail)
+
+    def refused_environment(self):
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
+        self.git("add", "AGENTS.md")
+        self.git("commit", "-m", "Локальные правила")
+        self.enable()
+        self.request_run(text="Возьми TASK-042")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "failed")
+        for component in (*DISPATCH_SKILLS, "AGENTS.md", "Навыки", "Правила"):
+            self.assertIn(component, self.state()["detail"])
+        cwd = Path(self.state()["cwd"])
+        api.api_scaffold(api.ScaffoldIn(parts=["skills", "rules"]))
+        self.git("commit", "-am", "Правила после баннера")
+        return cwd
+
+    def test_environment_retry_updates_clean_copy(self):
+        cwd = self.refused_environment()
+        self.request_run(text="Повтор")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "running", self.state())
+        self.assertEqual(Path(self.state()["cwd"]), cwd)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=cwd), self.git("rev-parse", "dev"))
+        self.assertEqual(dispatch.store.workspace(self.tasks, "TASK-042")["base"], self.git("rev-parse", "dev"))
+
+    def test_environment_retry_preserves_changes(self):
+        cwd = self.refused_environment()
+        for name in ("notes.txt", "ignored.txt", "message.txt"):
+            with self.subTest(name=name):
+                if name == "ignored.txt":
+                    with (self.tasks.parent / ".git/info/exclude").open("a") as stream:
+                        stream.write("\n/ignored.txt\n")
+                path = cwd / name
+                original = path.read_bytes() if path.exists() else None
+                path.write_bytes(b"personal")
+                before = self.git("rev-parse", "HEAD", cwd=cwd)
+                with self.assertRaisesRegex(HTTPException, "файл|правк"):
+                    self.request_run(text="Повтор")
+                self.assertEqual(path.read_bytes(), b"personal")
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=cwd), before)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+        self.git("commit", "--allow-empty", "-m", "Свой коммит", cwd=cwd)
+        before = self.git("rev-parse", "HEAD", cwd=cwd)
+        with self.assertRaisesRegex(HTTPException, "коммит"):
+            self.request_run(text="Повтор")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=cwd), before)
+        self.assertFalse(self.codex.sent)
+
     def test_route_changed_before_worker_start(self):
         self.enable()
         self.request_run(text="Возьми TASK-042")

@@ -161,21 +161,24 @@ def check_instructions(tasks: Path, cwd: Path) -> None:
     selected = scaffold.harness_choice(cfg)
     if selected is not None and not selected["codex"]:
         raise WorkspaceError("В настройках окружения проекта не выбран Codex.")
+    groups = {}
+    labels = {"skills": "Навыки", "commands": "Команды", "hooks": "Хуки",
+              "hook_registration": "Регистрация хуков", "rules": "Правила",
+              "template": "Шаблон задачи", "vault": "Волт"}
     for issue in scaffold.environment_issues(tasks, cfg):
-        if selected is None and issue["part"] != "status_script":
+        if selected is None and issue["part"] != "status_script" and issue["state"] != "outdated":
             continue
-        if issue["part"] in {"logs", "epics", "vault", "template"} or issue["state"] == "extra":
+        if issue["state"] == "extra" or (issue["state"] != "outdated"
+                                         and issue["part"] in {"logs", "epics", "vault", "template"}):
             continue
-        names = ", ".join(issue["names"][:4])
-        raise WorkspaceError(f"Проверьте окружение проекта: {names}. "
-                             "Попросите пользователя проверить баннер обновления и повторите запрос.")
+        label = labels.get(issue["part"], "Скрипты")
+        groups.setdefault(label, []).extend(issue["names"])
     paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
              if (root / name).exists() or (cwd / name).exists()}
     if selected:
         missing = scaffold.hooks_unregistered(cwd, cfg)
         if missing:
-            raise WorkspaceError(f"В рабочей копии не подключены хуки: {', '.join(missing)}. "
-                                 "Сверьте окружение обеих папок.")
+            groups["Регистрация хуков в рабочей копии"] = missing
         parts = ["skills", "hooks"]
         if selected["opencode"]:
             parts.append("commands")
@@ -184,10 +187,38 @@ def check_instructions(tasks: Path, cwd: Path) -> None:
     for path in sorted(paths):
         relative = path.relative_to(root)
         copy = cwd / relative
+        if not path.is_file() and not copy.is_file() and selected:
+            continue  # Отсутствие в поставке уже перечислено выше.
         if (not path.is_file() or not copy.is_file()
                 or path.read_bytes().replace(b"\r\n", b"\n") != copy.read_bytes().replace(b"\r\n", b"\n")):
-            raise WorkspaceError(f"Файл {relative} недоступен или отличается в рабочей копии. "
-                                 "Сверьте обе папки и сохраните правки перед повтором.")
+            groups.setdefault("Расхождения в рабочей копии", []).append(str(relative))
+    if groups:
+        details = "\n".join(f"{label}: {', '.join(dict.fromkeys(names))}."
+                            for label, names in groups.items())
+        raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n"
+                             "Попросите пользователя проверить баннеры. Сверьте обе папки перед повтором.")
+
+
+def refresh_unstarted(work: dict) -> str:
+    """Обновить только нетронутую копию после отказа до первого хода."""
+    cwd = verify(work)
+    tasks = Path(work["tasks_dir"])
+    tip = head(cwd, work["target"])
+    if tip == work["base"]:
+        return tip
+    current = head(cwd)
+    if current == tip:
+        return tip  # Восстановление после завершённого Git и прерванной записи базы.
+    if current != work["base"] or git(cwd, "merge-base", "--is-ancestor", current, tip,
+                                      check=False).returncode:
+        raise WorkspaceError("Ветки разошлись или есть самостоятельные коммиты. Сверьте историю с ведущим.")
+    if _local_status(cwd, cwd / tasks.name, has_shared_link=True):
+        raise WorkspaceError("В рабочей копии есть локальные файлы или правки. Сохраните их перед повтором.")
+    if value(cwd, "ls-tree", tip, "--", tasks.name):
+        raise WorkspaceError("Входящие изменения затрагивают общую папку задач.")
+    _check_incoming(work, tip)
+    git(cwd, "merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", tip)
+    return head(cwd)
 
 
 def verify(work: dict) -> Path:

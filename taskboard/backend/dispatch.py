@@ -614,6 +614,7 @@ class Store:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             work = self._workspace(db, tasks_dir, task_id)
+            existing = work is not None
             if work is None:
                 self._reserve_workspace(db, tasks_dir, task_id)
                 # После аварии повтор узнает выданные Git-ветку и путь.
@@ -631,6 +632,23 @@ class Store:
                     WHERE tasks_dir = ? AND task_id = ?
                 """, (base, str(tasks_dir), task_id))
             dispatch_git.provision(work)
+            if existing and work["phase"] == "working":
+                # Для --local отказ предшествует созданию запуска. В очереди
+                # текущая строка уже создана, но ход ещё не выдан.
+                prior = db.execute("""
+                    SELECT state, resolution, detail FROM dispatch_runs
+                    WHERE cwd = ? AND state != 'queued' ORDER BY id DESC LIMIT 1
+                """, (work["cwd"],)).fetchone()
+                started = db.execute("""
+                    SELECT 1 FROM dispatch_runs WHERE cwd = ?
+                    AND (session_id IS NOT NULL OR turn_id IS NOT NULL) LIMIT 1
+                """, (work["cwd"],)).fetchone()
+                if not started and (not prior or (prior["state"] == "failed" and (
+                        prior["resolution"] == "environment" or
+                        (prior["detail"] or "").startswith("Не удалось проверить окружение:")))):
+                    base = dispatch_git.refresh_unstarted(work)
+                    db.execute("UPDATE dispatch_workspaces SET base = ? WHERE cwd = ?", (base, work["cwd"]))
+                    work["base"] = base
             return work
 
     @staticmethod
@@ -1370,12 +1388,13 @@ class Store:
             """, (text, question_id, version, run_id))
         return True
 
-    def fail(self, run_id: int, detail: str) -> None:
+    def fail(self, run_id: int, detail: str, *, environment: bool = False) -> None:
         with self.connection() as db:
             item = db.execute(f"""
-                UPDATE dispatch_runs SET state = 'failed', detail = ?
+                UPDATE dispatch_runs SET state = 'failed', detail = ?,
+                    resolution = CASE WHEN ? THEN 'environment' ELSE resolution END
                 WHERE id = ? AND NOT ({FINISHED})
-            """, (detail, run_id))
+            """, (detail, environment, run_id))
             if item.rowcount:
                 self._expire_queued_replies(db, run_id)
                 self._event(db, run_id, "blocked", detail)
@@ -2387,7 +2406,8 @@ class Worker:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
             problem = self._environment_problem(run)
             if problem:
-                raise DispatchError(problem)
+                self._fail(run, problem, environment=True)
+                return
             if run["kind"] == "discard":
                 if not work or work["phase"] != "discard_blocked" or not _is_offramp(work):
                     raise DispatchError("Карточка больше не ждёт очистки после отмены.")
@@ -2416,7 +2436,7 @@ class Worker:
         # Пока Codex открывал сессию, пользователь мог переключить режим или применить баннер.
         problem = self._environment_problem(run)
         if problem:
-            self._fail(run, problem)
+            self._fail(run, problem, environment=True)
             return
         # Запись до отправки сохраняет инвариант при выключении процесса и при
         # потере ответа. Восстановление читается только через thread/read.
@@ -3056,8 +3076,8 @@ class Worker:
         return bool(task and task["meta"].get("status") == _review_status(pipeline)
                     and not stall_of(task["meta"])["paused"])
 
-    def _fail(self, run: dict, detail: str) -> None:
-        self.store.fail(run["id"], detail)
+    def _fail(self, run: dict, detail: str, *, environment: bool = False) -> None:
+        self.store.fail(run["id"], detail, environment=environment)
         if run["kind"] == "conflict":
             work = self.store.workspace(Path(run["tasks_dir"]), run["task_id"])
             if work:
