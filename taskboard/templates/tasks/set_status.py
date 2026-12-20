@@ -3633,7 +3633,7 @@ def _start_route(tasks_dir: Path, task_id: str | None = None,
     if harness == "codex":
         task = task_id or "TASK-NNN"
         return {
-            "route": "codex", "harness": harness,
+            "route": "dispatcher", "harness": harness,
             "guidance": f"Для нового поручения сначала вызовите `py tasks/set_status.py dispatch start {task}`. "
                         "Выданное поручение продолжайте в рабочей папке задачи.",
         }
