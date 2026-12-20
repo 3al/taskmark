@@ -2813,6 +2813,112 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(len(self.codex.sent), 2)
         self.assertEqual(self.command("inbox")["events"][0]["kind"], "summary")
 
+    def unloaded_delivery(self, kind):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        self.codex.turn(session, "second", "completed")
+        if kind == "return":
+            self.command("checked", "TASK-042", "Проверено", source=session)
+            self.task("TASK-042", "testing")
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "ready")
+            self.command("return", "TASK-042", "Замечание", "--request-id", "return-unloaded")
+            self.assertEqual(self.state()["state"], "reconcile")
+        else:
+            target = self.open_reply_target(session)
+            self.send_reply(target)
+        self.codex.threads[session]["status"] = {"type": "notLoaded"}
+        return self.state()
+
+    def check_unloaded_delivery(self, kind):
+        original = self.unloaded_delivery(kind)
+        session = original["session_id"]
+        counts = []
+        with patch.object(self.codex, "resume_thread", wraps=self.codex.resume_thread) as resume:
+            for _ in range(3):
+                self.worker.tick()
+                counts.append(len(self.codex.sent) - 1)
+                # Между опросами Codex может снова выгрузить простаивающую сессию.
+                thread = self.codex.threads[session]
+                if thread["status"]["type"] == "idle":
+                    thread["status"] = {"type": "notLoaded"}
+            self.assertEqual(counts, [1, 1, 1])
+            resume.assert_called_once_with(session)
+        after = self.request_run("status")["dispatch"]
+        for key in ("run_id", "session_id", "cwd"):
+            self.assertEqual(after[key], original[key])
+        self.assertEqual((after["state"], after["turn_id"]), ("running", "turn-3"))
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.assertIn("Замечание" if kind == "return" else "Берём синий", self.codex.sent[-1][1])
+        if kind == "reply":
+            self.assertEqual(after["replies"][0]["state"], "delivered")
+
+    def test_unloaded_return_progresses_once(self):
+        self.check_unloaded_delivery("return")
+
+    def test_unloaded_reply_progresses_once(self):
+        self.check_unloaded_delivery("reply")
+
+    def check_unloaded_lost_confirmation(self, kind):
+        original = self.unloaded_delivery(kind)
+        self.codex.lose_response = True
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.codex.lose_response = False
+        self.worker.tick()
+        self.worker.tick()
+        info = self.request_run("status")["dispatch"]
+        self.assertEqual(info["session_id"], original["session_id"])
+        self.assertEqual((info["state"], info["turn_id"]), ("running", "turn-3"))
+        if kind == "return":
+            self.assertEqual(info["lead_action"]["state"], "started")
+        else:
+            self.assertEqual(info["replies"][0]["state"], "delivered")
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_unloaded_return_lost_confirmation(self):
+        self.check_unloaded_lost_confirmation("return")
+
+    def test_unloaded_reply_lost_confirmation(self):
+        self.check_unloaded_lost_confirmation("reply")
+
+    def test_unloaded_return_stops_on_changed_turn(self):
+        self.unloaded_delivery("return")
+
+        def changed(session):
+            self.codex.turn(session, "other", "completed")
+
+        with patch.object(self.codex, "resume_thread", side_effect=changed):
+            self.worker.tick()
+            self.worker.tick()
+        action = self.request_run("status")["dispatch"]["lead_action"]
+        self.assertEqual(action["state"], "failed")
+        self.assertIn("изменился", action["detail"])
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_unloaded_return_reports_still_unloaded(self):
+        self.unloaded_delivery("return")
+        with patch.object(self.codex, "resume_thread") as resume:
+            for _ in range(3):
+                self.worker.tick()
+            self.assertEqual(resume.call_count, 1)
+        info = self.request_run("status")["dispatch"]
+        self.assertEqual(info["lead_action"]["state"], "failed")
+        self.assertIn("notLoaded", info["lead_action"]["detail"])
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_unloaded_reply_reports_resume_refusal(self):
+        self.unloaded_delivery("reply")
+        with patch.object(self.codex, "resume_thread", side_effect=dispatch_codex.Rejected("занято")) as resume:
+            for _ in range(3):
+                self.worker.tick()
+            self.assertEqual(resume.call_count, 1)
+        info = self.request_run("status")["dispatch"]
+        self.assertEqual(info["replies"][0]["state"], "failed")
+        self.assertTrue(any(e["kind"] == "blocked" and "занято" in e["text"] for e in info["events"]))
+        self.assertEqual(len(self.codex.sent), 1)
+
     def test_lead_resumes_interrupted_turn_and_returns_review_in_the_same_workspace(self):
         session = self.launch()
         original = self.command("status", "TASK-042")["dispatch"]

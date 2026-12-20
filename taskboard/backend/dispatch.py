@@ -2511,12 +2511,11 @@ class Worker:
         message = self._observe_messages(run, thread)
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
             return
-        reply_started = self._deliver_replies(run, thread)
-        if reply_started is None:
-            return  # Ответ ждёт восстановления окружения, сохраним причину.
+        if self._deliver_replies(run, thread):
+            return  # Снимок до отправки не должен затереть новый ход или причину отказа.
         if self._deliver_lead_action(run, thread):
             return
-        if message and not reply_started and self._deliver_message(run, thread, message):
+        if message and self._deliver_message(run, thread, message):
             return
         turns = thread.get("turns") or []
         if not turns:
@@ -2709,6 +2708,29 @@ class Worker:
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
         return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}"
 
+    def _resume_for_delivery(self, run: dict, thread: dict) -> None:
+        """Сверить результат загрузки до захвата запроса и отправки turn/start."""
+        session = run["session_id"]
+        previous = (thread.get("turns") or [{}])[-1].get("id")
+        try:
+            self.codex.resume_thread(session)
+            current = self.codex.read(session)
+        except dispatch_codex.Unavailable as exc:
+            raise dispatch_codex.Rejected("Не удалось подтвердить загрузку исходной сессии Codex.") from exc
+        status = (current.get("status") or {}).get("type")
+        latest = (current.get("turns") or [{}])[-1]
+        if status != "idle":
+            raise dispatch_codex.Rejected(f"После загрузки исходная сессия Codex не готова ({status}).")
+        if current.get("id", session) != session:
+            raise dispatch_codex.Rejected("Codex вернул другую сессию после загрузки.")
+        if current.get("cwd") != thread.get("cwd"):
+            raise dispatch_codex.Rejected("При загрузке изменилась рабочая папка сессии Codex.")
+        if latest.get("id") != previous or latest.get("status") == "inProgress":
+            raise dispatch_codex.Rejected("При загрузке изменился последний ход Codex. Сверьте историю сессии.")
+        problem = self._environment_problem(run)
+        if problem:
+            raise dispatch_codex.Rejected(problem)
+
     def _deliver_lead_action(self, run: dict, thread: dict) -> bool:
         action = self.store.active_lead_action(run["id"])
         if not action:
@@ -2768,8 +2790,10 @@ class Worker:
             return False
         try:
             if status == "notLoaded":
-                self.codex.resume_thread(run["session_id"])
-                return True
+                if kind != "return":
+                    self.codex.resume_thread(run["session_id"])
+                    return True
+                self._resume_for_delivery(run, thread)
             if not self.store.update_lead_action(action, "verifying"):
                 return True
             action["state"] = "verifying"
@@ -2794,8 +2818,7 @@ class Worker:
             self.store.observe_participant(run["session_id"], "working")
         return True
 
-    def _deliver_replies(self, run: dict, thread: dict) -> bool | None:
-        started = False
+    def _deliver_replies(self, run: dict, thread: dict) -> bool:
         for reply in self.store.pending_replies(run["id"]):
             message = dispatch_codex.reply_input(reply)
             if reply["question_kind"] == "recovery_question":
@@ -2823,25 +2846,29 @@ class Worker:
                 if run["detail"] != problem:
                     self.store.record_blocked(run["id"], problem, f"environment:{reply['id']}:{problem}")
                     self._update_state(run, "idle", detail=problem)
-                return None
-            if status == "notLoaded":
-                try:
-                    self.codex.resume_thread(run["session_id"])
-                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
-                    pass
-                continue
-            if status != "idle" or not self.store.claim_reply(reply):
-                continue
-            started = True
+                return True
+            claimed = False
             try:
-                self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
-            except dispatch_codex.Rejected:
-                self.store.set_reply_state(reply, "failed")
+                if status == "notLoaded":
+                    self._resume_for_delivery(run, thread)
+                claimed = self.store.claim_reply(reply)
+                if not claimed:
+                    continue
+                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
+            except dispatch_codex.Rejected as exc:
+                if claimed or self.store.claim_reply(reply):
+                    self.store.set_reply_state(reply, "failed")
+                    detail = f"Не удалось передать ответ в исходную сессию Codex. {exc}"
+                    self.store.record_blocked(run["id"], detail, f"reply:{reply['id']}")
+                    self._update_state(run, "idle", detail=detail)
             except dispatch_codex.Unavailable:
                 pass  # Исход неизвестен. Сверяем запись, не отправляя второй раз.
+            else:
+                self._update_state(run, "running", turn_id=turn_id, detail=None)
             if self.on_change is not None:
                 self.on_change()
-        return started
+            return True
+        return False
 
     def _observe_messages(self, run: dict, thread: dict, *, stale: bool = False) -> dict | None:
         messages = [row for row in self.store.pending_messages(run["id"]) if row["session_id"] == run["session_id"]]
