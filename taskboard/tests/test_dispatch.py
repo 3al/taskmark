@@ -236,6 +236,54 @@ class DispatchTest(unittest.TestCase):
     def enable(self):
         return api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": True}))
 
+    def test_autonomy_readiness(self):
+        self.git("branch", "main")
+        before = self.git("branch", "--list")
+        check = api.api_autonomy_check(api.ConfigIn(updates={}))
+        self.assertEqual(check["target"], "dev")
+        self.assertTrue(check["ready"])
+        config.save_project_config(self.tasks, {"integration_branch": "", "release_script": ""})
+        check = api.api_autonomy_check(api.ConfigIn(updates={}))
+        self.assertFalse(check["ready"])
+        self.assertEqual(check["current"], "dev")
+        self.assertIn("main", check["branches"])
+        self.assertEqual(before, self.git("branch", "--list"))
+        self.assertFalse(self.path.exists())
+        with self.assertRaises(HTTPException):
+            self.enable()
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": True, "autonomy_branch": "main"}))
+        work = dispatch.store.prepare_workspace(self.tasks, "TASK-042")
+        self.assertEqual(work["target"], "refs/heads/main")
+        api.api_save_config(api.ConfigIn(updates={"autonomy_branch": "dev"}))
+        self.assertEqual(dispatch.store.prepare_workspace(self.tasks, "TASK-042")["target"], work["target"])
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.assertEqual(api.api_get_config()["integration_branch"], "")
+        self.assertEqual(api.api_get_config()["release_script"], "")
+
+    def test_autonomy_missing_branch(self):
+        self.git("branch", "other")
+        config.save_project_config(self.tasks, {"integration_branch": "other"})
+        self.enable()
+        self.git("branch", "-d", "other")
+        check = api.api_autonomy_check(api.ConfigIn(updates={}))
+        self.assertIn("other", check["error"])
+        with self.assertRaisesRegex(dispatch.dispatch_git.WorkspaceError, "other"):
+            dispatch.store.prepare_workspace(self.tasks, "TASK-042")
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.assertEqual(api.api_get_config()["integration_branch"], "other")
+
+    def test_autonomy_rejects_tracked_tasks_and_missing_git(self):
+        body = api.ConfigIn(updates={})
+        with patch("backend.dispatch_git.subprocess.run", side_effect=FileNotFoundError):
+            self.assertIn("PATH", api.api_autonomy_check(body)["error"])
+        self.git("add", "-f", "tasks/set_status.py")
+        self.assertIn("папку задач", api.api_autonomy_check(body)["error"])
+        with self.assertRaises(HTTPException):
+            self.enable()
+        self.assertFalse(api.api_get_config()["autonomy_enabled"])
+        self.git("restore", "--staged", "tasks/set_status.py")
+        self.assertTrue(api.api_autonomy_check(body)["ready"])
+
     def queue_board(self, *task_ids, tasks=None):
         (tasks or self.tasks).joinpath("board.md").write_text(
             "## To Do\n\n" + "".join(f"- {task_id} · [Проверка]({task_id}-fixture.md)\n"

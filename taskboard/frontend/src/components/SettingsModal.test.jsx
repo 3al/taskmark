@@ -7,18 +7,25 @@ let state
 let enableError
 let configError
 let configValues
+let checkError
 const warning = 'Автозапуск отключён средствами Windows. Установите галочку и нажмите «Сохранить» или разрешите taskboard в Диспетчере задач → Автозагрузка приложений.'
 
 beforeEach(() => {
   localStorage.clear()
   enableError = null
   configError = null
+  checkError = ''
   configValues = { port: 8765 }
   state = { supported: true, registered: true, enabled: false, stale: false,
             disabled_by_windows: true, warning, hint: '' }
   vi.stubGlobal('fetch', vi.fn(async (url, options = {}) => {
     const path = new URL(url, 'http://test').pathname
     let body = {}
+    if (path === '/api/config/autonomy') {
+      const { integration_branch, autonomy_branch } = JSON.parse(options.body).updates
+      const target = integration_branch || autonomy_branch
+      body = { ready: !!target && !checkError, target, branches: ['main', 'other'], current: 'main', error: checkError }
+    }
     if (path === '/api/config') {
       if (options.method === 'POST') {
         if (configError) return { ok: false, json: async () => ({ detail: configError }) }
@@ -54,7 +61,7 @@ const changes = () => fetch.mock.calls.filter(([url, options]) => url === '/api/
   && options.method === 'POST')
 
 test('автономность проекта выключена до выбора и сохраняется по кнопке', async () => {
-  configValues = { ...configValues, autonomy_enabled: false }
+  configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
   const onClose = vi.fn()
   render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
   const mode = await screen.findByRole('checkbox', { name: /Автономный режим Codex/ })
@@ -62,9 +69,33 @@ test('автономность проекта выключена до выбор
   fireEvent.click(mode)
   const saved = () => fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
   expect(saved()).toBeUndefined()
+  await screen.findByText(/Правки попадут в ветку «dev»/)
   fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
   expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
+})
+
+test('после исправления ошибки ветку поручений подтверждают отдельно от выпуска', async () => {
+  configValues = { autonomy_enabled: false, integration_branch: '', release_script: 'release.py' }
+  checkError = 'Проверьте Git'
+  render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
+  fireEvent.click(await screen.findByRole('checkbox', { name: /Автономный режим Codex/ }))
+  await screen.findByText('Проверьте Git')
+  const save = screen.getByRole('button', { name: 'Сохранить' })
+  expect(save.disabled).toBe(true)
+  checkError = ''
+  fireEvent.click(screen.getByText('Повторить проверку'))
+  fireEvent.click(await screen.findByText('Использовать «main»'))
+  await screen.findByText(/Правки попадут в ветку «main»/)
+  fireEvent.change(screen.getByLabelText('Ветка для поручений'), { target: { value: 'other' } })
+  await screen.findByText(/Правки попадут в ветку «other»/)
+  fireEvent.click(save)
+  await waitFor(() => {
+    const saved = fetch.mock.calls.find(([url, opts]) => url === '/api/config' && opts?.method === 'POST')
+    expect(JSON.parse(saved[1].body).updates).toMatchObject({
+      integration_branch: '', release_script: 'release.py', autonomy_branch: 'other',
+    })
+  })
 })
 
 test('галочка остаётся черновиком и отменяется при закрытии', async () => {

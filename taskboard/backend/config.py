@@ -309,7 +309,7 @@ SECRET_KEYS = {"telegram_token", "telegram_proxy"}
 
 PROJECT_KEYS = {"pipeline", "actions", "statuses", "requires", "release_script",
                 "integration_branch", "dnd_full_board", "harnesses", "vault", "delete_tasks",
-                "autonomy_enabled",
+                "autonomy_enabled", "autonomy_branch",
                 # Ходить ли агенту во внешний форж — свойство репозитория и
                 # договорённостей вокруг него, а не инструмента
                 "review_sources",

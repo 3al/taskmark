@@ -589,6 +589,20 @@ def api_get_config() -> dict:
     return cfg
 
 
+def _validate_branches(updates: dict) -> None:
+    for key in ("integration_branch", "autonomy_branch"):
+        if key in updates and not isinstance(updates[key], str):
+            raise HTTPException(400, "Укажите имя ветки строкой.")
+
+
+@app.post("/api/config/autonomy")
+def api_autonomy_check(body: ConfigIn) -> dict:
+    """Проверить готовность проекта к автономным поручениям без запуска."""
+    tasks_dir, cfg = _ctx()
+    _validate_branches(body.updates)
+    return dispatch.dispatch_git.readiness(tasks_dir, {**cfg, **body.updates})
+
+
 @app.post("/api/config")
 def api_save_config(body: ConfigIn) -> dict:
     """Сохранить конфиг инструмента и активного проекта."""
@@ -649,6 +663,16 @@ def api_save_config(body: ConfigIn) -> dict:
         elif type(updates[dispatch.SETTING]) is not bool:
             raise HTTPException(400, "Автономный режим Codex включается галочкой.")
     old_cfg = load_project_config(tasks_dir) if tasks_dir else load_global_config()
+    if not tasks_dir:
+        updates.pop("autonomy_branch", None)
+    _validate_branches(updates)
+    proposed = {**old_cfg, **updates}
+    branch_changed = any(proposed.get(key) != old_cfg.get(key)
+                         for key in ("integration_branch", "autonomy_branch"))
+    if tasks_dir and proposed.get(dispatch.SETTING) and (branch_changed or not old_cfg.get(dispatch.SETTING)):
+        check = dispatch.dispatch_git.readiness(tasks_dir, proposed)
+        if not check["ready"]:
+            raise HTTPException(400, check.get("error") or "Подтвердите ветку для поручений.")
 
     # Плоское состояние старых версий принадлежит прежнему боту. Привязываем
     # его до записи нового токена, иначе смена токена унаследует чужой курсор.

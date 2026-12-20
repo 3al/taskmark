@@ -42,7 +42,7 @@ def git(cwd: Path, *args: str, check: bool = True, data: str | None = None,
             env=None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)},
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise WorkspaceError("Git недоступен или не ответил вовремя.") from exc
+        raise WorkspaceError("Git недоступен или не ответил вовремя. Проверьте установку Git и PATH.") from exc
     if check and result.returncode:
         explanation = result.stderr.strip() or result.stdout.strip()
         raise WorkspaceError(f"Git: {explanation[:1000]}")
@@ -68,22 +68,59 @@ def registered_worktrees(root: Path) -> dict[str, Path]:
     return {ref: path for path, ref in _worktree_entries(root) if ref is not None}
 
 
-def plan(tasks_dir: Path, branch: str, key: str) -> tuple[Path, str, str]:
+def target_branch(cfg: dict) -> str:
+    return (cfg.get("integration_branch") or "").strip() or (cfg.get("autonomy_branch") or "").strip()
+
+
+def check_repository(tasks_dir: Path) -> None:
     root = tasks_dir.parent
-    if Path(value(root, "rev-parse", "--show-toplevel")).resolve() != root:
-        raise WorkspaceError("Папка проекта должна быть корнем Git-репозитория.")
+    top = git(root, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode or Path(top.stdout.strip()).resolve() != root:
+        raise WorkspaceError("Откройте проект в корне доступного Git-репозитория.")
     help_text = git(root, "merge-tree", "-h", check=False)
     if "--write-tree" not in help_text.stdout + help_text.stderr:
         raise WorkspaceError("Для интеграции рабочих копий нужен Git 2.38 или новее.")
     if value(root, "ls-files", "--", tasks_dir.name):
-        raise WorkspaceError("Общая папка задач должна находиться вне файлов, отслеживаемых Git.")
+        raise WorkspaceError("Исключите общую папку задач из отслеживания Git в проекте.")
+
+
+def check_branch(tasks_dir: Path, branch: str) -> tuple[str, str]:
+    root = tasks_dir.parent
     ref = "refs/heads/" + branch
-    git(root, "check-ref-format", ref)
-    if not branch or git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode:
-        raise WorkspaceError("Укажите существующую интеграционную ветку проекта.")
+    if not branch:
+        raise WorkspaceError("Выберите существующую локальную ветку для поручений.")
+    if ("\0" in branch or git(root, "check-ref-format", ref, check=False).returncode
+            or git(root, "show-ref", "--verify", "--quiet", ref, check=False).returncode):
+        raise WorkspaceError(f"Локальная ветка «{branch}» не найдена. Восстановите её или выберите другую в настройках.")
     if value(root, "ls-tree", ref, "--", tasks_dir.name):
-        raise WorkspaceError("Интеграционная ветка отслеживает общую папку задач.")
-    return root / WORKTREES / key, ref, head(root, ref)
+        raise WorkspaceError(f"Исключите общую папку задач из отслеживания Git в ветке «{branch}».")
+    return ref, head(root, ref)
+
+
+def plan(tasks_dir: Path, branch: str, key: str) -> tuple[Path, str, str]:
+    check_repository(tasks_dir)
+    ref, base = check_branch(tasks_dir, branch)
+    return tasks_dir.parent / WORKTREES / key, ref, base
+
+
+def readiness(tasks_dir: Path, cfg: dict) -> dict:
+    root = tasks_dir.parent
+    target = target_branch(cfg)
+    result = {"ready": False, "target": target, "branches": [], "current": ""}
+    try:
+        check_repository(tasks_dir)
+        if not (cfg.get("integration_branch") or "").strip():
+            result["branches"] = value(root, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/").splitlines()
+            result["current"] = git(root, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
+            if not target and result["branches"]:
+                return result
+            if not result["branches"]:
+                raise WorkspaceError("Нет локальных веток. Создайте первый коммит или получите ветку проекта.")
+        check_branch(tasks_dir, target)
+        result["ready"] = True
+    except WorkspaceError as exc:
+        result["error"] = str(exc)
+    return result
 
 
 def _link_tasks(path: Path, target: Path) -> None:

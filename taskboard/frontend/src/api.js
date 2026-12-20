@@ -133,6 +133,9 @@ export const api = {
       body: JSON.stringify({ part, name, action }),
     }),
   getConfig: () => request('/api/config'),
+  checkAutonomy: (updates) => request('/api/config/autonomy', {
+    method: 'POST', body: JSON.stringify({ updates }),
+  }),
   pipeline: () => request('/api/pipeline'),
   pipelineSources: () => request('/api/pipeline/sources'),
   // Известные исполнители: список общий для всех проектов машины и
