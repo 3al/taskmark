@@ -61,6 +61,7 @@ def _git(*args: str, stdin: bytes | None = None,
          timeout: int = 60) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(["git", *args], cwd=str(TOOL_ROOT), input=stdin,
+                              stdin=subprocess.DEVNULL if stdin is None else None,
                               capture_output=True, timeout=timeout,
                               creationflags=no_window_flags())
     except (OSError, subprocess.SubprocessError):
