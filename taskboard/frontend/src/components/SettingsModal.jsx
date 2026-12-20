@@ -63,18 +63,36 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
   const [original, setOriginal] = useState(null)
   const [readiness, setReadiness] = useState(null)
   const [retry, setRetry] = useState(0)
+  const [branches, setBranches] = useState([])
+  const [previousBranch, setPreviousBranch] = useState('')
+  const [focusField, setFocusField] = useState('')
+  const goToBranch = (key, id) => {
+    setFocusField(id)
+    openTab(key)
+  }
+  useEffect(() => {
+    if (focusField) {
+      document.getElementById(focusField)?.focus()
+      setFocusField('')
+    }
+  }, [focusField, tab])
   const enabled = config?.autonomy_enabled
   const integration = (config?.integration_branch || '').trim()
   const branch = config?.autonomy_branch || ''
-  const needsCheck = enabled && (!original?.autonomy_enabled ||
+  const suggested = branches.includes(previousBranch) ? previousBranch : readiness?.current
+  const needsCheck = enabled && (!integration && !branch || !original?.autonomy_enabled ||
     integration !== (original.integration_branch || '').trim() || branch !== (original.autonomy_branch || ''))
 
   useEffect(() => {
     setReadiness(null)
-    if (!enabled) return
+    if (typeof enabled !== 'boolean') return
     let active = true
     api.checkAutonomy({ integration_branch: integration, autonomy_branch: branch })
-      .then(result => { if (active) setReadiness(result) })
+      .then(result => {
+        if (!active) return
+        setBranches(result.branches || [])
+        setReadiness(result)
+      })
       .catch(error => { if (active) setReadiness({ error: error.message }) })
     return () => { active = false }
   }, [enabled, integration, branch, retry])
@@ -323,7 +341,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     // Не выбраны — не подменяем «не спрашивали» на «обе среды не нужны»
     ...(config.harnesses ? { harnesses: config.harnesses } : {}),
     ...(typeof config.autonomy_enabled === 'boolean' ? { autonomy_enabled: config.autonomy_enabled } : {}),
-    ...(!integration && enabled && branch ? { autonomy_branch: branch } : {}),
+    ...(branch !== (original?.autonomy_branch || '') ? { autonomy_branch: branch } : {}),
     vault: !!config.vault,
     review_sources: !!config.review_sources,
     scenarios: !!config.scenarios,
@@ -970,29 +988,43 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       </span>
                     </label>
                   )}
-                  {enabled && (
-                    <div className="ml-6 mt-2 space-y-2 text-xs break-words" aria-live="polite">
-                      {!readiness && <p>Проверяем Git и папку задач…</p>}
-                      {readiness?.ready && <p className="text-emerald-400">Правки попадут в ветку «{readiness.target}».</p>}
-                      {readiness?.error && <p className="text-amber-400">{readiness.error}</p>}
-                      {!integration && readiness?.branches?.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <select aria-label="Ветка для поручений" value={branch}
+                  {typeof enabled === 'boolean' && (
+                    <div className="ml-6 mt-1 text-[11px] font-normal text-zinc-400 break-words">
+                      <div className="h-10 overflow-y-auto" aria-live="polite">
+                        {integration && <button className="float-right ml-2 text-sky-400 hover:underline"
+                          onClick={() => goToBranch('release', 'integration-branch')}>Изменить</button>}
+                        {!enabled && <span>Автономный режим выключен.</span>}
+                        {enabled && !readiness && <span>Проверяем Git и папку задач…</span>}
+                        {enabled && readiness?.ready && <span className="text-emerald-400">
+                          {integration
+                            ? `Настроена интеграционная ветка ${integration}. Правки сначала будут попадать в нее.`
+                            : `Правки попадут в ветку «${readiness.target}».`}
+                        </span>}
+                        {enabled && readiness?.error && <>
+                          <span className="text-amber-400">{readiness.error}</span>{' '}
+                          <button className="text-sky-400" onClick={() => setRetry(n => n + 1)}>
+                            Повторить проверку
+                          </button>
+                        </>}
+                        {enabled && readiness && !readiness.ready && !readiness.error &&
+                          <span>Подтвердите предложенную ветку или выберите другую.</span>}
+                      </div>
+                      {!integration && (
+                        <div className="flex items-center gap-2">
+                          <select id="autonomy-branch" aria-label="Ветка для поручений" value={branch} disabled={!enabled}
                             onChange={e => set('autonomy_branch', e.target.value)}
-                            className="max-w-full rounded border border-zinc-700 bg-zinc-900 p-1">
+                            className="min-w-0 max-w-full rounded border border-zinc-700 bg-zinc-900 p-1 disabled:opacity-50">
                             <option value="">Выберите ветку для поручений</option>
-                            {readiness.branches.map(name => <option key={name} value={name}>{name}</option>)}
+                            {branches.map(name => <option key={name} value={name}>{name}</option>)}
                           </select>
-                          {!branch && readiness.branches.includes(readiness.current) && (
-                            <button className="text-sky-400" onClick={() => set('autonomy_branch', readiness.current)}>
-                              Использовать «{readiness.current}»
+                          {!branch && branches.includes(suggested) && (
+                            <button disabled={!enabled} className="truncate text-sky-400 disabled:opacity-50"
+                              onClick={() => set('autonomy_branch', suggested)}>
+                              Использовать «{suggested}»
                             </button>
                           )}
                         </div>
                       )}
-                      {readiness?.error && <button className="text-sky-400" onClick={() => setRetry(n => n + 1)}>
-                        Повторить проверку
-                      </button>}
                     </div>
                   )}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
@@ -1149,15 +1181,27 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                   </div>
 
                   <span className={`${label} mt-4`}>Интеграционная ветка</span>
-                  <input
-                    className={field}
-                    placeholder="выключено"
-                    value={config.integration_branch ?? ''}
-                    onChange={(e) => set('integration_branch', e.target.value)}
-                  />
+                  <select id="integration-branch" aria-label="Интеграционная ветка" className={field}
+                    value={integration} onChange={(e) => {
+                      if (!e.target.value) setPreviousBranch(integration)
+                      set('integration_branch', e.target.value)
+                    }}>
+                    <option value="">Не настроена</option>
+                    {integration && !branches.includes(integration) &&
+                      <option disabled value={integration}>{integration} (недоступна)</option>}
+                    {branches.map(name => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                  {enabled && !integration && (!branch || readiness?.error) && (
+                    <div className="mt-1 text-[11px] text-amber-400">
+                      Для сохранения с включённой автономностью нужна доступная ветка для поручений.{' '}
+                      <button className="text-sky-400 hover:underline"
+                        onClick={() => goToBranch('agentic', 'autonomy-branch')}>Выбрать в «Агентах»</button>
+                    </div>
+                  )}
                   <div className="text-[11px] text-zinc-400 mt-1">
                     Ветка, куда коммитится проверенное. В выпуск попадают только коммиты
-                    отобранных задач. Пусто — выпускается вся текущая ветка.
+                    отобранных задач. При выборе «Не настроена» выпускается вся текущая ветка
+                    без отбора коммитов задач.
                     {onOpenHelp && (
                       <button
                         className="ml-1 text-sky-500 hover:text-sky-400"
