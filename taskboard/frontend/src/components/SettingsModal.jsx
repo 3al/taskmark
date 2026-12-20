@@ -60,6 +60,24 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     localStorage.setItem(TAB_KEY, key)
   }
   const [config, setConfig] = useState(null)
+  const [original, setOriginal] = useState(null)
+  const [readiness, setReadiness] = useState(null)
+  const [retry, setRetry] = useState(0)
+  const enabled = config?.autonomy_enabled
+  const integration = (config?.integration_branch || '').trim()
+  const branch = config?.autonomy_branch || ''
+  const needsCheck = enabled && (!original?.autonomy_enabled ||
+    integration !== (original.integration_branch || '').trim() || branch !== (original.autonomy_branch || ''))
+
+  useEffect(() => {
+    setReadiness(null)
+    if (!enabled) return
+    let active = true
+    api.checkAutonomy({ integration_branch: integration, autonomy_branch: branch })
+      .then(result => { if (active) setReadiness(result) })
+      .catch(error => { if (active) setReadiness({ error: error.message }) })
+    return () => { active = false }
+  }, [enabled, integration, branch, retry])
   const [pipeline, setPipelineState] = useState(null)
   const [catalog, setCatalog] = useState([])
   const [sources, setSources] = useState([])
@@ -121,7 +139,10 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
   }
 
   useEffect(() => {
-    api.getConfig().then(setConfig).catch((e) => setError(e.message))
+    api.getConfig().then(data => {
+      setOriginal(data)
+      setConfig(data)
+    }).catch((e) => setError(e.message))
     api.pipeline()
       .then((data) => {
         setPipelineState({ pipeline: data.pipeline, actions: data.actions })
@@ -302,6 +323,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     // Не выбраны — не подменяем «не спрашивали» на «обе среды не нужны»
     ...(config.harnesses ? { harnesses: config.harnesses } : {}),
     ...(typeof config.autonomy_enabled === 'boolean' ? { autonomy_enabled: config.autonomy_enabled } : {}),
+    ...(!integration && enabled && branch ? { autonomy_branch: branch } : {}),
     vault: !!config.vault,
     review_sources: !!config.review_sources,
     scenarios: !!config.scenarios,
@@ -948,6 +970,31 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       </span>
                     </label>
                   )}
+                  {enabled && (
+                    <div className="ml-6 mt-2 space-y-2 text-xs break-words" aria-live="polite">
+                      {!readiness && <p>Проверяем Git и папку задач…</p>}
+                      {readiness?.ready && <p className="text-emerald-400">Правки попадут в ветку «{readiness.target}».</p>}
+                      {readiness?.error && <p className="text-amber-400">{readiness.error}</p>}
+                      {!integration && readiness?.branches?.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select aria-label="Ветка для поручений" value={branch}
+                            onChange={e => set('autonomy_branch', e.target.value)}
+                            className="max-w-full rounded border border-zinc-700 bg-zinc-900 p-1">
+                            <option value="">Выберите ветку для поручений</option>
+                            {readiness.branches.map(name => <option key={name} value={name}>{name}</option>)}
+                          </select>
+                          {!branch && readiness.branches.includes(readiness.current) && (
+                            <button className="text-sky-400" onClick={() => set('autonomy_branch', readiness.current)}>
+                              Использовать «{readiness.current}»
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {readiness?.error && <button className="text-sky-400" onClick={() => setRetry(n => n + 1)}>
+                        Повторить проверку
+                      </button>}
+                    </div>
+                  )}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
                       диалогом, но передумать можно только здесь */}
                   <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-2">
@@ -1534,7 +1581,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
           </button>
           <button
             onClick={check}
-            disabled={busy || !config}
+            disabled={busy || !config || (needsCheck && !readiness?.ready)}
             className="px-4 py-2 text-sm font-medium bg-sky-600 hover:bg-sky-500 disabled:opacity-50 rounded-lg"
           >
             {busy ? 'Сохраняю…' : 'Сохранить'}

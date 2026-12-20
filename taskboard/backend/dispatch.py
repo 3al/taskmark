@@ -653,7 +653,7 @@ class Store:
 
     @staticmethod
     def _reserve_workspace(db, tasks_dir: Path, task_id: str) -> dict:
-        configured = config.load_project_config(tasks_dir).get("integration_branch")
+        configured = dispatch_git.target_branch(config.load_project_config(tasks_dir))
         key = f"{task_id}-{uuid4().hex[:12]}"
         cwd, target, base = dispatch_git.plan(tasks_dir, (configured or "").strip(), key)
         db.execute("""
