@@ -11,8 +11,10 @@ TASK-014: обновление больше не выбирает между «�
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -25,6 +27,35 @@ from backend.scaffold import (RULES_CLOSE, SKILLS_TEMPLATES, agentic_diff,  # no
                               resolved_base, scaffold_project,
                               strip_optional_blocks)
 from backend.validator import validate_project  # noqa: E402
+
+
+class GitInputTest(unittest.TestCase):
+    def test_git_завершается_при_открытом_канале_диспетчера(self):
+        worker = """
+import sys, threading
+from pathlib import Path
+from backend import template_history
+template_history.TOOL_ROOT = Path(sys.argv[1]).parent
+reader = threading.Thread(target=sys.stdin.buffer.read)
+reader.start()
+result = template_history._git('rev-parse', '--git-dir')
+if result and result.returncode == 0:
+    Path(sys.argv[1]).touch()
+reader.join()
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["git", "init", "--quiet", folder], check=True)
+            marker = Path(folder) / "ready"
+            with subprocess.Popen([sys.executable, "-c", worker, str(marker)],
+                                  cwd=Path(__file__).resolve().parents[1],
+                                  stdin=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline and process.poll() is None:
+                        time.sleep(0.05)
+                    self.assertTrue(marker.exists(), "Git ждёт закрытия служебного канала")
+                finally:
+                    process.communicate(timeout=15)
 
 
 class BaselineTestCase(unittest.TestCase):
