@@ -91,7 +91,7 @@
 своей среды. Подставь номер карточки вместо `TASK-NNN`.
 
 - **OpenCode.** Перед правками и переводом карточки выполни `py tasks/set_status.py dispatch start TASK-NNN --harness opencode`.
-- **Codex.** Перед запуском проверь поле `start_route` в ответе `py tasks/set_status.py --list` и следуй его указанию.
+- **Codex.** Перед запуском проверь поле `start_route` в ответе `py tasks/set_status.py --list` и следуй его указанию. `route: dispatcher` и прежнее `route: codex` означают запуск через диспетчер. Среда указана в `harness`.
 
 При ответе `route: local` продолжай обычный `start-task`. При отказе сообщи
 причину и остановись до новой просьбы. На macOS и Linux используй `python3`,
