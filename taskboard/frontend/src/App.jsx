@@ -82,6 +82,18 @@ export default function App() {
   const [board, setBoard] = useState(undefined)
   const [health, setHealth] = useState(null)
   const [projects, setProjects] = useState({ active: null, projects: [], loaded: false })
+  useEffect(() => {
+    if (!projects.dispatcher_available || !projects.active) return
+    function wake() {
+      if (!document.hidden) api.wakeDispatch().catch(() => {})
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('focus', wake)
+    return () => {
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('focus', wake)
+    }
+  }, [projects.active, projects.dispatcher_available])
   const brainstorms = useBrainstorm(null, projects.active)
   const brainstorming = useMemo(() => new Set(brainstorms.items.map((s) => s.task)),
                                 [brainstorms.items])

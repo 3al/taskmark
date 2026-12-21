@@ -1242,6 +1242,14 @@ def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
         raise HTTPException(exc.status, str(exc)) from exc
 
 
+@app.post("/api/dispatch/wake")
+def api_dispatch_wake() -> dict:
+    """При возврате на доску приблизить сверку поручений с неизвестным исходом."""
+    tasks_dir, _ = _ctx()
+    dispatch.store.wake_probes(tasks_dir)
+    return {"ok": True}
+
+
 @app.get("/api/dispatch/overview")
 def api_dispatch_overview() -> dict:
     """Панель диспетчера по проектам."""

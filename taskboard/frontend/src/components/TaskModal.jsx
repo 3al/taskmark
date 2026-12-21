@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import BrainstormActivity from './BrainstormActivity'
+import ProbeTimes from './ProbeTimes'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { api } from '../api'
@@ -194,6 +195,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
   const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label)
+    : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
+    : recovery?.reason === 'limit' ? 'Лимит исчерпан'
     : recovery ? label : DISPATCH_LABELS[run.state] || label
   const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
@@ -212,8 +215,9 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {reviewWorkspace?.phase === 'confirmed' && (
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
-      {(recovery?.text || run.detail) && (
-        <p className="whitespace-pre-wrap break-words text-zinc-400">{recovery?.text || run.detail}</p>
+      <ProbeTimes run={run} />
+      {(run.detail || recovery?.text) && (
+        <p className="whitespace-pre-wrap break-words text-zinc-400">{run.detail || recovery?.text}</p>
       )}
       {recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
       {recovery?.owner === 'human' && run.source_session_id && (

@@ -171,6 +171,7 @@ _EXECUTOR_DETAILS = {
     "input": "Ждёт ввода в чате",
     "interrupted": "Ход прервался, поручение ждёт продолжения",
     "stopped": "Ход остановлен по команде пользователя",
+    "limit": "Лимит исчерпан",
     "ready": "Передал результат на проверку",
 }
 _WORK_ACTIONS = {
@@ -206,6 +207,8 @@ def _state(run: dict) -> str:
         return "interrupted"
     if reason == "stopped":
         return "stopped"
+    if reason == "limit":
+        return "limit"
     if reason in {"approval", "input"}:
         return "input"
     return run["state"]

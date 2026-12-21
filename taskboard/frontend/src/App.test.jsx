@@ -43,6 +43,8 @@ function mockNetwork({
         })
       case '/api/board':
         return boardResponse
+      case '/api/dispatch/wake':
+        return jsonResponse({ ok: true })
       case '/api/update/status':
         return jsonResponse({ update_available: false })
       case '/api/license':
@@ -205,6 +207,15 @@ async function openDispatcher() {
   await dialog.findByRole('heading', { name: project.name })
   return dialog
 }
+
+test('возврат на доску запрашивает сверку текущего проекта', async () => {
+  mockNetwork({ active: project, dispatcherAvailable: true })
+  await act(async () => { render(<App />) })
+  fireEvent.focus(window)
+  const [url, options] = fetch.mock.calls.find(([url]) => url.startsWith('/api/dispatch/wake'))
+  expect(new URL(url, location.href).searchParams.get('project')).toBe(project.name)
+  expect(options.method).toBe('POST')
+})
 
 test('смена ведущего разделяет проходы и поручения и подтверждает только выбранное', async () => {
   const { dashboard } = mockDispatcher()
