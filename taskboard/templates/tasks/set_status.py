@@ -763,8 +763,9 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
 
     # Диспетчер может закрыть поручение, увидев новый статус карточки.
     transition_agent = _one_line(agent)
+    transition_run = _note_run(tasks_dir, task_id) if from_status != status else None
     if transition_agent and from_status != status:
-        transition_agent = f"{transition_agent}, {_agent_note_labels(tasks_dir, task_id)}"
+        transition_agent = f"{transition_agent}, {_agent_note_labels(tasks_dir, transition_run)}"
 
     board_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -799,13 +800,13 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
     # подтверждении, и она объясняет уже случившийся переход. Подпись начинает
     # источник, а в скобках уточняются модель и метки агента.
     add_transition(tasks_dir, task_id, _label_of(pipeline, from_status),
-                   _label_of(pipeline, status), transition_agent, manual=bool(manual))
+                   _label_of(pipeline, status), transition_agent, manual=bool(manual), link=transition_run)
 
     # Причина ручного хода — отдельной строкой: подпись говорит, что переход
     # прошёл мимо скилла, а «почему» знает только тот, кто так решил
     if manual and owner:
         note_event(tasks_dir, task_id,
-                   MANUAL_TEXT.format(skill=owner, reason=manual), agent)
+                   MANUAL_TEXT.format(skill=owner, reason=manual), agent, automatic=False)
 
     # Возврат назад: этапы правее цели задача пройдёт заново, и подтверждения
     # прошлой итерации к новой не относятся
@@ -826,7 +827,7 @@ def set_status(tasks_dir: Path, task_id: str, status: str,
                      f"возврат в «{_label_of(pipeline, status)}» — снято "
                      f"подтверждение: "
                      f"{'; '.join(requirement_names(cfg, pipeline, unconfirmed))}",
-                     agent=agent or "set_status.py")
+                     agent=agent or "set_status.py", link=None if manual else transition_run)
 
     note_dependency_status_change(tasks_dir, pipeline, task_id, from_status, status, agent)
 
@@ -1069,7 +1070,7 @@ def _insert_notes_section(lines: list[str]) -> list[str]:
 
 
 def add_note(tasks_dir: Path, task_id: str, text: str,
-             agent: str | None = None, *, annotate_agent: bool = False) -> dict:
+             agent: str | None = None, *, annotate_agent: bool = False, link: dict | None = None) -> dict:
     """Дописать комментарий в конец секции «Комментарии».
 
     agent обязателен: модель — единственное, чего скрипт про агента не знает,
@@ -1092,7 +1093,8 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
                          "из текущей сессии, а не из соседней строки комментариев"}
 
     if annotate_agent:
-        agent = f"{agent} ({_agent_note_labels(tasks_dir, task_id)})"
+        link = _note_run(tasks_dir, task_id)
+        agent = f"{agent} ({_agent_note_labels(tasks_dir, link)})"
     note = f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · {agent} · {text}"
 
     lines = _rename_legacy_notes(path.read_text(encoding="utf-8").splitlines())
@@ -1113,12 +1115,14 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
     lines[start + 1:end] = body
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if link:
+        _publish_note(link, text, automatic=not annotate_agent)
     return {"ok": True, "task": task_id, "file": path.name, "note": note,
             "warnings": check_task_file(path)}
 
 
 def add_transition(tasks_dir: Path, task_id: str, was: str, now: str,
-                   agent: str | None = None, manual: bool = False) -> dict | None:
+                   agent: str | None = None, manual: bool = False, link: dict | None = None) -> dict | None:
     """Записать перевод статуса строкой в «Комментарии».
 
     Пишется **всегда**, а не только когда на этапе объявлены требования:
@@ -1138,7 +1142,7 @@ def add_transition(tasks_dir: Path, task_id: str, was: str, now: str,
     kind = MANUAL_SOURCE if manual else SCRIPT_SOURCE
     source = f"{kind} ({agent})" if agent else kind
     return add_note(tasks_dir, task_id,
-                    TRANSITION_TEXT.format(was=was, now=now), agent=source)
+                    TRANSITION_TEXT.format(was=was, now=now), agent=source, link=None if manual else link)
 
 
 def current_status(tasks_dir: Path, task_id: str) -> str | None:
@@ -1767,7 +1771,8 @@ def _edit_list_field(path: Path, field: str, task_id: str, add: bool) -> None:
     _set_fields(path, {field: format_ids(ids)})
 
 
-def note_event(tasks_dir: Path, task_id: str, text: str, agent: str | None = None) -> None:
+def note_event(tasks_dir: Path, task_id: str, text: str, agent: str | None = None,
+               *, automatic: bool = True) -> None:
     """Записать действие жизненного цикла строкой в «Комментарии».
 
     Подпись — источник, а не модель: модель уточняет его в скобках. Файл задачи,
@@ -1775,7 +1780,7 @@ def note_event(tasks_dir: Path, task_id: str, text: str, agent: str | None = Non
     frontmatter показывает только нынешнее состояние.
     """
     source = f"{SCRIPT_SOURCE} ({agent})" if _one_line(agent) else SCRIPT_SOURCE
-    add_note(tasks_dir, task_id, text, agent=source)
+    add_note(tasks_dir, task_id, text, agent=source, link=_note_run(tasks_dir, task_id) if automatic else None)
 
 
 def note_dependency_status_change(tasks_dir: Path, pipeline: list[dict], task_id: str,
@@ -3664,36 +3669,54 @@ def _start_transition_refusal(tasks_dir: Path, task_id: str, target: str,
     return "" if owner == FIX_SKILL else route["guidance"]
 
 
-def _agent_note_role(tasks_dir: Path, task_id: str) -> str:
+def _note_run(tasks_dir: Path, task_id: str) -> dict | None:
     import sqlite3
 
     session = _dispatch_session()
     if not session:
-        return ""
+        return None
     try:
         run = _read_dispatch_row("""
-            SELECT session_id, source_session_id, kind, state FROM dispatch_runs
+            SELECT id, session_id, source_session_id, kind, state FROM dispatch_runs
             WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
         """, tasks_dir, task_id)
     except (OSError, sqlite3.Error):
         # Комментарий доступен и при недоступном хранилище поручений.
-        return ""
+        return None
     # Завершённые состояния совпадают с FINISHED_STATES в backend/dispatch.py.
     if not run or run["kind"] == "local" or run["state"] in ("ready", "failed", "paused", "closed"):
-        return ""
+        return None
     if session == run["session_id"]:
-        return "исполнитель"
+        return {"id": run["id"], "role": "исполнитель", "kind": "executor_note"}
     if session == run["source_session_id"]:
-        return "ведущий"
-    return ""
+        return {"id": run["id"], "role": "ведущий", "kind": "lead_note"}
+    return None
 
 
-def _agent_note_labels(tasks_dir: Path, task_id: str) -> str:
+def _publish_note(link: dict, text: str, automatic: bool) -> None:
+    """Запуск определён до записи карточки. Не переносим заметку в новый запуск."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import timezone
+
+    path = Path.home() / ".taskboard" / "dispatch.sqlite3"
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.execute("""
+                INSERT INTO dispatch_events (run_id, kind, text, occurred_at)
+                VALUES (?, ?, ?, ?)
+            """, (link["id"], "script_note" if automatic else link["kind"], text,
+                  datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+    except (OSError, sqlite3.Error):
+        print("[!] Комментарий сохранён в карточке, но журнал поручения недоступен.", file=sys.stderr)
+
+
+def _agent_note_labels(tasks_dir: Path, link: dict | None) -> str:
     tasks_dir = tasks_dir.resolve()
     # Режим проекта читается отдельно от поручения, как в backend/dispatch.py.
     project = _stored_project_config(tasks_dir)
     mode = "включён" if project.get("autonomy_enabled") is True else "выключен"
-    role = _agent_note_role(tasks_dir, task_id)
+    role = link["role"] if link else ""
     return ", ".join(filter(None, (role, f"автономный режим {mode}")))
 
 

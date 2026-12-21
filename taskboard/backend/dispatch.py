@@ -35,6 +35,7 @@ DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
+                "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
                 "queue_issue_paused", "queue_issue_resumed")
 LEAD_ACTIONS = {"refresh", "resume", "return", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
@@ -361,6 +362,9 @@ class Store:
             """, reply)
             if source == "board":
                 self._event(db, run_id, "reply", text, question_id, reply["id"])
+            else:
+                # Ведущий уже знает ответ. Ему не нужно новое входящее.
+                self._event(db, run_id, f"{source}_reply", "Получен ответ.", question_id, reply["id"])
             return reply
 
     def pending_replies(self, run_id: int) -> list[dict]:
@@ -862,12 +866,14 @@ class Store:
             """, (str(tasks_dir), task_id))
             return True
 
-    def update(self, run_id: int, *, resumed: bool = False, **fields) -> bool:
+    def update(self, run_id: int, *, resumed: bool = False, checked: bool = False, **fields) -> bool:
         # Имена столбцов задаёт только диспетчер. Полученные данные идут параметрами.
         assignments = ", ".join(f"{field} = ?" for field in fields)
         with self.connection() as db:
             item = db.execute(f"UPDATE dispatch_runs SET {assignments} WHERE id = ? AND NOT ({FINISHED})",
                               (*fields.values(), run_id))
+            if item.rowcount and checked:
+                self._event(db, run_id, "checked", fields["checks"])
             if item.rowcount and fields.get("state") == "running" and fields.get("turn_id"):
                 db.execute("""
                     INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
@@ -1453,7 +1459,8 @@ class Store:
                         SELECT tasks_dir, task_id FROM dispatch_runs WHERE id = ?
                     )
                 """, (action["run_id"],))
-            if item.rowcount and state == "started" and action["kind"] in {"resume", "recover"}:
+            if (item.rowcount and turn_id and action["kind"] in {"resume", "recover"}
+                    and (state == "started" or (state == "observing" and action["prior_state"] == "failed"))):
                 self._fact(db, action["run_id"], "resumed", "Поручение возобновлено.", turn_id)
             return bool(item.rowcount)
 
@@ -1739,7 +1746,8 @@ def _dialogue_entry(kind: str, entry: dict) -> dict:
 
 
 def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
-    reply_order = {event.get("request_id"): event["id"] for event in events if event["kind"] == "reply"}
+    reply_order = {event.get("request_id"): event["id"] for event in events
+                   if event["kind"] in {"reply", "lead_reply", "telegram_reply"}}
     by_event = {message["event_id"]: message for message in messages}
     dialogue = []
     for event in events:
@@ -2274,7 +2282,7 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
                     raise DispatchError("Сначала подготовьте актуальную рабочую версию.")
             else:
                 store.change_workspace(work, review_tree=tree)
-        if not store.update(run["id"], checks=text.strip()):
+        if not store.update(run["id"], checks=text.strip(), checked=True):
             raise DispatchError("Поручение уже завершено.")
     elif operation in {"reconciled", "recheck"}:
         if run["kind"] != "conflict" or run["question_id"]:

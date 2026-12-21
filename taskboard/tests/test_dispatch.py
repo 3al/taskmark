@@ -346,6 +346,91 @@ class DispatchTest(unittest.TestCase):
         config.save_project_config(self.second, {"autonomy_enabled": False})
         self.assertFalse(api.api_projects()["dispatcher_available"])
 
+    def test_notes_are_bound_to_project_and_run_at_write_time(self):
+        session = self.launch()
+        first = self.state()["run_id"]
+        self.run_script("TASK-042", "--note", "Первый", "--agent", "A", source=session)
+        api.api_add_comment("TASK-042", api.CommentIn(text="С доски"))
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.run_script("TASK-042", "--note", "Режим выключен", "--agent", "B", source=session)
+        dispatch.store.finish_early(first, "failed", "Прервано")
+        self.enable()
+        for tasks, label in ((self.tasks, "Второй"), (self.second, "Параллельный")):
+            with patch.object(self, "tasks", tasks):
+                self.task("TASK-042")
+                run = dispatch.store.enqueue(tasks, "TASK-042", "sender", "", "", "", {"cwd": str(tasks.parent)})
+                dispatch.store.update(run["id"], state="running", turn_id=label, session_id=label)
+                self.run_script("TASK-042", "--note", label, "--agent", "A")
+                self.run_script("TASK-042", "--note", "Чужой", "--agent", "A", source=session)
+        events = self.dispatch_history()["events"]
+        notes = [e for e in events if e["kind"].endswith("_note")]
+        self.assertEqual([e["text"] for e in notes], ["Первый", "Режим выключен", "Второй"])
+        self.assertEqual([e["run_id"] == first for e in notes], [True, True, False])
+        self.assertNotIn("С доски", [e["text"] for e in events])
+
+    def test_board_reply_and_repeated_report_on_revision(self):
+        session = self.launch()
+        target = self.open_reply_target(session)
+        self.send_reply(target)
+        self.send_reply(target)
+        dispatch.store.resolve(target["run_id"], target["question_id"], target["question_version"])
+        for index in range(3):
+            self.run_script("TASK-042", "--note", "Сборка готова", "--agent", "A", source=session)
+            self.request_run("result", "Сборка готова", source=session)
+            if index < 2:
+                with dispatch.store.connection() as db:
+                    dispatch.Store._event(db, target["run_id"], "ready", "Сборка готова\n\nПроверено")
+                    dispatch.Store._event(db, target["run_id"], "returned", "Исправить")
+        events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
+        [answer] = [e for e in events if e["kind"] == "reply"]
+        self.assertEqual((answer["source"], answer["stage"]), ("С доски", "work"))
+        self.assertNotIn("Берём синий", str(events))
+        reports = [e for e in events if "Сборка готова" in e["text"]]
+        self.assertEqual(len(reports), 3)
+        self.assertEqual(len({e["stage"] for e in reports}), 3)
+
+    def test_progress_after_observing_resumed_turn(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.codex.turn(session, "external", "inProgress")
+        self.request_run("resume", request_id="resume-383")
+        self.worker.tick()
+        dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+        self.run_script("TASK-042", "--note", "Сборка снова работает", "--agent", "A", source=session)
+        self.run_script("TASK-042", "--note", "Личное", "--agent", "A", source="other")
+        self.run_script("TASK-042", "--note", "Сверил сборку", "--agent", "B")
+        self.run_script("TASK-042", "--size", "M", "--agent", "A", source=session)
+        events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
+        self.assertEqual([e["kind"] for e in events], [
+            "launch", "work_started", "failed", "resumed", "executor_note", "lead_note", "script_note"])
+        self.assertEqual([e["source"] for e in events[-3:]], ["Исполнитель", "Ведущий", "Скрипт"])
+        self.assertEqual(events[-3]["text"], "Сборка снова работает")
+        self.assertTrue(all(e["occurred_at"] and e["stage"] == "work" for e in events[-4:]))
+
+    def test_lead_reply_history_without_delivery_or_invented_date(self):
+        session = self.launch()
+        target = self.open_reply_target(session)
+        self.command("reply", "TASK-042", "Ответ", "--request-id", "r",
+                     "--run-id", str(target["run_id"]), "--executor-session-id", session,
+                     "--question-id", target["question_id"], "--question-version", str(target["question_version"]))
+
+        def answer():
+            events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
+            [reply] = [e for e in events if e["kind"] == "lead_reply"]
+            self.assertEqual(reply["source"], "Через ведущего")
+            self.assertEqual(reply["stage"], events[-2]["stage"])
+            return reply
+
+        reply = answer()
+        self.assertTrue(reply["occurred_at"])
+        with dispatch.store.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM dispatch_lead_delivery WHERE event_id = ?",
+                                        (reply["id"],)).fetchone())
+            db.execute("DELETE FROM dispatch_events WHERE id = ?", (reply["id"],))
+        self.assertIsNone(answer()["occurred_at"])
+
     def test_overview_counts_observed_chats_and_preserves_return_history(self):
         self.codex.start_thread(self.tasks.parent)
         lead = "session-1"
@@ -404,7 +489,8 @@ class DispatchTest(unittest.TestCase):
 
         events = self.dispatch_history()["events"]
         self.assertEqual([event["kind"] for event in events],
-                         ["launch", "work_started", "failed", "resumed", "ready", "returned", "ready"])
+                         ["launch", "work_started", "failed", "resumed", "checked", "ready", "returned",
+                          "checked", "ready"])
         self.assertTrue(all(event["occurred_at"] and event["project"] == "проект"
                             and event["task_id"] == "TASK-042" and event["run_id"] == assignment["run_id"]
                             for event in events))

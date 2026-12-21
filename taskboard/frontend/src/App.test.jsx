@@ -585,6 +585,19 @@ test('шапка и состояние службы остаются вне пр
   expect(dialog.getByRole('heading', { name: 'Диспетчер' })).toBe(title)
 })
 
+test('новый результат появляется с источником и этапом в открытой ленте', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const run = dashboard.projects.flatMap(entry => entry.runs).find(entry => entry.run_id === 7)
+  const dialog = await openDispatcher()
+  const history = within(dialog.getByRole('region', { name: 'События поручения' }))
+  run.events.push({ id: 5, stage: 'revision', source: 'Исполнитель', text: 'Сборка снова работает',
+                    occurred_at: '2026-12-13T02:24:00Z' })
+  await act(async () => changed())
+  const row = (await history.findByText('Сборка снова работает')).closest('li')
+  expect(row.textContent).toContain('Исполнитель · Доработка')
+  expect(row.textContent).toContain(':24')
+})
+
 test('этапы фильтруют историю, диалог отвечает по текущему адресу, принятая папка видна отдельно', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)

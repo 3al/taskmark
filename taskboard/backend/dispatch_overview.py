@@ -17,6 +17,33 @@ from backend.task_parser import parse_task
 _STATISTICS = ("ready", "accepted", "completed")
 
 
+def _load_history(db, runs, *, dialogue=False):
+    run_by_id = {run["id"]: run for run in runs}
+    for run in runs:
+        run["events"] = []
+        run["replies"] = []
+        if dialogue:
+            run["messages"] = []
+    if run_by_id:
+        placeholders = ",".join("?" for _ in run_by_id)
+        for entry in db.execute(f"""
+            SELECT id, run_id, kind, text, occurred_at, request_id FROM dispatch_events
+            WHERE run_id IN ({placeholders}) ORDER BY id
+        """, tuple(run_by_id)):
+            run_by_id[entry["run_id"]]["events"].append(dict(entry))
+        for reply in db.execute(f"""
+            SELECT id, run_id, text, state, question_version, source FROM dispatch_replies
+            WHERE run_id IN ({placeholders}) ORDER BY question_version
+        """, tuple(run_by_id)):
+            run_by_id[reply["run_id"]]["replies"].append(dict(reply))
+        if dialogue:
+            for message in db.execute(f"""
+                SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages
+                WHERE run_id IN ({placeholders}) ORDER BY event_id
+            """, tuple(run_by_id)):
+                run_by_id[message["run_id"]]["messages"].append(dict(message))
+
+
 def _read_overview() -> tuple[list, list, dict, dict]:
     if not dispatch.store.path.is_file():
         return [], [], {}, {}
@@ -38,28 +65,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         """)]
         for run in runs:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
-        run_by_id = {run["id"]: run for run in runs}
-        for run in runs:
-            run["events"] = []
-            run["replies"] = []
-            run["messages"] = []
-        if run_by_id:
-            placeholders = ",".join("?" for _ in run_by_id)
-            for entry in db.execute(f"""
-                SELECT id, run_id, kind, text, occurred_at, request_id FROM dispatch_events
-                WHERE run_id IN ({placeholders}) ORDER BY id
-            """, tuple(run_by_id)):
-                run_by_id[entry["run_id"]]["events"].append(dict(entry))
-            for reply in db.execute(f"""
-                SELECT id, run_id, text, state, question_version FROM dispatch_replies
-                WHERE run_id IN ({placeholders}) ORDER BY question_version
-            """, tuple(run_by_id)):
-                run_by_id[reply["run_id"]]["replies"].append(dict(reply))
-            for message in db.execute(f"""
-                SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages
-                WHERE run_id IN ({placeholders}) ORDER BY event_id
-            """, tuple(run_by_id)):
-                run_by_id[message["run_id"]]["messages"].append(dict(message))
+        _load_history(db, runs, dialogue=True)
         workspaces = [dict(row) for row in db.execute("""
             SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
                 SELECT MAX(event.occurred_at) FROM dispatch_events event
@@ -221,6 +227,31 @@ def _interrupted(run: dict) -> bool:
                 {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
 
 
+_SOURCES = {
+    "executor_note": "Исполнитель", "lead_note": "Ведущий", "script_note": "Скрипт",
+    "lead_reply": "Через ведущего", "reply": "С доски", "returned": "Ведущий",
+    "question": "Исполнитель", "summary": "Исполнитель", "result": "Исполнитель",
+    "blocked": "Исполнитель", "checked": "Исполнитель", "telegram_reply": "Через Telegram",
+}
+
+
+def _history_entries(run):
+    # Старые ответы без события привязаны к версии вопроса, но не имеют времени.
+    recorded = {e["request_id"] for e in run["events"] if e["kind"] in {"reply", "lead_reply", "telegram_reply"}}
+    missing = {r["question_version"]: r for r in run["replies"] if r["id"] not in recorded}
+    for event in run["events"]:
+        if event["kind"] in dispatch.DIALOGUE_EVENTS:
+            continue
+        if event["kind"] == "reply":
+            event = dict(event, text="Получен ответ.")
+        yield event
+        reply = missing.get(event["id"])
+        if reply:
+            yield {"id": f"reply-{reply['id']}", "run_id": run["id"], "occurred_at": None,
+                   "kind": "reply" if reply["source"] == "board" else f"{reply['source']}_reply",
+                   "text": "Получен ответ."}
+
+
 def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
     stages = [
         {"id": "launch", "label": "Запуск", "occurred_at": None, "status": "future"},
@@ -235,10 +266,10 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
         if stages[-1]["id"] == "launch":
             stage("work", "Работа")
 
-    for event in run["events"]:
+    reports = set()
+    result = checks = None
+    for event in _history_entries(run):
         kind = event["kind"]
-        if kind in dispatch.DIALOGUE_EVENTS:
-            continue
         when = event["occurred_at"]
         if kind == "launch":
             stages[0]["occurred_at"] = when
@@ -247,6 +278,13 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             stages[-1]["occurred_at"] = when
         elif kind == "ready":
             work_stage()
+            # Сдача объединяет итог и проверки. Сам итог уже был отдельным событием.
+            if result and event["text"].startswith(result + "\n\n"):
+                event = dict(event, text=event["text"][len(result) + 2:])
+            if checks and (event["text"] == checks or event["text"].startswith(checks + "\n")):
+                delivery = event["text"][len(checks):].strip()
+                event = dict(event, text=delivery or "Передано на проверку.")
+            result = checks = None
             attempts += 1
             stage(f"review-{attempts}", "Проверка" if attempts == 1 else "Повторная проверка", when)
         elif kind == "returned":
@@ -258,8 +296,17 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             stage("accepted", "Принято", when)
         elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or run["turn_id"]):
             work_stage()
+        if kind == "result":
+            result = event["text"]
+        if kind == "checked":
+            checks = event["text"]
+        if kind in {"executor_note", "lead_note", "summary", "result", "checked"}:
+            key = (stages[-1]["id"], " ".join(event["text"].split()))
+            if key in reports:
+                continue
+            reports.add(key)
         events.append({**{key: value for key, value in event.items() if key != "request_id"},
-                       "stage": stages[-1]["id"]})
+                       "source": _SOURCES.get(kind, "Диспетчер"), "stage": stages[-1]["id"]})
 
     if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()
@@ -374,11 +421,14 @@ def history(project: str, task_id: str) -> dict:
     if not dispatch.store.path.is_file():
         return {"events": []}
     with dispatch.store.connection() as db:
-        return {"events": [dict(row, project=project) for row in db.execute("""
-            SELECT event.id, run.task_id, event.run_id, event.kind, event.text, event.occurred_at
-            FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
-            WHERE run.tasks_dir = ? AND run.task_id = ? ORDER BY event.id
-        """, (record["tasks_dir"], task_id))]}
+        db.execute("BEGIN")
+        runs = [dict(row, recovery=None) for row in db.execute("""
+            SELECT id, turn_id, state, detail FROM dispatch_runs
+            WHERE tasks_dir = ? AND task_id = ? ORDER BY id
+        """, (record["tasks_dir"], task_id))]
+        _load_history(db, runs)
+        return {"events": [dict(event, project=project, task_id=task_id)
+                           for run in runs for event in _timeline(run, run["state"], False)[1]]}
 
 
 def statistics(start: str, end: str) -> dict:
