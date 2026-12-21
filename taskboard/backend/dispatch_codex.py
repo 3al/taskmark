@@ -262,5 +262,8 @@ class Codex:
     def interrupt(self, session: str, turn_id: str) -> None:
         self._rpc("turn/interrupt", {"threadId": session, "turnId": turn_id})
 
+    def rate_limits(self) -> dict:
+        return self._rpc("account/rateLimits/read", {})
+
     def read(self, session: str, *, include_turns: bool = True) -> dict:
         return self._rpc("thread/read", {"threadId": session, "includeTurns": include_turns})["thread"]

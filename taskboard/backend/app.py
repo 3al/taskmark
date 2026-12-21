@@ -698,6 +698,8 @@ def api_save_config(body: ConfigIn) -> dict:
     if updates.keys() & TELEGRAM_KEYS:
         restart_telegram_poller()
     if dispatch.SETTING in updates:
+        if tasks_dir and not updates[dispatch.SETTING]:
+            dispatch.store.cancel_project_limits(tasks_dir)
         _sync_dispatcher()
         watcher.send("changed")
 
@@ -1240,6 +1242,25 @@ def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
                                       **body.model_dump(exclude={"tasks_dir", "session_id", "operation"}))
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
+
+
+class CancelLimitIn(BaseModel):
+    run_id: int = Field(gt=0)
+    event_id: int = Field(gt=0)
+
+
+@app.post("/api/dispatch/{task_id}/cancel-limit")
+def api_cancel_limit(task_id: str, body: CancelLimitIn, request: Request) -> dict:
+    """Отменить автопродолжение поручения после восстановления лимита Codex."""
+    if request.headers.get("X-Taskmark-Dispatch") != "board":
+        raise HTTPException(403, "Отмена доступна в диспетчере.")
+    tasks_dir, _ = _ctx()
+    try:
+        dispatch.store.cancel_limit(tasks_dir, task_id, body.run_id, body.event_id)
+    except dispatch.DispatchError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    watcher.send("changed")
+    return {"ok": True}
 
 
 @app.post("/api/dispatch/wake")

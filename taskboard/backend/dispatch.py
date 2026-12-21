@@ -17,7 +17,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from backend import config, dispatch_codex, dispatch_git, notices, registry
+from backend import config, dispatch_codex, dispatch_git, dispatch_limits, notices, registry
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
@@ -179,7 +179,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 10:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 11:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -274,7 +274,11 @@ class Store:
                                           AND n.task_id = r.task_id AND n.id > r.id)
                           AND NOT EXISTS (SELECT 1 FROM dispatch_runs WHERE cwd = r.cwd AND NOT ({FINISHED}))
                     """)
-                    db.execute("PRAGMA user_version = 10")
+                if version < 11:
+                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+                    if "limit_scope" not in columns:
+                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN limit_scope TEXT")
+                    db.execute("PRAGMA user_version = 11")
                 db.commit()
             yield db
 
@@ -546,6 +550,67 @@ class Store:
                 db.execute("UPDATE dispatch_messages SET captured = 1 WHERE id = ?", (message["id"],))
             return changed
 
+    def cancel_project_limits(self, tasks_dir: Path) -> None:
+        if self.path.is_file():
+            with self.connection() as db:
+                db.execute("""
+                    UPDATE dispatch_runs SET next_probe = NULL, limit_scope = NULL,
+                        detail = detail || ' Автопродолжение отменено при отключении автономного режима.'
+                    WHERE tasks_dir = ? AND state = 'idle' AND limit_scope IS NOT NULL AND next_probe IS NOT NULL
+                """, (str(tasks_dir.resolve()),))
+
+    def cancel_limit(self, tasks_dir: Path, task_id: str, run_id: int, event_id: int) -> None:
+        with self.connection() as db:
+            changed = db.execute("""
+                UPDATE dispatch_runs SET next_probe = NULL, limit_scope = NULL,
+                    detail = detail || ' Автопродолжение отменено.'
+                WHERE id = ? AND tasks_dir = ? AND task_id = ? AND state = 'idle'
+                    AND recovery_event = ? AND next_probe IS NOT NULL AND limit_scope IS NOT NULL
+            """, (run_id, str(tasks_dir.resolve()), task_id, event_id))
+            if not changed.rowcount:
+                raise DispatchError("Ожидание уже изменилось. Сверьте поручение в диспетчере.")
+
+    def update_limit(self, run, detail, reset=None, scope=None):
+        with self.connection() as db:
+            return db.execute("""
+                UPDATE dispatch_runs SET detail = ?, next_probe = ?, limit_scope = ?, last_probe = ?
+                WHERE id = ? AND state = 'idle' AND recovery_event = ? AND turn_id = ?
+                    AND session_id = ? AND next_probe = ?
+            """, (detail, reset, scope, time(), run["id"], run["recovery_event"], run["turn_id"],
+                  run["session_id"], run["next_probe"])).rowcount
+
+    def claim_limit_resume(self, run):
+        # Отмена и отправка конкурируют за одну запись. После захвата допустима
+        # только сверка сообщения по его ID, даже при потере ответа turn/start.
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("""
+                UPDATE dispatch_runs SET state = 'reconcile', next_probe = NULL, limit_scope = NULL,
+                    recovery_event = NULL, detail = 'Сверяем продолжение после восстановления лимита.'
+                WHERE id = :id AND state = 'idle' AND session_id = :session_id AND turn_id = :turn_id
+                  AND recovery_event = :recovery_event AND next_probe = :next_probe
+                  AND question_id IS NULL AND manual_stop_turn IS NOT turn_id
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_runs WHERE tasks_dir = :tasks_dir
+                                  AND task_id = :task_id AND id > :id)
+                  AND (queue_id IS NULL OR EXISTS (SELECT 1 FROM dispatch_queues
+                       WHERE id = :queue_id AND current_run = :id AND stop_turn IS NULL AND state = 'active'))
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_lead_actions WHERE run_id = :id
+                                  AND state IN ('queued', 'verifying', 'started'))
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_messages WHERE run_id = :id
+                                  AND state IN ('queued', 'verifying'))
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_replies WHERE run_id = :id
+                                  AND state IN ('queued', 'verifying'))
+            """, run)
+            if not changed.rowcount:
+                return None
+            action = {"id": uuid4().hex, "kind": "resume", "state": "verifying", "prior_state": "idle",
+                      "request_id": "limit:" + str(run["recovery_event"]), "run_id": run["id"]}
+            db.execute("""
+                INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state, state)
+                VALUES (:id, :run_id, :kind, :request_id, '', :prior_state, :state)
+            """, action)
+            return action
+
     def wake_probes(self, tasks_dir: Path) -> None:
         # Вкладки лишь приближают срок. Запрос выполняет единственный процесс диспетчера.
         if self.path.is_file():
@@ -569,7 +634,7 @@ class Store:
                 FROM dispatch_runs run LEFT JOIN dispatch_events event ON event.id = run.recovery_event
                 WHERE NOT (run.{FINISHED}) AND (NOT ? OR
                     (COALESCE(run.next_probe, 0) <= ? AND
-                     (event.kind IS NOT 'recovery_limit' OR run.state = 'reconcile'))
+                     (event.kind IS NOT 'recovery_limit' OR run.state = 'reconcile' OR run.next_probe IS NOT NULL))
                     OR EXISTS (SELECT 1 FROM dispatch_lead_actions a WHERE a.run_id = run.id AND a.state = 'queued')
                     OR EXISTS (SELECT 1 FROM dispatch_queues q WHERE q.current_run = run.id AND q.stop_turn IS NOT NULL)
                 ) ORDER BY run.id
@@ -964,13 +1029,16 @@ class Store:
         owner = "lead"
         if run["question_id"]:
             owner, next_step = "human", "Ответьте на открытый вопрос в карточке или ведущем чате."
+        elif reason == "limit" and run["next_probe"] and run["state"] == "idle":
+            owner, next_step = "dispatcher", "После восстановления лимита диспетчер продолжит поручение."
         elif reason in {"approval", "input", "limit", "busy", "uncertain", "stopped"}:
             owner = "human"
         elif event["delivery"] == "inbox":
             owner, next_step = "human", "Откройте текущий ведущий чат и попросите разобрать остановку."
         elif not next_step:
             next_step = "Ведущий разбирает, как продолжить поручение."
-        return {"id": event["id"], "reason": reason, "text": event["text"], "owner": owner, "next_step": next_step}
+        text = run["detail"] if reason == "limit" else event["text"]
+        return {"id": event["id"], "reason": reason, "text": text, "owner": owner, "next_step": next_step}
 
     @staticmethod
     def _check_recovery(db, run, event_id: int, reasons: set[str]) -> None:
@@ -984,7 +1052,8 @@ class Store:
         if not queue or recovery["reason"] not in reasons:
             raise DispatchError("Для этой остановки сначала выполните условие, указанное в карточке.")
 
-    def record_recovery(self, run: dict, turn_id: str, reason: str, state: str, detail: str = "") -> bool:
+    def record_recovery(self, run: dict, turn_id: str, reason: str, state: str, detail: str = "",
+                        *, reset=None, scope=None) -> bool:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("""
@@ -1001,12 +1070,22 @@ class Store:
                 SELECT id FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
             """, (run["id"], kind, turn_id)).fetchone()
             event_id = event["id"] if event else self._event(db, run["id"], kind, detail, request_id=turn_id)
+            if reason == "limit" and (event or current["question_id"] or current["kind"] != "development"
+                                      or not enabled(Path(current["tasks_dir"]))):
+                # Повторное наблюдение того же хода не переоткрывает отменённое ожидание.
+                if current["recovery_event"] == event_id:
+                    return False
+                reset = None
+            if reason != "limit":
+                reset = None
+            if not reset:
+                scope = None
             if (current["recovery_event"], current["state"], current["detail"]) == (event_id, state, detail):
                 return False
             db.execute("""
                 UPDATE dispatch_runs SET state = ?, turn_id = ?, recovery_event = ?, detail = ?,
-                    next_probe = NULL, probe_step = 0 WHERE id = ?
-            """, (state, turn_id, event_id, detail, run["id"]))
+                    next_probe = ?, limit_scope = ?, probe_step = 0 WHERE id = ?
+            """, (state, turn_id, event_id, detail, reset, scope, run["id"]))
             return True
 
     def seen_lead_event(self, tasks_dir: Path, task_id: str, source: str, event_id: int) -> None:
@@ -1728,6 +1807,11 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         active = run["state"] not in FINISHED_STATES
         if active:
             run["recovery"] = record["recovery"]
+            if (record["recovery"] or {}).get("reason") == "limit":
+                # Срок и управление ожиданием относятся только к панели диспетчера.
+                run.update(detail="Лимит исчерпан.", next_probe=None, last_probe=None)
+                run["recovery"] = {**record["recovery"], "text": run["detail"],
+                                   "next_step": "Откройте поручение в диспетчере."}
         run.update(controls)
         if active or run["state"] == "ready" or record["messages"]:
             browsing = active or run["state"] == "ready"
@@ -2326,7 +2410,13 @@ class Worker:
             if not _is_offramp(work):
                 self._integrate(work)
         for run in self.store.active(due_only=True):
-            if run["state"] == "queued":
+            if (run["state"] == "idle" and run["recovery_kind"] == "recovery_limit"
+                    and run["next_probe"] and run["next_probe"] <= time() and run["limit_scope"]
+                    and not self.store.active_lead_action(run["id"])):
+                self._check_limit(run)
+                if self.on_change:
+                    self.on_change()
+            elif run["state"] == "queued":
                 self._start(run)
             else:
                 self._observe(run)
@@ -2510,6 +2600,7 @@ class Worker:
                 fields["recovery_event"] = None
         if state == "running":
             fields["recovery_event"] = None
+            fields["limit_scope"] = None
             interrupted = (run.get("recovery_kind") in STOPPED_EVENTS
                            or (run["turn_id"] is not None and run["manual_stop_turn"] == run["turn_id"])
                            or (run["state"] == "idle" and run["detail"] in
@@ -2554,6 +2645,60 @@ class Worker:
                          detail: str = "") -> None:
         if self.store.record_recovery(run, turn_id, reason, state, detail) and self.on_change is not None:
             self.on_change()
+
+    def _check_limit(self, run: dict) -> None:
+        tasks = Path(run["tasks_dir"])
+        key, required, message = json.loads(run["limit_scope"])
+
+        def stop(reason):
+            self.store.update_limit(run, f"Остановка по лимиту. {message} {reason}".strip())
+
+        if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
+            stop("Автопродолжение недоступно.")
+            return
+        available, reset, windows = dispatch_limits.check(self.codex, key, required, time())
+        if not available:
+            self.store.update_limit(run, dispatch_limits.description(message, reset), reset,
+                                    json.dumps([key, windows, message]) if reset else None)
+            return
+        try:
+            thread = self.codex.read(run["session_id"])
+            turn = (thread.get("turns") or [{}])[-1]
+            status = (thread.get("status") or {}).get("type")
+            if (thread.get("id", run["session_id"]) != run["session_id"]
+                    or not thread.get("cwd") or Path(thread["cwd"]).resolve() != Path(run["cwd"]).resolve()
+                    or status not in {"idle", "notLoaded"} or turn.get("id") != run["turn_id"]
+                    or turn.get("status") not in {"failed", "interrupted"}):
+                stop("Сессия занята или исходный ход изменился. Сверьте поручение.")
+                return
+            if status == "notLoaded":
+                self._resume_for_delivery(run, thread)
+        except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+            stop("Не удалось подтвердить состояние исходной сессии.")
+            return
+        task = parse_task(tasks, run["task_id"])
+        pipeline = load_pipeline(config.load_project_config(tasks))
+        if (not task or task["meta"].get("status") not in {pipeline.action("start"), pipeline.action("pick")}
+                or stall_of(task["meta"])["paused"] or self._environment_problem(run)):
+            stop("Сверьте этап задачи и доступность автономного режима.")
+            return
+        action = self.store.claim_limit_resume(run)
+        if not action:
+            stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
+            return
+        try:
+            prompt = self._lead_prompt(run, action) + dispatch_codex.RULES_SUFFIX
+            turn_id = self.codex.start_turn(run["session_id"], prompt)
+        except dispatch_codex.Unavailable:
+            return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
+        except dispatch_codex.Rejected as exc:
+            self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
+            self._update_state(run, "idle", detail=f"Codex отклонил запрос. {exc}",
+                               recovery_event=run["recovery_event"])
+        else:
+            self.store.update_lead_action(action, "started", turn_id)
+            self._update_state(run, "running", turn_id=turn_id, detail=None)
+            self.store.observe_participant(run["session_id"], "working")
 
     def _observe(self, run: dict) -> None:
         run_id = run["id"]
@@ -2639,18 +2784,21 @@ class Worker:
                 "completed", "failed", "interrupted"}:
             self._retry(run, "Исполнитель пока не подтвердил состояние хода.")
             return
-        error = turn.get("error") or {}
+        error = turn.get("error")
+        if not isinstance(error, dict):
+            error = {"message": error}
         if (outcome != "completed" and (error.get("kind") == "limit"
                 or error.get("codexErrorInfo") == "usageLimitExceeded")
                 and run["manual_stop_turn"] != turn["id"]):
-            reset = error.get("resetsAt")
-            if isinstance(reset, (int, float)):
-                try:
-                    reset = datetime.fromtimestamp(reset).strftime("%d.%m.%Y %H:%M")
-                except (OverflowError, OSError, ValueError):
-                    reset = None
-            detail = "Лимит исчерпан. " + (f"Восстановление — {reset}" if reset else "Срок неизвестен.")
-            self._record_recovery(run, turn["id"], "limit", detail=detail)
+            reset, scope = dispatch_limits.initial(self.codex, error, time())
+            detail = dispatch_limits.description(dispatch_limits.cause(error), reset)
+            # У старых источников бывает только подпись времени без даты и часового пояса.
+            hint = error.get("resetsAt")
+            if not reset and isinstance(hint, str) and re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", hint):
+                detail += f" Время по данным Codex — {hint}."
+            if self.store.record_recovery(run, turn["id"], "limit", "idle", detail,
+                                          reset=reset, scope=scope) and self.on_change:
+                self.on_change()
             return
         if (task["meta"].get("status") == _review_status(pipeline) and not stall_of(task["meta"])["paused"]
                 and run["kind"] in {"development", "local"}):
@@ -2666,6 +2814,9 @@ class Worker:
                 self.on_change()
             return
         detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
+        cause = dispatch_limits.cause(error)
+        if detail and cause:
+            detail += " " + cause
         if run["in_open_queue"]:
             if run["turn_id"] == turn["id"] and run["recovery_kind"] == "recovery_busy":
                 return  # Подключившийся человек освобождает сессию или продолжает исходный ход.
@@ -2676,7 +2827,7 @@ class Worker:
                 reason = "declined"
             else:
                 reason = "unfinished" if outcome == "completed" else outcome
-            self._record_recovery(run, turn["id"], reason)
+            self._record_recovery(run, turn["id"], reason, detail=detail if cause and detail else "")
             return
         if run["kind"] == "conflict" and not run["question_id"]:
             self._fail(run, detail or "Разбор конфликта завершился без проверенного результата.")
@@ -2796,7 +2947,10 @@ class Worker:
     @staticmethod
     def _lead_prompt(run: dict, action: dict) -> str:
         task_id = run["task_id"]
-        if action["kind"] == "refresh":
+        if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
+            instruction = ("Лимит Codex восстановлен. Продолжи в этой сессии с сохранённого шага. "
+                           "Сверь карточку, имеющиеся правки и согласованные границы поручения.")
+        elif action["kind"] == "refresh":
             instruction = (
                 "Дай короткую сводку о сделанном, текущем шаге и препятствиях. "
                 f'Сохрани её через `py tasks/set_status.py dispatch summary {task_id} "сводка" '
@@ -2855,6 +3009,9 @@ class Worker:
                             if dispatch_codex.has_user_input({"turns": [turn]}, message))
                 self.store.update_lead_action(action, "started", turn["id"])
                 return False
+            if kind == "resume" and action["request_id"].startswith("limit:"):
+                self._retry(run, "Codex не подтвердил продолжение. Сверяем исходную сессию без повторной отправки.")
+                return True
             if kind == "recover" and latest.get("id") and latest["id"] != run["turn_id"]:
                 self.store.update_lead_action(action, "observing", latest["id"])
                 return False

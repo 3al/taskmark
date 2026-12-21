@@ -546,6 +546,34 @@ function Dialogue({ run, project }) {
   )
 }
 
+function LimitWait({ project, run }) {
+  const [pending, setPending] = useState(false)
+  const [cancelled, setCancelled] = useState(false)
+  const [error, setError] = useState('')
+  async function cancel() {
+    setPending(true)
+    setError('')
+    try {
+      await api.cancelLimit(run.task_id, project, { run_id: run.run_id, event_id: run.recovery.id })
+      setCancelled(true)
+    } catch (failure) {
+      setError(failure.message)
+    } finally {
+      setPending(false)
+    }
+  }
+  if (cancelled) return <p role="status">Автопродолжение отменено.</p>
+  return (
+    <div>
+      <p>Ждём восстановления лимита. Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
+      <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
+        Отменить автопродолжение
+      </button>
+      {error && <p role="alert">{error}</p>}
+    </div>
+  )
+}
+
 function AssignmentDetails({ project, run, onOpenTask }) {
   const [selectedStage, setSelectedStage] = useState(null)
   const [view, setView] = useState('history')
@@ -574,6 +602,9 @@ function AssignmentDetails({ project, run, onOpenTask }) {
           <StateBadge state={state} />
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
+          {state === 'limit' && run.next_probe && run.recovery && (
+            <LimitWait key={run.recovery.id} project={project} run={run} />
+          )}
         </div>
       )}
       <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} state={state} />
