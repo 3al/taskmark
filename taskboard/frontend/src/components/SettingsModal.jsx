@@ -62,8 +62,10 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
   const [config, setConfig] = useState(null)
   const [original, setOriginal] = useState(null)
   const [readiness, setReadiness] = useState(null)
+  const [lastFailure, setLastFailure] = useState(null)
   const [retry, setRetry] = useState(0)
   const [branches, setBranches] = useState([])
+  const [currentBranch, setCurrentBranch] = useState('')
   const [previousBranch, setPreviousBranch] = useState('')
   const [focusField, setFocusField] = useState('')
   const goToBranch = (key, id) => {
@@ -79,7 +81,12 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
   const enabled = config?.autonomy_enabled
   const integration = (config?.integration_branch || '').trim()
   const branch = config?.autonomy_branch || ''
-  const suggested = branches.includes(previousBranch) ? previousBranch : readiness?.current
+  const suggested = branches.includes(previousBranch) ? previousBranch : currentBranch
+  const offerBranch = !integration && !branch && branches.includes(suggested)
+  const previousError = lastFailure?.target === (integration || branch) && lastFailure.error
+  const branchMessage = integration
+    ? `Настроена интеграционная ветка ${integration}. Правки сначала будут попадать в нее.`
+    : branch ? `Правки попадут в ветку «${branch}».` : 'Подтвердите предложенную ветку или выберите другую.'
   const needsCheck = enabled && (!integration && !branch || !original?.autonomy_enabled ||
     integration !== (original.integration_branch || '').trim() || branch !== (original.autonomy_branch || ''))
 
@@ -87,13 +94,19 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     setReadiness(null)
     if (typeof enabled !== 'boolean') return
     let active = true
+    const showResult = result => {
+      if (!active) return
+      setLastFailure(result.error ? { target: integration || branch, error: result.error } : null)
+      setReadiness(result)
+    }
     api.checkAutonomy({ integration_branch: integration, autonomy_branch: branch })
       .then(result => {
         if (!active) return
         setBranches(result.branches || [])
-        setReadiness(result)
+        setCurrentBranch(result.current || '')
+        showResult(result)
       })
-      .catch(error => { if (active) setReadiness({ error: error.message }) })
+      .catch(error => showResult({ error: error.message }))
     return () => { active = false }
   }, [enabled, integration, branch, retry])
   const [pipeline, setPipelineState] = useState(null)
@@ -989,42 +1002,44 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                     </label>
                   )}
                   {typeof enabled === 'boolean' && (
-                    <div className="ml-6 mt-1 text-[11px] font-normal text-zinc-400 break-words">
-                      <div className="h-10 overflow-y-auto" aria-live="polite">
-                        {integration && <button className="float-right ml-2 text-sky-400 hover:underline"
-                          onClick={() => goToBranch('release', 'integration-branch')}>Изменить</button>}
-                        {!enabled && <span>Автономный режим выключен.</span>}
-                        {enabled && !readiness && <span>Проверяем Git и папку задач…</span>}
-                        {enabled && readiness?.ready && <span className="text-emerald-400">
-                          {integration
-                            ? `Настроена интеграционная ветка ${integration}. Правки сначала будут попадать в нее.`
-                            : `Правки попадут в ветку «${readiness.target}».`}
-                        </span>}
-                        {enabled && readiness?.error && <>
-                          <span className="text-amber-400">{readiness.error}</span>{' '}
-                          <button className="text-sky-400" onClick={() => setRetry(n => n + 1)}>
-                            Повторить проверку
-                          </button>
-                        </>}
-                        {enabled && readiness && !readiness.ready && !readiness.error &&
-                          <span>Подтвердите предложенную ветку или выберите другую.</span>}
-                      </div>
+                    <div className="ml-6 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-normal text-zinc-400 break-words">
                       {!integration && (
-                        <div className="flex items-center gap-2">
-                          <select id="autonomy-branch" aria-label="Ветка для поручений" value={branch} disabled={!enabled}
-                            onChange={e => set('autonomy_branch', e.target.value)}
-                            className="min-w-0 max-w-full rounded border border-zinc-700 bg-zinc-900 p-1 disabled:opacity-50">
-                            <option value="">Выберите ветку для поручений</option>
-                            {branches.map(name => <option key={name} value={name}>{name}</option>)}
-                          </select>
-                          {!branch && branches.includes(suggested) && (
-                            <button disabled={!enabled} className="truncate text-sky-400 disabled:opacity-50"
+                        <select id="autonomy-branch" aria-label="Ветка для поручений" value={branch} disabled={!enabled}
+                          onChange={e => set('autonomy_branch', e.target.value)}
+                          className="w-52 max-w-full rounded border border-zinc-700 bg-zinc-900 p-1 disabled:opacity-50">
+                          <option value="">Выберите ветку для поручений</option>
+                          {branches.map(name => <option key={name} value={name}>{name}</option>)}
+                        </select>
+                      )}
+                      <div className="grid min-w-0 max-w-full flex-auto basis-48">
+                        {/* На узком экране учитываем перенос итоговой подписи и во время проверки. */}
+                        {(!enabled || !readiness) && <span aria-hidden="true"
+                          className="invisible col-start-1 row-start-1 min-w-0">
+                          {previousError || branchMessage}
+                          {previousError && <>{' '}<span className="inline-block">Повторить проверку</span></>}
+                          {offerBranch && <span className="ml-1 inline-block max-w-full">Использовать «{suggested}»</span>}
+                        </span>}
+                        <div className="col-start-1 row-start-1 min-w-0" aria-live="polite">
+                          {!enabled && 'Автономный режим выключен.'}
+                          {enabled && !readiness && 'Проверяем Git и папку задач…'}
+                          {enabled && readiness?.ready && <span className="text-emerald-400">{branchMessage}</span>}
+                          {enabled && readiness?.error && <>
+                            <span className="text-amber-400">{readiness.error}</span>{' '}
+                            <button className="text-sky-400 hover:underline" onClick={() => setRetry(n => n + 1)}>
+                              Повторить проверку
+                            </button>
+                          </>}
+                          {enabled && readiness && !readiness.ready && !readiness.error && branchMessage}
+                          {offerBranch && (
+                            <button disabled={!enabled || !readiness} className="ml-1 max-w-full text-sky-400 disabled:opacity-50"
                               onClick={() => set('autonomy_branch', suggested)}>
                               Использовать «{suggested}»
                             </button>
                           )}
                         </div>
-                      )}
+                      </div>
+                      {integration && <button className="text-sky-400 hover:underline"
+                        onClick={() => goToBranch('release', 'integration-branch')}>Изменить</button>}
                     </div>
                   )}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
