@@ -200,6 +200,41 @@ function mockDispatcher() {
   return { dashboard, changed, disable: () => { available = false } }
 }
 
+test.each([
+  ['limit', 'Лимит исчерпан. Срок неизвестен.'],
+  ['interrupted', 'Ход Codex завершился ошибкой. Соединение потеряно'],
+])('причина остановки без расписания автопродолжения — %s', async (state, detail) => {
+  const { dashboard } = mockDispatcher()
+  Object.assign(dashboard.projects[0].runs[0], { display_state: state, detail, question: null })
+  const panel = await openDispatcher()
+  expect(panel.getByText(detail)).toBeTruthy()
+  expect(panel.queryByText(/Следующая проверка/)).toBeNull()
+  expect(panel.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
+})
+
+test('ожидание лимита можно отменить в поручении диспетчера', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects[0].runs[0]
+  Object.assign(run, { state: 'idle', display_state: 'limit', question: null,
+    detail: 'Лимит исчерпан. Недельный лимит', next_probe: 2000000000,
+    recovery: { id: 33, reason: 'limit' } })
+  const fallback = fetch.getMockImplementation()
+  let sent
+  fetch.mockImplementation(async (url, options) => {
+    if (url.includes('/TASK-007/cancel-limit')) {
+      sent = JSON.parse(options.body)
+      return jsonResponse({ ok: true })
+    }
+    return fallback(url, options)
+  })
+  const panel = await openDispatcher()
+  expect(panel.getByText(/Недельный лимит/)).toBeTruthy()
+  expect(panel.getByText(/Следующая проверка/)).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: 'Отменить автопродолжение' }))
+  await panel.findByText(/Автопродолжение отменено/)
+  expect(sent).toEqual({ run_id: 7, event_id: 33 })
+})
+
 async function openDispatcher() {
   await act(async () => { render(<App />) })
   fireEvent.click(screen.getByRole('button', { name: 'Диспетчер' }))

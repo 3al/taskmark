@@ -123,6 +123,9 @@ class CodexFixture:
         self.consultations.append((session, message["id"]))
         return self.start_turn(session, dispatch_codex.message_input(message), message_id=message["id"])
 
+    def rate_limits(self):
+        return {}
+
     def turn(self, session, turn_id, status):
         thread = self.threads[session]
         thread["status"] = {"type": "active" if status == "inProgress" else "idle"}
@@ -2555,13 +2558,172 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertIsNone(self.state()["next_probe"])
             self.assertEqual(len(self.codex.sent), 1)
 
+    def fail_limit(self, reset=1200):
+        session = self.launch()
+        self.codex.turn(session, "first", "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {
+            "codexErrorInfo": "usageLimitExceeded", "message": "Достигнут недельный лимит"}
+        self.windows = {"primary": {"usedPercent": 20, "resetsAt": 1100},
+                        "secondary": {"usedPercent": 100, "resetsAt": reset}}
+        self.codex.rate_limits = lambda: {"rateLimitsByLimitId": {
+            "codex": self.windows, "other": {"primary": {"usedPercent": 100, "resetsAt": 1050}}}}
+        self.worker.tick()
+        return session
+
+    def limit_view(self):
+        return api.api_dispatch_overview()["projects"][0]["runs"][0]
+
+    def test_limit_recheck(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.assertIn("недельный", self.limit_view()["detail"])
+            self.assertNotIn("недельный", self.state()["detail"])
+            self.assertIsNone(self.state()["next_probe"])
+            self.assertEqual(self.limit_view()["next_probe"], 1200)
+            api.api_dispatch_wake()
+            with patch.object(self.codex, "rate_limits", wraps=self.codex.rate_limits) as read:
+                self.worker.tick()
+                read.assert_not_called()
+            clock.return_value = 1200
+            self.windows["secondary"]["resetsAt"] = 1400
+            self.worker.tick()
+            self.assertEqual(self.limit_view()["next_probe"], 1400)
+            self.assertIn("недельный", self.request_run("status")["dispatch"]["recovery"]["text"])
+            self.assertEqual(len(self.codex.sent), 1)
+            clock.return_value = 1400
+            self.windows["secondary"]["usedPercent"] = 0
+            self.worker.tick()
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 2)
+            self.assertEqual(self.codex.sent[-1][0], session)
+            self.assertIsNone(self.state()["recovery"])
+
+    def test_limit_cancel(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.fail_limit()
+            run = self.limit_view()
+            req = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+            body = api.CancelLimitIn(run_id=run["run_id"], event_id=run["recovery"]["id"])
+            api.api_cancel_limit("TASK-042", body, req)
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertIn("отменено", self.limit_view()["detail"])
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_disabled(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.fail_limit()
+            self.assertEqual(self.limit_view()["next_probe"], 1200)
+            api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+            self.enable()
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 1)
+            self.assertIsNone(self.request_run("status")["dispatch"]["next_probe"])
+
+    def test_limit_stale_or_busy(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.windows["secondary"]["usedPercent"] = 0
+            self.codex.turn(session, "another", "inProgress")
+            clock.return_value = 1200
+            self.worker.tick()
+            self.assertIn("занята", self.limit_view()["detail"])
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_question(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.request_run("question", "Продолжать?", source=session, request_id="q-limit")
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1200
+            self.worker.tick()
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_restart_after_lost_response(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.windows["secondary"]["usedPercent"] = 0
+            self.codex.lose_response = True
+            clock.return_value = 1200
+            self.worker.tick()
+            restarted = dispatch.Worker(dispatch.store, self.codex)
+            restarted.tick()
+            restarted.tick()
+            self.assertEqual(self.state()["state"], "running")
+            self.assertEqual(self.state()["session_id"], session)
+            self.assertEqual(len(self.codex.sent), 2)
+
+    def test_limit_unconfirmed_recovery(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.fail_limit()
+            del self.windows["secondary"]
+            clock.return_value = 1200
+            self.worker.tick()
+            self.assertIn("Срок неизвестен", self.limit_view()["detail"])
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_direct_reset_and_unavailable(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.launch()
+            self.codex.turn(session, "first", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1300}
+            with patch.object(self.codex, "rate_limits", side_effect=dispatch_codex.Unavailable) as read:
+                self.worker.tick()
+                self.assertEqual(self.limit_view()["next_probe"], 1300)
+                read.assert_not_called()
+                clock.return_value = 1300
+                self.worker.tick()
+                self.worker.tick()
+                read.assert_called_once()
+            self.assertIn("Срок неизвестен", self.limit_view()["detail"])
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_queue_manual_stop(self):
+        self.queue_board("TASK-042")
+        plan = self.start_queue(all_tasks=True)
+        self.tick_queue()
+        run = self.state()
+        self.queue_command("stop", queue_id=plan["id"], run_id=run["run_id"],
+                           turn_id=run["turn_id"], request_id="stop-at-limit")
+        session = run["session_id"]
+        self.codex.turn(session, run["turn_id"], "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {
+            "codexErrorInfo": "usageLimitExceeded", "resetsAt": 2000000000}
+        self.worker.tick()
+        self.assertEqual(self.limit_view()["recovery"]["reason"], "stopped")
+        self.assertIsNone(self.limit_view()["next_probe"])
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_missing_reset(self):
+        self.fail_limit(None)
+        self.assertIn("недельный", self.limit_view()["detail"])
+        self.assertIn("Срок неизвестен", self.limit_view()["detail"])
+        self.assertIsNone(self.limit_view()["next_probe"])
+
+    def test_failure_reason(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {"message": "Соединение потеряно"}
+        self.worker.tick()
+        self.assertIn("Соединение потеряно", self.request_run("status")["dispatch"]["detail"])
+        self.assertNotIn("лимит", self.state()["detail"])
+
     def test_probe_limit_stops_polling(self):
         session = self.launch()
         self.codex.turn(session, "first", "failed")
         self.codex.threads[session]["turns"][-1]["error"] = {"codexErrorInfo": "usageLimitExceeded"}
         self.worker.tick()
         self.assertIn("Лимит исчерпан", self.state()["detail"])
-        self.assertIn("Срок неизвестен", self.state()["detail"])
+        self.assertIn("Срок неизвестен", self.request_run("status")["dispatch"]["detail"])
         with patch.object(self.codex, "read", wraps=self.codex.read) as read:
             api.api_dispatch_wake()
             self.worker.tick()
@@ -2593,7 +2755,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             thread["turns"][-1]["error"] = {"kind": "limit", "resetsAt": "19:30"}
             clock.return_value += 30
             restarted.tick()
-            self.assertIn("19:30", self.state()["detail"])
+            self.assertIn("19:30", self.request_run("status")["dispatch"]["detail"])
             self.assertIsNone(self.state()["next_probe"])
             self.assertEqual(len(self.codex.sent), 1)
 
