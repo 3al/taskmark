@@ -498,6 +498,29 @@ test.each([
   expect(screen.queryAllByText(reason)).toHaveLength(pause ? 1 : 0)
 })
 
+test('при подтверждённом лимите виден срок без расписания повторов', async () => {
+  const dispatch = { state: 'idle', harness: 'codex', detail: 'Лимит исчерпан. Восстановление — 19:30',
+    recovery: { reason: 'limit', text: 'Исчерпан лимит Codex.' } }
+  fetch.mockImplementation(async url => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  await screen.findByText('Лимит исчерпан')
+  expect(screen.getByText(/Восстановление — 19:30/)).toBeTruthy()
+  expect(screen.queryByText(/Следующая попытка/)).toBeNull()
+})
+
+test('при потере связи видны сроки сверки для любого исполнителя', async () => {
+  const dispatch = { state: 'reconcile', harness: 'opencode', last_probe: 1000, next_probe: 1300 }
+  fetch.mockImplementation(async url => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  await screen.findByText('Уточняем состояние')
+  expect(screen.getByText(/Последняя попытка/)).toBeTruthy()
+  expect(screen.getByText(/Следующая попытка/)).toBeTruthy()
+})
+
 test('при сверке с Codex в карточке остаётся сохранённый открытый вопрос', async () => {
   const dispatch = { state: 'reconcile', harness: 'codex', session_id: 'session-local',
                      question: 'Подходит синий?' }

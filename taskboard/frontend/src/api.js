@@ -63,6 +63,7 @@ export const api = {
     body: JSON.stringify(data),
   }),
   dispatchOverview: (signal) => request('/api/dispatch/overview', { signal }),
+  wakeDispatch: () => request('/api/dispatch/wake', { method: 'POST' }),
   dispatch: (id, project, signal) => request(`/api/dispatch/${encodeURIComponent(id)}?project=${encodeURIComponent(project || '')}`, { signal }),
   dispatchReply: (id, project, payload) => sendDispatch(id, project, 'reply', payload),
   dispatchMessage: (id, project, payload) => sendDispatch(id, project, 'message', payload),

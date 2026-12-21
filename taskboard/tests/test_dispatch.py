@@ -380,7 +380,8 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual((unknown["state"], unknown["detail"]),
                          ("unknown", "Состояние исполнителя не подтверждено"))
         self.codex.threads[session] = executor_thread
-        self.worker.tick()
+        with patch.object(dispatch, "time", return_value=self.state()["next_probe"]):
+            self.worker.tick()
 
         self.task("TASK-042", "development")
         self.codex.turn(session, "first", "interrupted")
@@ -2531,6 +2532,143 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(self.state()["state"], "reconcile")
         self.assertEqual(len(self.codex.sent), 1)
 
+    def test_probe_schedule_and_board_return(self):
+        session = self.launch()
+        thread = self.codex.threads.pop(session)
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            for delay in (5, 15, 30, 60, 120, 300, 300):
+                self.worker.tick()
+                run = self.state()
+                self.assertEqual(run["last_probe"], clock.return_value)
+                self.assertEqual(run["next_probe"], clock.return_value + delay)
+                clock.return_value += delay
+            clock.return_value -= 296
+            self.codex.threads[session] = thread
+            api.api_dispatch_wake()
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "reconcile")
+            clock.return_value += 1
+            api.api_dispatch_wake()
+            api.api_dispatch_wake()
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "running")
+            self.assertIsNone(self.state()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_probe_limit_stops_polling(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {"codexErrorInfo": "usageLimitExceeded"}
+        self.worker.tick()
+        self.assertIn("Лимит исчерпан", self.state()["detail"])
+        self.assertIn("Срок неизвестен", self.state()["detail"])
+        with patch.object(self.codex, "read", wraps=self.codex.read) as read:
+            api.api_dispatch_wake()
+            self.worker.tick()
+            self.assertFalse(any(call.args[0] == session for call in read.call_args_list))
+        self.assertEqual(self.state()["recovery"]["reason"], "limit")
+        self.assertEqual(api.api_dispatch_overview()["projects"][0]["runs"][0]["display_state"], "limit")
+        self.request_run("resume", request_id="after-limit")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "running")
+        self.assertIsNone(self.state()["recovery"])
+
+    def test_probe_queue_backoff_survives_restart(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        session = self.state()["session_id"]
+        thread = self.codex.threads.pop(session)
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.worker.tick()
+            clock.return_value += 5
+            self.worker.tick()
+            restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+            clock.return_value += 6
+            api.api_dispatch_wake()
+            restarted.tick()
+            self.assertEqual(self.state()["next_probe"], 1041)
+            self.codex.threads[session] = thread
+            self.codex.turn(session, self.state()["turn_id"], "failed")
+            thread["turns"][-1]["error"] = {"kind": "limit", "resetsAt": "19:30"}
+            clock.return_value += 30
+            restarted.tick()
+            self.assertIn("19:30", self.state()["detail"])
+            self.assertIsNone(self.state()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
+    def test_probe_does_not_replace_newer_turn(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "interrupted")
+        response = self.codex.threads[session]
+        run_id = self.state()["run_id"]
+
+        def late_read(name, **kwargs):
+            self.assertEqual(name, session)
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("UPDATE dispatch_runs SET turn_id = 'new' WHERE id = ?", (run_id,))
+            return response
+
+        with patch.object(self.codex, "read", side_effect=late_read):
+            self.worker.tick()
+        self.assertEqual((self.state()["state"], self.state()["turn_id"]), ("running", "new"))
+
+    def delivered_for_probe(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        (Path(self.state()["cwd"]) / "message.txt").write_text("Правка", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверено", source=session)
+        self.request_run("integrate", source=session)
+        self.request_run("delivered", "Рабочая версия", source=session)
+        self.task("TASK-042", "testing")
+        return session
+
+    def test_probe_rejects_stale_delivery_and_wrong_address(self):
+        session = self.delivered_for_probe()
+        self.codex.turn(session, "first", "completed")
+        self.codex.threads[session]["id"] = "other"
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.worker.tick()
+            self.assertIn("другой сессии", self.state()["detail"])
+            self.codex.threads[session]["id"] = session
+            self.codex.turn(session, "other", "completed")
+            clock.return_value += 5
+            self.worker.tick()
+            self.assertEqual(self.state()["turn_id"], "first")
+            self.assertIn("другому ходу", self.state()["detail"])
+            self.codex.threads[session]["turns"].pop()
+            self.git("commit", "--allow-empty", "-m", "Другая версия")
+            clock.return_value += 15
+            self.worker.tick()
+        self.assertIn("коммит", self.state()["detail"])
+        self.assertNotEqual(self.state()["state"], "ready")
+
+    def test_probe_recovers_existing_failed_delivery(self):
+        session = self.delivered_for_probe()
+        self.codex.turn(session, "first", "completed")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE dispatch_runs SET state='failed', detail='Ход Codex прерван.'")
+            db.execute("PRAGMA user_version = 9")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_probe_recovers_delivered_interruption(self):
+        session = self.delivered_for_probe()
+        self.codex.turn(session, "first", "interrupted")
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.worker.tick()
+            self.codex.turn(session, "first", "completed")
+            clock.return_value += 5
+            self.worker.tick()
+            self.worker.tick()
+        result = self.request_run("status")["dispatch"]
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(sum(e["kind"] == "ready" for e in result["events"]), 1)
+        self.assertTrue(any("прерван" in e["text"] for e in result["events"]))
+        self.assertEqual(len(self.codex.sent), 1)
+
     def test_ready_needs_completed_turn_checks_and_testing(self):
         session = self.launch()
         self.codex.turn(session, "first", "completed")
@@ -3087,7 +3225,9 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 with self.assertRaisesRegex(HTTPException, "выполняется TASK-042"):
                     self.request_run(task_id="TASK-041", local=True)
 
-                self.worker.tick()
+                retry_at = self.request_run("status")["dispatch"]["next_probe"]
+                with patch.object(dispatch, "time", return_value=retry_at):
+                    self.worker.tick()
                 run = self.request_run("status")["dispatch"]
                 self.assertEqual(run["state"], "closed")
                 self.assertEqual(run["session_id"], session)

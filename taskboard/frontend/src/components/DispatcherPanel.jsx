@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import ProbeTimes from './ProbeTimes'
 import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
 import CopyButton from './CopyButton'
@@ -13,11 +14,12 @@ const STATES = {
   running: ['В работе', 'blue'],
   idle: ['Ждёт следующего шага', 'neutral'],
   unknown: ['Состояние неизвестно', 'neutral'],
-  reconcile: ['Сверяет состояние', 'amber'],
+  reconcile: ['Уточняем состояние', 'amber'],
   question: ['Нужен ваш ответ', 'amber'],
   input: ['Ждёт ввода', 'amber'],
   interrupted: ['Ход прервался', 'red'],
   stopped: ['Ход остановлен', 'amber'],
+  limit: ['Лимит исчерпан', 'amber'],
   failed: ['Запуск или ход завершился ошибкой', 'red'],
   ready: ['Готово к проверке', 'green'],
   working: ['Работает', 'blue'],
@@ -549,7 +551,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
   const [view, setView] = useState('history')
   const viewGroup = useId()
   const state = run.display_state || run.state
-  const attention = run.question || run.recovery?.text || (state !== 'ready' && run.detail)
+  const attention = run.question || (state !== 'ready' && run.detail) || run.recovery?.text
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
   function chooseStage(id) {
@@ -571,6 +573,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
         <div className="dispatcher-task-attention">
           <StateBadge state={state} />
           {attention && <p>{attention}</p>}
+          <ProbeTimes run={run} />
         </div>
       )}
       <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} state={state} />
