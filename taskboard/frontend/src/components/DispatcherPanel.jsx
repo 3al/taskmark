@@ -510,7 +510,12 @@ function History({ run, stage, onShowAll }) {
             <li key={event.id}>
               {event.occurred_at ? <Timestamp value={event.occurred_at} date={showDate} />
                 : <span className="dispatcher-code">Без даты</span>}
-              <span>{event.text}</span>
+              <span>
+                <small className="block text-zinc-400">
+                  {event.source || 'Диспетчер'} · {run.stages.find(step => step.id === event.stage)?.label}
+                </small>
+                <span>{event.text}</span>
+              </span>
             </li>
           ))}
         </ol>
