@@ -1,0 +1,286 @@
+"""Адаптер Claude Code. Состояние целиком на диске, перезапуск его не теряет."""
+
+from __future__ import annotations
+
+import json
+import locale
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from uuid import UUID, uuid4
+
+from backend import config
+from backend.agents import Address, Message, MessageState, Sent, Snapshot
+from backend.agents.agent_process import alive, identity, kill_tree, locked, read_json, write_json
+
+# Признаки чужого чата. Настройки профиля и подключения исполнитель сохраняет.
+FOREIGN_CHAT = {
+    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED",
+    "CODEX_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID",
+}
+START_GRACE = 10
+RUNNING = {"accepted", "running"}
+_holders: list[subprocess.Popen] = []
+
+
+def _last_error(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:  # Команды Windows пишут в кодировке системы.
+        text = data.decode(locale.getpreferredencoding(False), "replace")
+    lines = text.strip().splitlines()
+    return lines[-1][:1000] if lines else ""
+
+
+def _reap() -> None:
+    """Забрать код завершённых держателей, не ожидая работающих."""
+    _holders[:] = [holder for holder in _holders if holder.poll() is None]
+
+
+def _events(path: Path) -> list[dict]:
+    """Записи потока. Обёртка могла добавить свои строки, последняя — не дописана."""
+    try:
+        lines = path.read_bytes().splitlines()
+    except OSError:
+        return []
+    result = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            result.append(item)
+    return result
+
+
+def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
+    """Состояние одной попытки и попало ли сообщение в переписку."""
+    seen = mentioned = False
+    model, denied, limit, result = "", [], None, None
+    for item in _events(folder / "out.jsonl"):
+        kind = item.get("type")
+        if kind == "user" and item.get("isReplay") and item.get("uuid") == mid:
+            seen = True
+        elif kind == "command_lifecycle" and item.get("command_uuid") == mid:
+            # completed приходит и на повтор прерванного сообщения. Конец
+            # работы подтверждает только result.
+            mentioned = True
+        elif kind == "assistant":
+            model = (item.get("message") or {}).get("model") or model
+        elif kind == "system" and item.get("subtype") == "permission_denied":
+            denied.append(item.get("tool_name") or "")
+        elif kind == "rate_limit_event":
+            info = item.get("rate_limit_info") or {}
+            limit = info if info.get("status") == "rejected" else None
+        elif kind == "result":
+            result = item
+    common = {"model": model, "denied": tuple(dict.fromkeys(filter(None, denied)))}
+    if result is not None:
+        answer = result.get("result") if isinstance(result.get("result"), str) else ""
+        if not result.get("is_error"):
+            return MessageState("done", answer=answer, **common), True
+        return MessageState("failed", reason="limit" if limit else "error", detail=answer,
+                            resets_at=(limit or {}).get("resetsAt"), **common), True
+    if alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json")):
+        return MessageState("running" if seen else "accepted", **common), seen
+    if (folder / "stopped").exists():
+        return MessageState("interrupted", reason="stopped", **common), seen
+    if seen:
+        return MessageState("interrupted", **common), True
+    if not (folder / "exit.json").exists() and not (folder / "holder.json").exists():
+        try:
+            if time.time() - folder.stat().st_mtime < START_GRACE:
+                return MessageState("accepted"), False
+        except OSError:
+            pass
+    if mentioned:
+        return MessageState("unknown", detail="Claude Code не подтвердил запись сообщения."), False
+    return MessageState("not_started", reason="launch", detail=_last_error(folder / "err.txt")), False
+
+
+class Claude:
+    harness = "claude"
+
+    def __init__(self, root: Path | None = None, command: list[str] | None = None,
+                 permission_mode: str = "auto"):
+        self.root = root or config.GLOBAL_DIR / "agents" / "claude"
+        self.command = command or ["claude"]
+        self.permission_mode = permission_mode
+        # Локальная среда одна, сессии различает профиль Claude Code.
+        self.connection = os.environ.get("CLAUDE_CONFIG_DIR", "")
+
+    def _session(self, address: Address) -> Path:
+        return self.root / str(UUID(address.session))
+
+    def _command(self) -> list[str] | None:
+        """Заданная команда либо отказ. Штатный CLI вместо неё не вызывается."""
+        executable = shutil.which(self.command[0])
+        return [executable, *self.command[1:]] if executable else None
+
+    def check(self, cwd: Path) -> str | None:
+        if self._command() is None:
+            return f"Не найдена команда запуска Claude Code: {self.command[0]}"
+        if not Path(cwd).is_dir():
+            return f"Недоступна рабочая папка: {cwd}"
+        return None
+
+    def open(self, cwd: Path, session: str | None = None) -> Address:
+        """Новая сессия либо присоединение к существующей по её ID."""
+        address = Address(self.harness, self.connection, str(UUID(session)) if session else str(uuid4()), Path(cwd))
+        folder = self._session(address)
+        for name in ("messages", "chat/inbox", "chat/taken", "chat/shown"):
+            (folder / name).mkdir(parents=True, exist_ok=True)
+        if session and not (folder / "created").exists():
+            (folder / "created").touch()
+        return address
+
+    def _chat(self, folder: Path) -> dict:
+        state = read_json(folder / "chat/state.json")
+        if state.get("process") and not alive(state["process"]):
+            return {}  # Окно закрыто аварийно, SessionEnd не было.
+        return state if state.get("open") else {}
+
+    def _message(self, folder: Path, mid: str) -> tuple[MessageState, bool]:
+        if (folder / "chat/inbox" / f"{mid}.json").exists():
+            return MessageState("accepted"), False
+        shown = read_json(folder / "chat/shown" / f"{mid}.json")
+        if shown:
+            return MessageState(shown.get("stage") or "running", answer=shown.get("answer", ""),
+                                model=shown.get("model", "")), True
+        if (folder / "chat/taken" / f"{mid}.json").exists():
+            return MessageState("accepted"), False
+        states = [_attempt(path, mid) for path in sorted((folder / "messages" / mid).glob("[0-9]*"))]
+        if not states:
+            return MessageState("not_started"), False
+        seen = any(item[1] for item in states)
+        for state, _ in states:
+            if state.stage in {"done", "failed"}:
+                return state, True
+        last = states[-1][0]
+        if last.stage in {"unknown", "not_started"} and seen:
+            return MessageState("interrupted", detail=last.detail), True
+        return last, seen
+
+    def _states(self, folder: Path) -> dict[str, tuple[MessageState, bool]]:
+        return {path.name: self._message(folder, path.name) for path in (folder / "messages").iterdir()}
+
+    def snapshot(self, address: Address) -> Snapshot:
+        _reap()
+        folder = self._session(address)
+        states = self._states(folder)
+        # Уведомление, которое ждёт закрытый чат, сессию не занимает.
+        background = any(state.stage in RUNNING and any((folder / "messages" / mid).glob("[0-9]*"))
+                         for mid, (state, _) in states.items())
+        working = background or self._chat(folder).get("busy")
+        return Snapshot("working" if working else "idle", {mid: state for mid, (state, _) in states.items()})
+
+    def send(self, address: Address, message: Message) -> Sent:
+        """Повтор с тем же ID безопасен: он сообщает судьбу или сверяет её."""
+        folder, mid = self._session(address), str(UUID(message.id))
+        try:
+            with locked(folder / "lock"):
+                return self._send(folder, address, mid, message)
+        except TimeoutError:
+            return Sent("not_sent", "busy")
+
+    def _send(self, folder: Path, address: Address, mid: str, message: Message) -> Sent:
+        record, target = folder / "messages" / mid, folder / "messages" / mid / "message.json"
+        saved = read_json(target)
+        if saved and (saved["text"], saved["origin"]) != (message.text, message.origin):
+            return Sent("rejected", "conflict", "С этим ID уже отправлено другое сообщение.")
+        states = self._states(folder)
+        if mid in states and states[mid][0].stage not in {"not_started", "unknown"}:
+            return Sent("accepted")
+        if any(state.stage in RUNNING and any((folder / "messages" / other).glob("[0-9]*"))
+               for other, (state, _) in states.items()):
+            return Sent("not_sent", "busy")
+        body = {"text": message.text, "origin": message.origin}
+        chat = self._chat(folder)
+        # Ответ с доски — слова человека и идёт обычным вводом, открыт чат или
+        # нет. Пробуждение окна среда помечает как «не ввод пользователя».
+        # Устаревшее окно продолжить переписку не даст хук.
+        if chat.get("busy") and message.origin == "user":
+            return Sent("not_sent", "busy")
+        if chat and message.origin != "user":
+            record.mkdir(exist_ok=True)
+            write_json(target, body)
+            write_json(folder / "chat/inbox" / f"{mid}.json", body)
+            return Sent("accepted")
+        problem = self.check(address.cwd)
+        if problem:
+            return Sent("not_sent", "launch", problem)
+        created = any(seen for _, seen in states.values()) or self._created(folder)
+        record.mkdir(exist_ok=True)
+        write_json(target, body)
+        return self._launch(record, address, mid, message, created)
+
+    @staticmethod
+    def _created(folder: Path) -> bool:
+        if (folder / "created").exists():
+            return True
+        # Поток оборвался до записи сообщения: успела ли появиться сессия,
+        # неизвестно. Повторы по очереди пробуют продолжить её и создать.
+        attempts = sorted((folder / "messages").glob("*/[0-9]*"), key=lambda path: path.stat().st_mtime_ns)
+        begun = next((index for index, path in enumerate(attempts) if _events(path / "out.jsonl")), None)
+        return begun is not None and (len(attempts) - begun) % 2 == 1
+
+    def _launch(self, record: Path, address: Address, mid: str, message: Message, created: bool) -> Sent:
+        attempt = record / f"{len(list(record.glob('[0-9]*'))) + 1:03}"
+        attempt.mkdir()
+        options = [value for name, value in (("--model", message.model), ("--effort", message.effort)) if value
+                   for value in (name, value)]
+        # Задание идёт через stdin: команды запуска по-разному разбирают кавычки.
+        write_json(attempt / "launch.json", {
+            "cwd": str(address.cwd),
+            "command": [*self._command(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                        "--verbose", "--replay-user-messages", "--permission-mode", self.permission_mode,
+                        *options, "--resume" if created else "--session-id", address.session],
+            "input": {"type": "user", "uuid": mid, "message": {"role": "user", "content": message.text}},
+        })
+        env = {key: value for key, value in os.environ.items() if key.upper() not in FOREIGN_CHAT}
+        env["TASKMARK_AGENT_TURN"] = mid
+        detached = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                    if os.name == "nt" else {"start_new_session": True})
+        try:
+            holder = subprocess.Popen([sys.executable, str(Path(__file__).with_name("claude_turn.py")), str(attempt)],
+                                      env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, close_fds=True, **detached)
+        except OSError as exc:
+            (attempt / "err.txt").write_text(str(exc), encoding="utf-8")
+            write_json(attempt / "exit.json", {"code": None})
+            return Sent("not_sent", "launch", str(exc))
+        _holders.append(holder)
+        record_identity = identity(holder.pid)
+        if record_identity["started"] and not (attempt / "holder.json").exists():
+            write_json(attempt / "holder.json", record_identity)
+        return Sent("accepted")
+
+    def stop(self, address: Address, message_id: str) -> str:
+        """Остановить фоновую работу по своему сообщению, чужую не задевая."""
+        folder = self._session(address)
+        with locked(folder / "lock"):
+            attempts = sorted((folder / "messages" / str(UUID(message_id))).glob("[0-9]*"))
+            if not attempts:
+                return "not_running"
+            processes = [read_json(attempts[-1] / name) for name in ("holder.json", "child.json")]
+            if not any(map(alive, processes)):
+                return "not_running"
+            (attempts[-1] / "stopped").touch()
+            for process in processes:
+                kill_tree(process)
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                if not any(map(alive, processes)):
+                    return "stopped"
+                time.sleep(.05)
+            return "unknown"

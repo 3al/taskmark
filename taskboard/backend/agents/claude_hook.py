@@ -1,0 +1,124 @@
+"""Хук Claude Code: состояние открытого чата и уведомления Taskmark в нём.
+
+`event` записывает начало и конец хода и подтверждает показ уведомления.
+`wait` ждёт уведомление в фоне и будит свободный чат кодом 2 (asyncRewake).
+Чужие сессии, которых Taskmark не ведёт, пропускаются.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_process import alive, identity, locked, read_json, write_json  # noqa: E402
+
+MARKER = "[taskmark:{}]"
+WAIT_SECONDS = 24 * 60 * 60
+
+
+def return_unshown(chat: Path) -> None:
+    """Выдано ожиданию, но не попало в переписку: сообщение ждёт снова."""
+    for path in (chat / "taken").glob("*.json"):
+        if not (chat / "shown" / path.name).exists():
+            os.replace(path, chat / "inbox" / path.name)
+
+
+def outdated(chat: Path, state: dict) -> str:
+    """Переписку продолжил фоновый ход, и это окно его не видит."""
+    since = state.get("opened", 0)
+    changed = False
+    for attempt in chat.parent.glob("messages/*/[0-9]*"):
+        if any(alive(read_json(attempt / name)) for name in ("holder.json", "child.json")):
+            return "Исполнитель сейчас работает в фоне. Дождитесь окончания, затем откройте переписку заново: "
+        for name in ("launch.json", "exit.json"):
+            try:
+                changed |= (attempt / name).stat().st_mtime > since
+            except OSError:
+                pass
+    return "Переписка продолжилась после ответа с доски. Откройте её заново: " if changed else ""
+
+
+def event(chat: Path, payload: dict) -> int:
+    name = payload.get("hook_event_name")
+    state = read_json(chat / "state.json")
+    if name == "SessionStart":
+        pid = os.environ.get("CLAUDE_PID", "")
+        state = {"open": True, "process": identity(int(pid)) if pid.isdigit() else None,
+                 "busy": state.get("busy", False) if payload.get("source") == "compact" else False,
+                 "opened": state.get("opened", 0) if payload.get("source") == "compact" else time.time()}
+        return_unshown(chat)
+    elif name == "UserPromptSubmit":
+        problem = outdated(chat, state)
+        if problem:
+            print(f"{problem}/resume {chat.parent.name}", file=sys.stderr, flush=True)
+            return 2  # Ввод отменяется, текст виден человеку.
+        state.update(open=True, busy=True)
+        for path in (chat / "taken").glob("*.json"):
+            if MARKER.format(path.stem) in str(payload.get("prompt") or ""):
+                write_json(chat / "shown" / path.name, {"prompt_id": payload.get("prompt_id")})
+    elif name in {"Stop", "StopFailure"}:
+        state["busy"] = False
+        for path in (chat / "shown").glob("*.json"):
+            shown = read_json(path)
+            if not shown.get("stage") and shown.get("prompt_id") == payload.get("prompt_id"):
+                write_json(path, {**shown, "stage": "done" if name == "Stop" else "failed",
+                                  "answer": payload.get("last_assistant_message") or "",
+                                  "model": payload.get("model") or ""})
+        return_unshown(chat)
+    elif name == "SessionEnd":
+        state.update(open=False, busy=False)
+        return_unshown(chat)
+    else:
+        return 0
+    write_json(chat / "state.json", state)
+    return 0
+
+
+def wait(chat: Path, name: str) -> int:
+    owner, end = uuid4().hex, time.monotonic() + WAIT_SECONDS
+    write_json(chat / "waiter.json", {"owner": owner})
+    # При старте чата обе команды хука идут одновременно.
+    grace = time.monotonic() + (2 if name == "SessionStart" else 0)
+    while time.monotonic() < end:
+        state = read_json(chat / "state.json")
+        if read_json(chat / "waiter.json").get("owner") != owner:
+            return 0  # У чата одно ожидание, следующее уже запущено.
+        gone = not state.get("open") or (state.get("process") and not alive(state["process"]))
+        if gone and time.monotonic() > grace:
+            return 0
+        if not gone and not state.get("busy") and not outdated(chat, state):
+            for path in sorted((chat / "inbox").glob("*.json"), key=lambda item: item.stat().st_mtime_ns):
+                message = read_json(path)
+                os.replace(path, chat / "taken" / path.name)
+                print(f"{MARKER.format(path.stem)} {message.get('text', '')}", file=sys.stderr, flush=True)
+                return 2
+        time.sleep(.3)
+    return 0
+
+
+def main() -> int:
+    sys.stderr.reconfigure(encoding="utf-8")
+    payload = json.loads(sys.stdin.buffer.read() or b"{}")
+    session = str(payload.get("session_id") or "")
+    # Фоновый ход запускает те же хуки, но открытым чатом не является.
+    if os.environ.get("TASKMARK_AGENT_TURN") or not re.fullmatch(r"[0-9a-fA-F-]{36}", session):
+        return 0
+    root = Path(os.environ.get("TASKMARK_AGENTS_DIR") or Path.home() / ".taskboard/agents/claude")
+    chat = root / session / "chat"
+    if not chat.is_dir():
+        return 0
+    if sys.argv[1] == "wait":
+        return wait(chat, payload.get("hook_event_name") or "")
+    # Общая с адаптером блокировка: ввод в окне и ответ с доски не разойдутся.
+    with locked(chat.parent / "lock"):
+        return event(chat, payload)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
