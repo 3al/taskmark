@@ -181,6 +181,32 @@ class ClaudeAgentTest(unittest.TestCase):
         self.assertFalse({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"} & env.keys())
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "личный профиль")
 
+    @unittest.skipUnless(os.name == "nt", "окно консоли создаёт только Windows")
+    def test_background_work_opens_no_console_window(self):
+        import ctypes
+        from ctypes import wintypes
+
+        user, seen = ctypes.WinDLL("user32"), set()
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def visit(window, _):
+            if user.IsWindowVisible(window):
+                name, title = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(260)
+                user.GetClassNameW(window, name, 64)
+                user.GetWindowTextW(window, title, 260)
+                if name.value == "ConsoleWindowClass" and Path(title.value).name.startswith("python"):
+                    seen.add(window)
+            return True
+
+        user.EnumWindows(visit, 0)
+        before = set(seen)
+        message, _ = self.send("Начни")
+        end = time.monotonic() + 15
+        while self.claude.snapshot(self.address).messages[message.id].stage != "done":
+            self.assertLess(time.monotonic(), end)
+            user.EnumWindows(visit, 0)
+        self.assertEqual(seen - before, set())
+
     def test_stop_ends_only_the_named_work(self):
         message, _ = self.send("РАБОТАЙ")
         self.stage(message, "running")
