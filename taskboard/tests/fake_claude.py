@@ -1,0 +1,68 @@
+"""Подставной Claude Code: повторяет поток CLI 2.1.354, записанный в опытах."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+def emit(**event):
+    sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    args = sys.argv[1:]
+    home = Path(os.environ["FAKE_CLAUDE_HOME"])
+    resume = "--resume" in args
+    session = args[args.index("--resume" if resume else "--session-id") + 1]
+    message = json.loads(sys.stdin.buffer.readline())
+    uid, text = message["uuid"], message["message"]["content"]
+    transcript = home / f"{session}.json"
+    if "НЕ_ЗАПУСТИЛСЯ" in text and not (home / "fixed").exists():
+        sys.exit("Команда запуска недоступна")
+    if resume != transcript.exists():
+        sys.exit("No conversation found" if resume else "Session ID is already in use")
+    history = json.loads(transcript.read_text("utf-8")) if resume else []
+
+    def replay():
+        emit(type="user", message=message["message"], session_id=session, uuid=uid, isReplay=True)
+
+    def lifecycle(state):
+        emit(type="command_lifecycle", command_uuid=uid, state=state, session_id=session)
+
+    if any(item["uuid"] == uid for item in history):
+        replay()
+        lifecycle("completed")  # Прерванная работа при этом не продолжается.
+        return
+    lifecycle("queued")
+    lifecycle("started")
+    emit(type="system", subtype="init", session_id=session, model="claude-test", cwd=os.getcwd())
+    history.append({"uuid": uid, "text": text, "cwd": os.getcwd(), "args": args, "env": dict(os.environ)})
+    transcript.write_text(json.dumps(history, ensure_ascii=False), "utf-8")
+    replay()
+    sys.stdout.write("посторонняя строка\n")
+    if "РАБОТАЙ" in text:
+        while not (home / "release").exists():
+            time.sleep(.05)
+    if "ОБРЫВ" in text:
+        os._exit(1)
+    denied, error, answer = [], False, f"ответ {len(history)}"
+    if "ОТКАЗ" in text:
+        emit(type="system", subtype="permission_denied", tool_name="Bash",
+             message="Permission to use Bash has been denied.")
+        denied = [{"tool_name": "Bash", "tool_input": {}}]
+    if "ЛИМИТ" in text:
+        emit(type="rate_limit_event", rate_limit_info={
+            "status": "rejected", "resetsAt": 1797986400, "rateLimitType": "five_hour"})
+        error, answer = True, "You've hit your limit"
+    else:
+        emit(type="assistant", message={"role": "assistant", "model": "claude-test",
+                                        "content": [{"type": "text", "text": answer}]})
+    emit(type="result", subtype="success", is_error=error, session_id=session, result=answer,
+         permission_denials=denied)
+    lifecycle("completed")
+
+
+main()

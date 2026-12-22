@@ -1,0 +1,280 @@
+"""Исполнитель Claude Code: настоящие дочерние процессы, подставной только сам CLI."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from backend.agents import Message
+from backend.agents import claude as claude_agent
+from backend.agents.claude import Claude
+
+FAKE = Path(__file__).with_name("fake_claude.py")
+HOOK = Path(__file__).parents[1] / "backend/agents/claude_hook.py"
+
+
+class ClaudeAgentTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name).resolve()
+        self.home, self.cwd, self.root = (self.dir / name for name in ("home", "копия", "agents"))
+        self.home.mkdir()
+        self.cwd.mkdir()
+        env = patch.dict(os.environ, {"FAKE_CLAUDE_HOME": str(self.home), "TASKMARK_AGENTS_DIR": str(self.root)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.finish)
+        self.claude = self.adapter()
+        self.address = self.claude.open(self.cwd)
+
+    def finish(self):
+        (self.home / "release").touch()
+        for holder in claude_agent._holders:
+            holder.wait(10)
+
+    def adapter(self, command=None):
+        return Claude(self.root, command or [sys.executable, str(FAKE)])
+
+    def send(self, text, mid=None, adapter=None, **fields):
+        message = Message(mid or str(uuid4()), text, **fields)
+        return message, (adapter or self.claude).send(self.address, message)
+
+    def wait(self, check, seconds=15):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            value = check()
+            if value:
+                return value
+            time.sleep(.05)
+        self.fail("Состояние не наступило: " + repr(self.claude.snapshot(self.address)))
+
+    def stage(self, message, *stages):
+        def check():
+            state = self.claude.snapshot(self.address).messages[message.id]
+            return state if state.stage in stages else None
+        return self.wait(check)
+
+    def transcript(self):
+        file = self.home / f"{self.address.session}.json"
+        return json.loads(file.read_text("utf-8")) if file.exists() else []
+
+    def hook(self, mode, event="", background=False, code=0, **payload):
+        body = {"session_id": self.address.session, "hook_event_name": event, **payload}
+        process = subprocess.Popen([sys.executable, str(HOOK), mode], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env={**os.environ, "CLAUDE_PID": str(os.getpid())})
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(),
+                                 process.stdout.close(), process.stderr.close()))
+        process.stdin.write(json.dumps(body).encode())
+        process.stdin.close()
+        process.stdin = None
+        if background:
+            return process
+        self.assertEqual(process.wait(10), code)
+        return process.stderr.read().decode("utf-8")
+
+    def test_messages_continue_one_session_in_one_folder(self):
+        first, sent = self.send('Начни "работу" → сейчас\nвторая строка')
+        self.assertEqual(sent.outcome, "accepted")
+        self.assertEqual(self.stage(first, "done").answer, "ответ 1")
+        for number, text in ((2, "Ответ: синий"), (3, "Возврат с проверки")):
+            message, _ = self.send(text, model="opus", effort="high")
+            state = self.stage(message, "done")
+            self.assertEqual((state.answer, state.model), (f"ответ {number}", "claude-test"))
+        history = self.transcript()
+        self.assertEqual([item["text"] for item in history],
+                         [first.text, "Ответ: синий", "Возврат с проверки"])
+        self.assertEqual({Path(item["cwd"]).resolve() for item in history}, {self.cwd})
+        self.assertIn("opus", history[-1]["args"])
+        self.assertEqual(self.claude.snapshot(self.address).state, "idle")
+
+    def test_work_survives_taskmark_restart(self):
+        mid = str(uuid4())
+        code = ("import sys; from pathlib import Path; from backend.agents import Address, Message; "
+                "from backend.agents.claude import Claude; a = sys.argv; "
+                "c = Claude(Path(a[1]), [sys.executable, a[2]]); "
+                "print(c.send(Address('claude', c.connection, a[3], Path(a[4])), Message(a[5], 'РАБОТАЙ')).outcome, flush=True); "
+                "sys.stdin.read()")
+        parent = subprocess.Popen([sys.executable, "-c", code, str(self.root), str(FAKE), self.address.session,
+                                   str(self.cwd), mid], cwd=FAKE.parents[1], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.assertEqual(parent.stdout.readline().strip(), b"accepted")
+        self.stage(Message(mid, ""), "running")
+        parent.kill()
+        parent.communicate()
+        restarted = self.claude = self.adapter()
+        self.assertEqual(restarted.snapshot(self.address).state, "working")
+        (self.home / "release").touch()
+        self.assertEqual(self.stage(Message(mid, ""), "done").answer, "ответ 1")
+
+    def test_interrupted_work_is_not_reported_as_done(self):
+        message, _ = self.send("ОБРЫВ")
+        self.stage(message, "interrupted")
+        self.assertEqual(self.send("ОБРЫВ", message.id)[1].outcome, "accepted")
+        time.sleep(.3)
+        self.assertEqual(self.stage(message, "interrupted").stage, "interrupted")
+        self.assertEqual(len(self.transcript()), 1)
+        following, _ = self.send("Продолжи с сохранённого шага")
+        self.assertEqual(self.stage(following, "done").answer, "ответ 2")
+
+    def test_repeated_request_runs_once_and_other_message_waits(self):
+        message, _ = self.send("РАБОТАЙ")
+        self.stage(message, "running")
+        self.assertEqual(self.send("РАБОТАЙ", message.id)[1].outcome, "accepted")
+        other, sent = self.send("Другое")
+        self.assertEqual((sent.outcome, sent.reason), ("not_sent", "busy"))
+        (self.home / "release").touch()
+        self.stage(message, "done")
+        self.assertEqual(self.send("РАБОТАЙ", message.id)[1].outcome, "accepted")
+        self.assertEqual(self.send("подмена", message.id)[1].outcome, "rejected")
+        self.assertEqual(self.send(other.text, other.id)[1].outcome, "accepted")
+        self.stage(other, "done")
+        self.assertEqual(len(self.transcript()), 2)
+
+    def test_lost_stream_is_checked_with_the_same_id(self):
+        message, _ = self.send("Первое")
+        self.stage(message, "done")
+        for file in self.root.rglob("out.jsonl"):
+            file.write_text(json.dumps({"type": "command_lifecycle", "command_uuid": message.id,
+                                        "state": "started"}) + "\n")
+        self.assertEqual(self.stage(message, "unknown").stage, "unknown")
+        self.assertEqual(self.send("Первое", message.id)[1].outcome, "accepted")
+        self.stage(message, "interrupted")
+        self.assertEqual(len(self.transcript()), 1)
+
+    def test_denial_limit_and_failed_launch_have_reasons(self):
+        denied, _ = self.send("ОТКАЗ")
+        state = self.stage(denied, "done")
+        self.assertEqual(state.denied, ("Bash",))
+        limited, _ = self.send("ЛИМИТ")
+        state = self.stage(limited, "failed")
+        self.assertEqual((state.reason, state.resets_at), ("limit", 1797986400))
+        broken, _ = self.send("НЕ_ЗАПУСТИЛСЯ")
+        state = self.stage(broken, "not_started")
+        self.assertIn("Команда запуска недоступна", state.detail)
+        time.sleep(.3)
+        self.assertEqual(len(self.transcript()), 2)
+        (self.home / "fixed").touch()
+        self.assertEqual(self.send(broken.text, broken.id)[1].outcome, "accepted")
+        self.stage(broken, "done")
+
+    def test_missing_launch_command_has_no_fallback(self):
+        adapter = self.adapter([str(self.dir / "нет-такой-команды")])
+        with patch("shutil.which", side_effect=lambda name, **_: None if "нет" in name else sys.executable):
+            self.assertIn("нет-такой-команды", adapter.check(self.cwd))
+            _, sent = self.send("Начни", adapter=adapter)
+        self.assertEqual((sent.outcome, sent.reason), ("not_sent", "launch"))
+        self.assertEqual(self.transcript(), [])
+
+    def test_executor_does_not_inherit_another_chat(self):
+        foreign = {"CODEX_THREAD_ID": "lead", "CLAUDE_CODE_SESSION_ID": "lead", "CLAUDECODE": "1",
+                   "CLAUDE_CONFIG_DIR": "личный профиль"}
+        with patch.dict(os.environ, foreign):
+            message, _ = self.send("Начни")
+            self.stage(message, "done")
+        env = self.transcript()[0]["env"]
+        self.assertFalse({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"} & env.keys())
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], "личный профиль")
+
+    def test_stop_ends_only_the_named_work(self):
+        message, _ = self.send("РАБОТАЙ")
+        self.stage(message, "running")
+        self.assertEqual(self.claude.stop(self.address, str(uuid4())), "not_running")
+        self.assertEqual(self.claude.snapshot(self.address).state, "working")
+        self.assertEqual(self.claude.stop(self.address, message.id), "stopped")
+        self.assertEqual(self.stage(message, "interrupted").reason, "stopped")
+        self.assertEqual(self.claude.stop(self.address, message.id), "not_running")
+
+    def test_board_answer_is_the_same_user_message_with_chat_open_or_closed(self):
+        first, _ = self.send("Задай вопрос")
+        self.stage(first, "done")
+        for number, source in ((2, "resume"), (3, None)):
+            self.hook("event", "SessionStart", source="resume") if source else self.hook("event", "SessionEnd")
+            answer, sent = self.send("Да, согласую сценарии")
+            self.assertEqual(sent.outcome, "accepted")
+            self.assertEqual(self.stage(answer, "done").answer, f"ответ {number}")
+        self.assertEqual([item["text"] for item in self.transcript()[1:]], ["Да, согласую сценарии"] * 2)
+
+    def test_board_answer_waits_for_the_turn_in_open_chat(self):
+        self.hook("event", "SessionStart", source="startup")
+        self.hook("event", "UserPromptSubmit", prompt="вопрос человека", prompt_id="p1")
+        self.assertEqual(self.claude.snapshot(self.address).state, "working")
+        answer, sent = self.send("Ответ с доски")
+        self.assertEqual((sent.outcome, sent.reason), ("not_sent", "busy"))
+        self.hook("event", "Stop", prompt_id="p1")
+        self.assertEqual(self.claude.snapshot(self.address).state, "idle")
+        self.assertEqual(self.send(answer.text, answer.id)[1].outcome, "accepted")
+
+    def test_open_window_does_not_continue_an_outdated_conversation(self):
+        first, _ = self.send("Задай вопрос")
+        self.stage(first, "done")
+        self.hook("event", "SessionStart", source="resume")
+        event, _ = self.send("Уведомление", origin="system")
+        waiter = self.hook("wait", "UserPromptSubmit", background=True)
+        self.assertEqual(waiter.wait(10), 2)
+        self.hook("event", "UserPromptSubmit", prompt=f"[taskmark:{event.id}]", prompt_id="p1")
+        self.hook("event", "Stop", prompt_id="p1")
+        answer, _ = self.send("РАБОТАЙ")
+        self.stage(answer, "running")
+        self.assertIn("работает", self.hook("event", "UserPromptSubmit", prompt="ещё", prompt_id="p2", code=2))
+        (self.home / "release").touch()
+        self.stage(answer, "done")
+        self.assertEqual(self.claude.snapshot(self.address).state, "idle")
+        self.assertIn(f"/resume {self.address.session}",
+                      self.hook("event", "UserPromptSubmit", prompt="ещё", prompt_id="p3", code=2))
+        self.assertEqual(self.claude.snapshot(self.address).state, "idle")
+        self.hook("event", "SessionStart", source="resume")
+        self.hook("event", "UserPromptSubmit", prompt="ещё", prompt_id="p4")
+        self.assertEqual(self.claude.snapshot(self.address).state, "working")
+
+    def test_event_wakes_idle_chat_and_is_confirmed_by_the_chat(self):
+        self.hook("event", "SessionStart", source="startup")
+        self.hook("event", "UserPromptSubmit", prompt="работа", prompt_id="p1")
+        event, sent = self.send("Исполнитель сдал работу", origin="system")
+        self.assertEqual(sent.outcome, "accepted")
+        waiter = self.hook("wait", "Stop", background=True)
+        time.sleep(.8)
+        self.assertIsNone(waiter.poll(), "занятый чат прерван")
+        self.hook("event", "Stop", prompt_id="p1")
+        self.assertEqual(waiter.wait(10), 2)
+        text = waiter.stderr.read().decode("utf-8")
+        self.assertIn(event.text, text)
+        self.assertEqual(self.claude.snapshot(self.address).messages[event.id].stage, "accepted")
+        self.hook("event", "UserPromptSubmit", prompt=text, prompt_id="p2")
+        self.assertEqual(self.claude.snapshot(self.address).messages[event.id].stage, "running")
+        self.hook("event", "Stop", prompt_id="p2", last_assistant_message="Сообщил", model="claude-test")
+        state = self.claude.snapshot(self.address).messages[event.id]
+        self.assertEqual((state.stage, state.answer), ("done", "Сообщил"))
+
+    def test_event_returns_to_inbox_when_chat_closes_before_showing_it(self):
+        self.hook("event", "SessionStart", source="startup")
+        event, _ = self.send("Исполнитель задал вопрос", origin="system")
+        self.assertEqual(self.hook("wait", "Stop", background=True).wait(10), 2)
+        self.hook("event", "SessionEnd", reason="other")
+        waiter = self.hook("wait", "SessionStart", background=True)
+        self.assertEqual(waiter.wait(10), 0)
+        self.hook("event", "SessionStart", source="resume")
+        waiter = self.hook("wait", "SessionStart", background=True)
+        self.assertEqual(waiter.wait(10), 2)
+        self.assertIn(event.text, waiter.stderr.read().decode("utf-8"))
+
+    def test_waiter_stops_with_chat_and_ignores_unknown_sessions(self):
+        self.hook("event", "SessionStart", source="startup")
+        first = self.hook("wait", "SessionStart", background=True)
+        time.sleep(.5)
+        second = self.hook("wait", "Stop", background=True)
+        self.assertEqual(first.wait(10), 0)
+        self.assertIsNone(second.poll())
+        self.hook("event", "SessionEnd", reason="other")
+        self.assertEqual(second.wait(10), 0)
+        self.hook("event", "SessionStart", source="startup", session_id=str(uuid4()))
+        self.assertEqual(len(list(self.root.iterdir())), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
