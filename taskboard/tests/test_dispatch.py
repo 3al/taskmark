@@ -2684,10 +2684,153 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
     def limit_view(self):
         return api.api_dispatch_overview()["projects"][0]["runs"][0]
 
+    def limit_after_reply(self, *, lead=False, newer=False):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        if lead:
+            self.request_run("reply", "Синий", **{k: v for k, v in target.items() if k != "session_id"},
+                             executor_session_id=session, request_id="answer")
+        else:
+            self.send_reply(target)
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(self.request_run("status")["dispatch"]["replies"][0]["state"], "delivered")
+        if newer:
+            self.open_reply_target(session, "Какой оттенок?", "q2")
+        self.codex.turn(session, self.state()["turn_id"], "failed")
+        self.codex.threads[session]["turns"][-1]["error"] = {
+            "codexErrorInfo": "usageLimitExceeded", "message": "Usage limit reached. Try again later.",
+            "resetsAt": 1200}
+        self.codex.rate_limits = lambda: {"rateLimits": {"primary": {"usedPercent": 0}}}
+        self.worker.tick()
+        return session
+
+    def test_limit_board_reply_restart(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.limit_after_reply()
+            run = self.limit_view()
+            self.assertEqual(run["display_state"], "limit")
+            self.assertEqual(run["next_probe"], 1200)
+            self.assertFalse(run["can_reply"])
+            self.assertEqual([x["kind"] for x in run["dialogue"]], ["question", "reply"])
+            self.assertNotEqual(self.request_run("status")["dispatch"]["state"], "waiting")
+            restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+            with patch.object(self.codex, "rate_limits", wraps=self.codex.rate_limits) as read:
+                restarted.tick()
+                read.assert_not_called()
+            self.codex.lose_response = True
+            clock.return_value = 1200
+            restarted.tick()
+            restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+            restarted.tick()
+            restarted.tick()
+            self.assertEqual(len(self.codex.sent), 3)
+            self.assertEqual(self.codex.sent[-1][0], session)
+            self.assertNotIn("Берём синий", self.codex.sent[-1][1])
+            self.assertEqual(self.state()["state"], "running")
+
+    def test_limit_delayed_confirmation(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.limit_after_reply()
+            self.codex.lose_response = self.codex.suppress_turn = True
+            clock.return_value = 1200
+            self.worker.tick()
+            restarted = dispatch.Worker(dispatch.Store(self.path), self.codex)
+            restarted.tick()
+            self.assertEqual(self.state()["next_probe"], 1205)
+            self.codex.turn(session, "confirmed", "inProgress")
+            self.codex.threads[session]["turns"][-1]["items"] = [
+                {"type": "userMessage", "content": [{"type": "text", "text": self.codex.sent[-1][1]}]}]
+            clock.return_value = 1205
+            restarted.tick()
+            self.assertEqual(self.state()["turn_id"], "confirmed")
+            self.assertIsNone(self.state()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 3)
+
+    def test_reply_confirmed_after_unavailable_session_continues(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.launch()
+            self.codex.turn(session, "first", "completed")
+            target = self.open_reply_target(session)
+            self.codex.lose_response = True
+            self.send_reply(target)
+            self.worker.tick()
+            with patch.object(self.codex, "read", side_effect=dispatch_codex.Unavailable):
+                self.worker.tick()
+            self.assertIsNotNone(self.state()["next_probe"])
+            for moment in (1005, 1020, 1050):
+                clock.return_value = moment
+                self.worker.tick()
+            self.assertEqual(self.request_run("status")["dispatch"]["replies"][0]["state"], "delivered")
+            self.assertEqual(self.state()["state"], "running")
+            self.assertEqual(len(self.codex.sent), 2)
+
+    def test_limit_unverified_answer(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.launch()
+            self.codex.turn(session, "first", "completed")
+            target = self.open_reply_target(session)
+            self.codex.lose_response = self.codex.suppress_turn = True
+            self.send_reply(target)
+            self.worker.tick()
+            self.codex.turn(session, "direct", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.worker.tick()
+            clock.return_value = 1200
+            self.worker.tick()
+            self.assertEqual(self.limit_view()["question_version"], target["question_version"])
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 2)
+
+    def test_limit_lead_reply_history(self):
+        with patch.object(dispatch, "time", return_value=1000):
+            self.limit_after_reply(lead=True)
+            run = self.limit_view()
+            event = next(e for e in run["events"] if e["kind"] == "recovery_limit")
+            self.assertNotIn("Usage", event["text"])
+            self.assertIn("Лимит", event["text"])
+            self.assertIn("1970", event["text"])
+            self.assertEqual(event["details"], "Usage limit reached. Try again later.")
+            self.assertEqual(event["source"], "Диспетчер")
+            self.assertTrue(event["important"])
+            self.assertEqual(run["next_probe"], 1200)
+            self.assertNotIn("Usage", run["detail"])
+
+    def test_limit_newer_question(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.limit_after_reply(newer=True)
+            clock.return_value = 1300
+            self.worker.tick()
+            run = self.limit_view()
+            self.assertEqual(run["question"], "Какой оттенок?")
+            self.assertIsNone(run["next_probe"])
+            self.assertEqual(len(self.codex.sent), 2)
+
+    def test_limit_late_probe_cancelled(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.fail_limit()
+            run = self.limit_view()
+            def cancel():
+                req = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+                body = api.CancelLimitIn(run_id=run["run_id"], event_id=run["recovery"]["id"])
+                api.api_cancel_limit("TASK-042", body, req)
+                return {"rateLimits": {"secondary": {"usedPercent": 0}}}
+
+            self.codex.rate_limits = cancel
+            clock.return_value = 1200
+            self.worker.tick()
+            dispatch.Worker(dispatch.Store(self.path), self.codex).tick()
+            self.assertIn("отменено", self.limit_view()["detail"])
+            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(len(self.codex.sent), 1)
+
     def test_limit_recheck(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
             session = self.fail_limit()
-            self.assertIn("недельный", self.limit_view()["detail"])
+            event = next(e for e in self.limit_view()["events"] if e["kind"] == "recovery_limit")
+            self.assertIn("недельный", event["details"])
             self.assertNotIn("недельный", self.state()["detail"])
             self.assertIsNone(self.state()["next_probe"])
             self.assertEqual(self.limit_view()["next_probe"], 1200)
@@ -2699,7 +2842,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.windows["secondary"]["resetsAt"] = 1400
             self.worker.tick()
             self.assertEqual(self.limit_view()["next_probe"], 1400)
-            self.assertIn("недельный", self.request_run("status")["dispatch"]["recovery"]["text"])
+            self.assertIn("Лимит ещё не восстановлен", self.limit_view()["detail"])
+            self.assertIn("Лимит ещё не восстановлен", self.request_run("status")["dispatch"]["recovery"]["text"])
             self.assertEqual(len(self.codex.sent), 1)
             clock.return_value = 1400
             self.windows["secondary"]["usedPercent"] = 0
@@ -2816,7 +2960,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
     def test_limit_missing_reset(self):
         self.fail_limit(None)
-        self.assertIn("недельный", self.limit_view()["detail"])
+        event = next(e for e in self.limit_view()["events"] if e["kind"] == "recovery_limit")
+        self.assertIn("недельный", event["details"])
         self.assertIn("Срок неизвестен", self.limit_view()["detail"])
         self.assertIsNone(self.limit_view()["next_probe"])
 

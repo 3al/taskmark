@@ -180,7 +180,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 12:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 13:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -291,7 +291,11 @@ class Store:
                             WHERE a.run_id = dispatch_events.run_id AND a.kind = 'refresh'
                             AND a.state = 'failed' AND a.detail = dispatch_events.text)
                     """)
-                    db.execute("PRAGMA user_version = 12")
+                if version < 13:
+                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
+                    if "details" not in columns:
+                        db.execute("ALTER TABLE dispatch_events ADD COLUMN details TEXT")
+                    db.execute("PRAGMA user_version = 13")
                 db.commit()
             yield db
 
@@ -591,7 +595,7 @@ class Store:
             return db.execute("""
                 UPDATE dispatch_runs SET detail = ?, next_probe = ?, limit_scope = ?, last_probe = ?
                 WHERE id = ? AND state = 'idle' AND recovery_event = ? AND turn_id = ?
-                    AND session_id = ? AND next_probe = ?
+                    AND session_id = ? AND next_probe = ? AND question_id IS NULL
             """, (detail, reset, scope, time(), run["id"], run["recovery_event"], run["turn_id"],
                   run["session_id"], run["next_probe"])).rowcount
 
@@ -899,11 +903,12 @@ class Store:
 
     @staticmethod
     def _event(db, run_id: int, kind: str, text: str, question_id: str | None = None,
-               request_id: str | None = None, *, origin: str | None = None) -> int:
+               request_id: str | None = None, *, origin: str | None = None,
+               details: str | None = None) -> int:
         event_id = db.execute("""
-            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id, occurred_at, origin)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (run_id, kind, text, question_id, request_id, event_time(), origin)).lastrowid
+            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id, occurred_at, origin, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (run_id, kind, text, question_id, request_id, event_time(), origin, details)).lastrowid
         if kind in LEAD_EVENTS or kind.startswith(RECOVERY_PREFIX):
             db.execute("""
                 INSERT INTO dispatch_lead_delivery (event_id)
@@ -1071,7 +1076,7 @@ class Store:
             raise DispatchError("Для этой остановки сначала выполните условие, указанное в карточке.")
 
     def record_recovery(self, run: dict, turn_id: str, reason: str, state: str, detail: str = "",
-                        *, reset=None, scope=None) -> bool:
+                        *, reset=None, scope=None, details=None) -> bool:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("""
@@ -1087,8 +1092,21 @@ class Store:
             event = db.execute("""
                 SELECT id FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
             """, (run["id"], kind, turn_id)).fetchone()
-            event_id = event["id"] if event else self._event(db, run["id"], kind, detail, request_id=turn_id)
-            if reason == "limit" and (event or current["question_id"] or current["kind"] != "development"
+            event_id = event["id"] if event else self._event(
+                db, run["id"], kind, detail, request_id=turn_id, details=details if reason == "limit" else None)
+            unanswered = bool(current["question_id"])
+            if reason == "limit" and unanswered and not event:
+                # Ход с ответом мог оборваться до dispatch resolve. Снимаем только
+                # доставленную версию, сохраняя обе реплики и адрес в истории.
+                answered = db.execute("""
+                    UPDATE dispatch_runs SET question = NULL, question_id = NULL, question_version = NULL
+                    WHERE id = ? AND EXISTS (
+                        SELECT 1 FROM dispatch_replies r WHERE r.run_id = dispatch_runs.id
+                        AND r.question_id = dispatch_runs.question_id
+                        AND r.question_version = dispatch_runs.question_version AND r.state = 'delivered')
+                """, (run["id"],))
+                unanswered = not answered.rowcount
+            if reason == "limit" and (event or unanswered or current["kind"] != "development"
                                       or not enabled(Path(current["tasks_dir"]))):
                 # Повторное наблюдение того же хода не переоткрывает отменённое ожидание.
                 if current["recovery_event"] == event_id:
@@ -1519,6 +1537,8 @@ class Store:
             question_id = run["question_id"] or uuid4().hex
             version = self._event(db, run_id, kind, text, question_id, request_id or None)
             self._expire_queued_replies(db, run_id)
+            if run["limit_scope"]:
+                db.execute("UPDATE dispatch_runs SET next_probe = NULL, limit_scope = NULL WHERE id = ?", (run_id,))
             db.execute("""
                 UPDATE dispatch_runs SET question = ?, question_id = ?, question_version = ?
                 WHERE id = ?
@@ -2669,18 +2689,19 @@ class Worker:
 
     def _check_limit(self, run: dict) -> None:
         tasks = Path(run["tasks_dir"])
-        key, required, message = json.loads(run["limit_scope"])
+        # В версии 11 после списка окон также сохраняли сообщение Codex.
+        key, required = json.loads(run["limit_scope"])[:2]
 
         def stop(reason):
-            self.store.update_limit(run, f"Остановка по лимиту. {message} {reason}".strip())
+            self.store.update_limit(run, f"Остановка по лимиту. {reason}")
 
         if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
             stop("Автопродолжение недоступно.")
             return
         available, reset, windows = dispatch_limits.check(self.codex, key, required, time())
         if not available:
-            self.store.update_limit(run, dispatch_limits.description(message, reset), reset,
-                                    json.dumps([key, windows, message]) if reset else None)
+            self.store.update_limit(run, dispatch_limits.description(reset, repeated=True), reset,
+                                    json.dumps([key, windows]) if reset else None)
             return
         try:
             thread = self.codex.read(run["session_id"])
@@ -2812,13 +2833,14 @@ class Worker:
                 or error.get("codexErrorInfo") == "usageLimitExceeded")
                 and run["manual_stop_turn"] != turn["id"]):
             reset, scope = dispatch_limits.initial(self.codex, error, time())
-            detail = dispatch_limits.description(dispatch_limits.cause(error), reset)
+            detail = dispatch_limits.description(reset)
             # У старых источников бывает только подпись времени без даты и часового пояса.
             hint = error.get("resetsAt")
             if not reset and isinstance(hint, str) and re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", hint):
                 detail += f" Время по данным Codex — {hint}."
             if self.store.record_recovery(run, turn["id"], "limit", "idle", detail,
-                                          reset=reset, scope=scope) and self.on_change:
+                                          reset=reset, scope=scope,
+                                          details=dispatch_limits.cause(error) or None) and self.on_change:
                 self.on_change()
             return
         if (task["meta"].get("status") == _review_status(pipeline) and not stall_of(task["meta"])["paused"]
@@ -3014,6 +3036,14 @@ class Worker:
         if problem:
             raise dispatch_codex.Rejected(problem)
 
+    def _confirm_turn(self, run: dict, turn_id: str) -> None:
+        """Ход начат нашей отправкой, хотя её подтверждение потерялось.
+
+        Иначе сверка принимает его за чужой и откладывается без конца.
+        """
+        if run["turn_id"] != turn_id and self.store.update(run["id"], turn_id=turn_id):
+            run["turn_id"] = turn_id
+
     def _deliver_lead_action(self, run: dict, thread: dict) -> bool:
         action = self.store.active_lead_action(run["id"])
         if not action:
@@ -3029,6 +3059,7 @@ class Worker:
                 turn = next(turn for turn in reversed(turns)
                             if dispatch_codex.has_user_input({"turns": [turn]}, message))
                 self.store.update_lead_action(action, "started", turn["id"])
+                self._confirm_turn(run, turn["id"])
                 return False
             if kind == "resume" and action["request_id"].startswith("limit:"):
                 self._retry(run, "Codex не подтвердил продолжение. Сверяем исходную сессию без повторной отправки.")
@@ -3115,9 +3146,13 @@ class Worker:
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )
             if reply["state"] == "verifying":
-                if dispatch_codex.has_user_input(thread, message):
-                    if self.store.set_reply_state(reply, "delivered") and self.on_change is not None:
-                        self.on_change()
+                turn = next((turn for turn in reversed(thread.get("turns") or ())
+                             if dispatch_codex.has_user_input({"turns": [turn]}, message)), None)
+                if turn:
+                    if self.store.set_reply_state(reply, "delivered"):
+                        self._confirm_turn(run, turn["id"])
+                        if self.on_change is not None:
+                            self.on_change()
                 continue
             status = (thread.get("status") or {}).get("type")
             tasks_dir = Path(run["tasks_dir"])

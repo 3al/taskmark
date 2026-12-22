@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from pathlib import Path
 
 from backend import config, dispatch, registry
@@ -27,7 +28,7 @@ def _load_history(db, runs, *, dialogue=False):
     if run_by_id:
         placeholders = ",".join("?" for _ in run_by_id)
         for entry in db.execute(f"""
-            SELECT id, run_id, kind, text, occurred_at, request_id, origin FROM dispatch_events
+            SELECT id, run_id, kind, text, occurred_at, request_id, origin, details FROM dispatch_events
             WHERE run_id IN ({placeholders}) ORDER BY id
         """, tuple(run_by_id)):
             run_by_id[entry["run_id"]]["events"].append(dict(entry))
@@ -233,7 +234,9 @@ _ROLES = {"executor": "Исполнитель", "lead": "Ведущий", "servi
 
 
 def _event_view(event):
-    item = {k: v for k, v in event.items() if k not in {"request_id", "origin"}}
+    item = {k: v for k, v in event.items() if k not in {"request_id", "origin", "details"}}
+    if event.get("details"):
+        item["details"] = event["details"]
     kind, origin = event["kind"], event.get("origin")
     role = "service"
     if kind == "blocked":
@@ -254,6 +257,12 @@ def _event_view(event):
         item.update(text=reason + " Не удалось проверить окружение проекта.",
                     action="Проверьте баннеры обновлений и сверьте обе рабочие папки. Затем повторите запрос.",
                     details=text)
+    elif kind == "recovery_limit":
+        # Старые события (включая №414) хранят ответ Codex между двумя русскими подписями.
+        old = re.fullmatch(r"Лимит исчерпан\. (.+) (Ожидаемое восстановление — .+|Срок неизвестен\..*)",
+                           text, re.DOTALL)
+        if old and not item.get("details"):
+            item.update(text="Лимит исчерпан. " + old[2], details=old[1])
     elif kind.startswith(dispatch.RECOVERY_PREFIX):
         reason, action = dispatch.RECOVERY.get(kind.removeprefix(dispatch.RECOVERY_PREFIX), ("", ""))
         if action and text.startswith(reason):

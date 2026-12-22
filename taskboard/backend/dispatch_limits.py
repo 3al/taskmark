@@ -24,9 +24,9 @@ def timestamp(value, now):
     return value
 
 
-def description(message, reset):
+def description(reset, *, repeated=False):
     when = datetime.fromtimestamp(reset).strftime("%d.%m.%Y %H:%M:%S") if reset else None
-    prefix = "Лимит исчерпан. " + (message + " " if message else "")
+    prefix = "Лимит ещё не восстановлен. " if repeated else "Лимит исчерпан. "
     return prefix + (f"Ожидаемое восстановление — {when}." if when else "Срок неизвестен.")
 
 
@@ -69,4 +69,4 @@ def initial(client, error, now):
     required = []
     if not reset:
         _, reset, required = check(client, key, required, now)
-    return reset, json.dumps([key, required, cause(error)], ensure_ascii=False) if reset else None
+    return reset, json.dumps([key, required], ensure_ascii=False) if reset else None
