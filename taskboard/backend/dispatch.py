@@ -56,6 +56,9 @@ RECOVERY = {
 }
 RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
 STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped"}}
+# Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
+ADAPTERS = {"codex": CodexAgent}
+DEFAULT_HARNESS = "codex"
 TASK_ID = re.compile(r"TASK-[0-9]{3,}")
 WORKSPACE_BUSY = "Рабочая папка занята. Taskmark повторит очистку, когда она освободится"
 
@@ -182,7 +185,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 13:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 14:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -297,7 +300,13 @@ class Store:
                     columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
                     if "details" not in columns:
                         db.execute("ALTER TABLE dispatch_events ADD COLUMN details TEXT")
-                    db.execute("PRAGMA user_version = 13")
+                if version < 14:
+                    # До этой версии обе стороны поручения всегда работали в Codex.
+                    for table, column in (("dispatch_runs", "lead_harness"), ("dispatch_queues", "lead_harness"),
+                                          ("dispatch_transfers", "target_harness")):
+                        if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'codex'")
+                    db.execute("PRAGMA user_version = 14")
                 db.commit()
             yield db
 
@@ -349,7 +358,7 @@ class Store:
             run = db.execute("""
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
             """, (str(tasks_dir), task_id, run_id)).fetchone()
-            if not run or run["session_id"] != session_id or run["harness"] != "codex":
+            if not run or run["session_id"] != session_id or run["harness"] not in ADAPTERS:
                 raise DispatchError("Адрес поручения или сессии Codex изменился.")
             previous = db.execute("""
                 SELECT * FROM dispatch_replies WHERE run_id = ? AND source = ? AND request_id = ?
@@ -425,7 +434,7 @@ class Store:
             run = db.execute("""
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
             """, (str(tasks_dir), task_id, run_id)).fetchone()
-            if not run or run["harness"] != "codex":
+            if not run or run["harness"] not in ADAPTERS:
                 raise DispatchError("Адрес поручения или сессии Codex изменился.")
             previous = db.execute("""
                 SELECT * FROM dispatch_messages WHERE run_id = ? AND request_id = ?
@@ -509,7 +518,7 @@ class Store:
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT DISTINCT run.id, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd
+                SELECT DISTINCT run.id, run.harness, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd
                 FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
                 WHERE message.captured = 0 AND (message.state IN ('verifying', 'delivered')
                     OR (message.state = 'queued' AND message.consultation = 1 AND run.state = 'ready'))
@@ -696,7 +705,8 @@ class Store:
             return self._active_in(db, tasks_dir, task_id)
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
-                constraints: str, work: dict, *, local: bool = False) -> dict:
+                constraints: str, work: dict, *, local: bool = False,
+                lead_harness: str = DEFAULT_HARNESS) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._active_in(db, tasks_dir, task_id)
@@ -704,16 +714,19 @@ class Store:
                 return existing
             if self._open_queue(db, tasks_dir):
                 raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
-            return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local)
+            return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
+                                 lead_harness=lead_harness)
 
     @staticmethod
     def _enqueue(db, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
-                 constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None) -> dict:
+                 constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None,
+                 lead_harness: str) -> dict:
+        # Исполнитель по умолчанию работает в той же среде, что и ведущий.
         item = db.execute("""
-            INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+            INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
                                        request, context, constraints, state, session_id, kind, queue_id)
-            VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (str(tasks_dir), task_id, work["cwd"], source, text, context, constraints,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (str(tasks_dir), task_id, work["cwd"], lead_harness, lead_harness, source, text, context, constraints,
               "running" if local else "queued", source if local else None,
               "local" if local else "development", queue_id))
         Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
@@ -851,10 +864,11 @@ class Store:
                 return False
             reusable = previous["kind"] != "local" and previous["cwd"] == work["cwd"]
             db.execute("""
-                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
                                            request, session_id, prior_turn_id, kind)
-                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, 'discard')
-            """, (tasks_dir, task_id, work["cwd"], previous["source_session_id"], reason,
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'discard')
+            """, (tasks_dir, task_id, work["cwd"], previous["harness"], previous["lead_harness"],
+                  previous["source_session_id"], reason,
                   previous["session_id"] if reusable else None, previous["turn_id"] if reusable else None))
             return True
 
@@ -872,10 +886,10 @@ class Store:
             """, (str(tasks_dir), task_id)).fetchone()
             reusable = row["kind"] != "local" and row["cwd"] == work["cwd"]
             db.execute("""
-                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, source_session_id,
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
                                            request, context, constraints, session_id, prior_turn_id, kind)
-                VALUES (?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, 'conflict')
-            """, (str(tasks_dir), task_id, work["cwd"], row["source_session_id"],
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'conflict')
+            """, (str(tasks_dir), task_id, work["cwd"], row["harness"], row["lead_harness"], row["source_session_id"],
                   row["request"], row["context"], row["constraints"],
                   row["session_id"] if reusable else None, row["turn_id"] if reusable else None))
             db.execute("""
@@ -946,12 +960,12 @@ class Store:
             """, (session,)).fetchone()
         return (row["model"], row["reasoning_effort"]) if row else (None, None)
 
-    def lead_sessions(self) -> list[str]:
+    def lead_sessions(self) -> list[tuple[str, str]]:
         if not self.path.is_file():
             return []
         with self.connection() as db:
-            return [row[0] for row in db.execute(f"""
-                SELECT source_session_id FROM dispatch_runs AS run
+            return [tuple(row) for row in db.execute(f"""
+                SELECT lead_harness, source_session_id FROM dispatch_runs AS run
                 WHERE source_session_id IS NOT NULL AND source_session_id IS NOT session_id
                   AND id IN (SELECT MAX(id) FROM dispatch_runs WHERE kind <> 'discard'
                              AND resolution IS NOT 'queue_invalidated' GROUP BY tasks_dir, task_id)
@@ -960,7 +974,7 @@ class Store:
                     AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = run.id
                                     AND kind IN ('accepted', 'completed'))
                   ))
-                UNION SELECT source_session_id FROM dispatch_queues WHERE state <> 'finished'
+                UNION SELECT lead_harness, source_session_id FROM dispatch_queues WHERE state <> 'finished'
             """)]
 
     def route_candidates(self) -> list[dict]:
@@ -991,6 +1005,7 @@ class Store:
         return [dict(row) for row in db.execute(f"""
             SELECT event.id, event.run_id, event.kind, event.text, event.question_id,
                    COALESCE(run.source_session_id, queue.source_session_id) AS source_session_id,
+                   COALESCE(run.lead_harness, queue.lead_harness) AS lead_harness,
                    run.session_id, COALESCE(run.tasks_dir, queue.tasks_dir) AS tasks_dir,
                    COALESCE(run.task_id, event.task_id, 'queue') AS task_id, run.cwd,
                    COALESCE(event.queue_id, run.queue_id) AS queue_id,
@@ -1180,7 +1195,8 @@ class Store:
         """, (str(tasks_dir),)).fetchone()
 
     def start_queue(self, tasks_dir: Path, source: str, request_id: str, mode: str, task_ids: list[str],
-                    max_tasks: int | None, text: str, context: str, constraints: str) -> dict:
+                    max_tasks: int | None, text: str, context: str, constraints: str,
+                    lead_harness: str = DEFAULT_HARNESS) -> dict:
         scope = json.dumps(task_ids)
         arguments = (mode, scope, max_tasks, text, context, constraints)
         with self.connection() as db:
@@ -1198,10 +1214,10 @@ class Store:
             if not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
                 raise DispatchError("Включите автономность и откройте Codex в доверенной папке проекта.")
             item = db.execute("""
-                INSERT INTO dispatch_queues (tasks_dir, source_session_id, request_id,
+                INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
                                              mode, task_ids, max_tasks, request, context, constraints)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (str(tasks_dir), source, request_id, *arguments))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (str(tasks_dir), lead_harness, source, request_id, *arguments))
             return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?",
                                                    (item.lastrowid,)).fetchone())
 
@@ -1343,7 +1359,8 @@ class Store:
                 return
             scope = f"В этом поручении разрешена только задача {task_id}. Передай её на индивидуальную проверку."
             run = self._enqueue(db, tasks_dir, task_id, queue["source_session_id"], f"Возьми {task_id}.",
-                                queue["context"], f"{scope}\n{queue['constraints']}".strip(), work, queue_id=queue_id)
+                                queue["context"], f"{scope}\n{queue['constraints']}".strip(), work, queue_id=queue_id,
+                                lead_harness=queue["lead_harness"])
             db.execute("""
                 UPDATE dispatch_queues SET current_run = ?, candidate = NULL, proposal_id = NULL, approved = 0
                 WHERE id = ?
@@ -1644,7 +1661,7 @@ def snapshot(run: dict | None) -> dict | None:
     if state in {"idle", "input"} and run["question"]:
         state = "waiting"
     return {"state": state, "run_id": run["id"], **{key: run[key] for key in (
-        "harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
+        "harness", "lead_harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
         "question", "checks", "detail", "turn_id", "last_probe", "next_probe",
     )}}
 
@@ -1757,7 +1774,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
 
 
 def _workspace_session(work: dict, run: dict | None) -> str | None:
-    if run and run["harness"] == "codex" and run["cwd"] == work["cwd"]:
+    if run and run["harness"] in ADAPTERS and run["cwd"] == work["cwd"]:
         return run["session_id"]
     return None
 
@@ -1809,7 +1826,7 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
 
 def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, autonomy: bool,
                        phase: str | None = None) -> dict:
-    allowed = bool(autonomy and task and run["harness"] == "codex" and run["session_id"]
+    allowed = bool(autonomy and task and run["harness"] in ADAPTERS and run["session_id"]
                    and not is_terminal(pipeline, task["meta"].get("status", ""))
                    and not stall_of(task["meta"])["paused"])
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
@@ -2451,18 +2468,23 @@ def _reply_text(reply: dict) -> str:
 
 
 class Worker:
-    def __init__(self, state: Store, agent: CodexAgent,
+    def __init__(self, state: Store, agents: dict[str, CodexAgent],
                  on_change: Callable[[], None] | None = None):
         self.store = state
-        self.agent = agent
+        self.agents = agents
         self.on_change = on_change
         self.discard_retry: dict[tuple[str, str], float] = {}
+
+    def _agent(self, run: dict) -> CodexAgent:
+        return self.agents[run["harness"]]
 
     def tick(self) -> None:
         for work in self.store.pending_workspaces():
             if not _is_offramp(work):
                 self._integrate(work)
         for run in self.store.active(due_only=True):
+            if run["harness"] not in self.agents:
+                continue  # Поручение создала более новая версия Taskmark.
             if (run["state"] == "idle" and run["recovery_kind"] == "recovery_limit"
                     and run["next_probe"] and run["next_probe"] <= time() and run["limit_scope"]
                     and not self.store.active_lead_action(run["id"])):
@@ -2474,7 +2496,8 @@ class Worker:
             else:
                 self._observe(run)
         for session in self.store.review_message_sessions():
-            self._observe_review_messages(session)
+            if session["harness"] in self.agents:
+                self._observe_review_messages(session)
         for queue_id in self.store.active_queues():
             try:
                 self.store.advance_queue(queue_id)
@@ -2508,17 +2531,20 @@ class Worker:
                 continue
 
     def observe_leads(self) -> None:
-        for session in self.store.lead_sessions():
+        for harness, session in self.store.lead_sessions():
+            agent = self.agents.get(harness)
+            if agent is None:
+                continue
             try:
-                snapshot = self.agent.read(session, turns=False)
+                snapshot = agent.read(session, turns=False)
             except (Rejected, Unavailable):
                 self.store.observe_participant(session, "unknown")
             else:
-                self._observe_participant(session, snapshot)
+                self._observe_participant(agent, session, snapshot)
 
-    def _observe_participant(self, session: str, snapshot: CodexSnapshot) -> None:
+    def _observe_participant(self, agent: CodexAgent, session: str, snapshot: CodexSnapshot) -> None:
         state = snapshot.state if snapshot.state != "unavailable" else "unknown"
-        model, effort = self.agent.model(session, snapshot)
+        model, effort = agent.model(session, snapshot)
         self.store.observe_participant(session, state, model, snapshot.name or None, effort)
 
     def _discard_cancelled(self, work: dict) -> None:
@@ -2555,7 +2581,7 @@ class Worker:
         try:
             if run["kind"] != "discard" and not enabled(tasks):
                 return "Автономный режим выключен. Сверьте маршрут через --list перед повтором."
-            if not registry.find_project(tasks) or not self.agent.trusted(tasks.parent):
+            if not registry.find_project(tasks) or not self._agent(run).trusted(tasks.parent):
                 return "Проект должен быть зарегистрирован и доверен в Codex."
             work = self.store.workspace(tasks, run["task_id"])
             cwd = Path(run["cwd"])
@@ -2576,7 +2602,7 @@ class Worker:
             return
         work = self.store.workspace(tasks_dir, run["task_id"])
         try:
-            if not registry.find_project(tasks_dir) or not self.agent.trusted(tasks_dir.parent):
+            if not registry.find_project(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent):
                 raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
             if from_queue:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
@@ -2594,10 +2620,10 @@ class Worker:
                 _task_for_start(tasks_dir, run["task_id"])
             session = run["session_id"]
             if session:
-                if not self.agent.read(session).loaded:
-                    self.agent.load(session)
+                if not self._agent(run).read(session).loaded:
+                    self._agent(run).load(session)
             else:
-                session = self.agent.start_session(cwd)
+                session = self._agent(run).start_session(cwd)
         except OSError as exc:
             if not from_queue:
                 raise
@@ -2622,14 +2648,14 @@ class Worker:
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
-            turn_id = self.agent.send(session, _prompt(run))
+            turn_id = self._agent(run).send(session, _prompt(run))
         except Rejected:
             self._fail(run, "Codex отклонил запуск хода.")
         except Unavailable:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
             self._update_state(run, "running", turn_id=turn_id)
-            model, effort = self.agent.model(session)
+            model, effort = self._agent(run).model(session)
             self.store.observe_participant(session, "working", model, reasoning_effort=effort)
 
     def _update_state(self, run: dict, state: str, **fields) -> None:
@@ -2695,12 +2721,12 @@ class Worker:
         if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
             stop("Автопродолжение недоступно.")
             return
-        available, reset, scope = self.agent.check_limit(run["limit_scope"], time())
+        available, reset, scope = self._agent(run).check_limit(run["limit_scope"], time())
         if not available:
             self.store.update_limit(run, dispatch_limits.description(reset, repeated=True), reset, scope)
             return
         try:
-            snapshot = self.agent.read(run["session_id"])
+            snapshot = self._agent(run).read(run["session_id"])
             turn = snapshot.latest
             if (snapshot.session != run["session_id"] or snapshot.cwd != Path(run["cwd"]).resolve()
                     or snapshot.state != "idle" or turn.id != run["turn_id"]
@@ -2723,7 +2749,7 @@ class Worker:
             stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
             return
         try:
-            turn_id = self.agent.send(run["session_id"], self._lead_prompt(run, action))
+            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action))
         except Unavailable:
             return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
         except Rejected as exc:
@@ -2738,7 +2764,7 @@ class Worker:
     def _observe(self, run: dict) -> None:
         run_id = run["id"]
         try:
-            snapshot = self.agent.read(run["session_id"])
+            snapshot = self._agent(run).read(run["session_id"])
         except Rejected as exc:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
@@ -2773,7 +2799,7 @@ class Worker:
                 self.store.update_lead_action(action, "failed", detail="Рабочая папка сессии Codex изменилась.")
             self._retry(run, "Рабочая папка сессии изменилась.")
             return
-        self._observe_participant(run["session_id"], snapshot)
+        self._observe_participant(self._agent(run), run["session_id"], snapshot)
         message = self._observe_messages(run, snapshot)
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, snapshot):
             return
@@ -2814,7 +2840,7 @@ class Worker:
             self._retry(run, "Исполнитель пока не подтвердил состояние хода.")
             return
         if outcome != "completed" and turn.limit and run["manual_stop_turn"] != turn.id:
-            reset, scope, detail = self.agent.limit(turn, time())
+            reset, scope, detail = self._agent(run).limit(turn, time())
             if self.store.record_recovery(run, turn.id, "limit", "idle", detail,
                                           reset=reset, scope=scope,
                                           details=turn.cause or None) and self.on_change:
@@ -2869,7 +2895,7 @@ class Worker:
         if not snapshot.active:
             return True  # Ещё нельзя подтвердить состояние конкретного хода.
         try:
-            self.agent.interrupt(run["session_id"], target)
+            self._agent(run).interrupt(run["session_id"], target)
         except Unavailable:
             return True  # При повторе сверяем тот же ход.
         except Rejected as exc:
@@ -2880,12 +2906,15 @@ class Worker:
 
     def _deliver_lead_events(self) -> None:
         for event in self.store.pending_lead_events():
+            agent = self.agents.get(event["lead_harness"])
+            if agent is None:
+                continue
             lead = event["source_session_id"]
             state = event["delivery"]
             recovery = (event["kind"].startswith(RECOVERY_PREFIX)
                         and event["kind"] != "recovery_question")
             try:
-                snapshot = self.agent.read(lead)
+                snapshot = agent.read(lead)
             except Rejected:
                 self._lead_inbox(event)
                 continue
@@ -2904,8 +2933,8 @@ class Worker:
             in_project = cwd and cwd.is_relative_to(Path(event["tasks_dir"]).parent)
             if not snapshot.loaded and recovery and in_project:
                 try:
-                    self.agent.load(lead)
-                    snapshot = self.agent.read(lead)
+                    agent.load(lead)
+                    snapshot = agent.read(lead)
                 except (Rejected, Unavailable):
                     self._lead_inbox(event)
                     continue
@@ -2931,7 +2960,7 @@ class Worker:
                     "указанную карточку. Сам не подтверждай запуск по событию."
                 )
             try:
-                self.agent.send_event(lead, payload)
+                agent.send_event(lead, payload)
             except Rejected:
                 self._lead_inbox({**event, "delivery": "verifying"})
             except Unavailable:
@@ -2969,7 +2998,7 @@ class Worker:
 
     def _resume_for_delivery(self, run: dict, snapshot: CodexSnapshot) -> None:
         """Сверить результат загрузки до захвата запроса и отправки."""
-        self.agent.load_unchanged(run["session_id"], snapshot)
+        self._agent(run).load_unchanged(run["session_id"], snapshot)
         problem = self._environment_problem(run)
         if problem:
             raise Rejected(problem)
@@ -3033,7 +3062,7 @@ class Worker:
             tasks_dir = Path(run["tasks_dir"])
             task = parse_task(tasks_dir, run["task_id"])
             if (not task or stall_of(task["meta"])["paused"] or not run["in_open_queue"]
-                    or not enabled(tasks_dir) or not self.agent.trusted(tasks_dir.parent)):
+                    or not enabled(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent)):
                 self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
                 return False
         problem = self._environment_problem(run)
@@ -3043,14 +3072,14 @@ class Worker:
         try:
             if not snapshot.loaded:
                 if kind != "return":
-                    self.agent.load(run["session_id"])
+                    self._agent(run).load(run["session_id"])
                     return True
                 self._resume_for_delivery(run, snapshot)
             if not self.store.update_lead_action(action, "verifying"):
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            turn_id = self.agent.send(run["session_id"], message, permissions=permissions)
+            turn_id = self._agent(run).send(run["session_id"], message, permissions=permissions)
         except Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
             if run["in_open_queue"] and run["turn_id"] and isinstance(exc, Busy):
@@ -3104,7 +3133,7 @@ class Worker:
                 claimed = self.store.claim_reply(reply)
                 if not claimed:
                     continue
-                turn_id = self.agent.send(run["session_id"], message)
+                turn_id = self._agent(run).send(run["session_id"], message)
             except Rejected as exc:
                 if claimed or self.store.claim_reply(reply):
                     self.store.set_reply_state(reply, "failed")
@@ -3172,7 +3201,7 @@ class Worker:
         if not available:
             self.store.expire_consultations(run["id"])
         try:
-            snapshot = self.agent.read(run["session_id"])
+            snapshot = self._agent(run).read(run["session_id"])
         except (Rejected, Unavailable):
             return
         message = self._observe_messages(run, snapshot, stale=not available)
@@ -3188,7 +3217,7 @@ class Worker:
         session_id = run["session_id"]
         if not snapshot.loaded or not self.store.consultation_permissions(run["id"]):
             try:
-                permissions = self.agent.consultation_permissions(session_id)
+                permissions = self._agent(run).consultation_permissions(session_id)
                 self.store.save_consultation_permissions(run["id"], permissions)
             except Rejected as exc:
                 self.store.update_message(message, "failed", detail=str(exc))
@@ -3199,7 +3228,7 @@ class Worker:
                 self.store.update_message(message, "queued")
                 return
         try:
-            turn_id = self.agent.start_consultation(session_id, message)
+            turn_id = self._agent(run).start_consultation(session_id, message)
         except NotSent:
             self.store.update_message(message, "queued")
             return
@@ -3235,7 +3264,7 @@ class Worker:
                 return False
             if not snapshot.loaded:
                 try:
-                    self.agent.load(run["session_id"])
+                    self._agent(run).load(run["session_id"])
                 except (Rejected, Unavailable):
                     pass
                 return False
@@ -3245,7 +3274,7 @@ class Worker:
             return False
         session_id = message["session_id"]
         try:
-            turn_id = self.agent.send_message(session_id, message, turn.id if active else None)
+            turn_id = self._agent(run).send_message(session_id, message, turn.id if active else None)
         except (Rejected, NotSent):
             self.store.update_message(message, "queued")
             return False  # Состояние хода перечитывается при следующей итерации.
@@ -3319,18 +3348,20 @@ class Worker:
 
     def _workspace_snapshot(self, work: dict) -> CodexSnapshot | None:
         """Снимок исходной сессии, если она всё ещё относится к этой папке."""
-        session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
+        run = self.store.find(Path(work["tasks_dir"]), work["task_id"])
+        session = _workspace_session(work, run)
         if not session:
             return None
         try:
-            snapshot = self.agent.read(session, turns=False)
+            snapshot = self._agent(run).read(session, turns=False)
         except (Unavailable, Rejected):
             return None
         return snapshot if snapshot.cwd == Path(work["cwd"]) else None
 
     def _idle_server(self, work: dict) -> int | None:
-        session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
-        return self.agent.idle_server(session, Path(work["cwd"]))
+        run = self.store.find(Path(work["tasks_dir"]), work["task_id"])
+        session = _workspace_session(work, run)
+        return self._agent(run).idle_server(session, Path(work["cwd"])) if session else None
 
     def _cleanup_accepted(self, work: dict) -> None:
         snapshot = self._workspace_snapshot(work)
@@ -3479,8 +3510,8 @@ def main() -> None:
         sys.stdout.buffer.write(CHANGE_SIGNAL)
         sys.stdout.buffer.flush()
 
-    worker = Worker(store, CodexAgent(), on_change=notify_change)
-    observer = Worker(store, CodexAgent())
+    worker = Worker(store, {name: adapter() for name, adapter in ADAPTERS.items()}, on_change=notify_change)
+    observer = Worker(store, {name: adapter() for name, adapter in ADAPTERS.items()})
 
     def observe_leads():
         while not stop.is_set():

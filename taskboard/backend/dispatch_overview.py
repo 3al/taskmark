@@ -79,7 +79,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             ORDER BY accepted_at, work.tasks_dir, work.task_id
         """)]
         queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
-            SELECT id, tasks_dir, task_ids, max_tasks, source_session_id, mode, state, detail, candidate,
+            SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, source_session_id, mode, state, detail, candidate,
                    proposal_id, approved, current_run
             FROM dispatch_queues WHERE state <> 'finished'
         """)}
@@ -164,10 +164,10 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
             "detail": current["detail"] if current else None}
 
 
-def _participant(role: str, session: str | None, observations: dict, cutoff: str) -> dict:
+def _participant(role: str, harness: str, session: str | None, observations: dict, cutoff: str) -> dict:
     observation = observations.get(session, {})
     fresh = observation.get("observed_at", "") >= cutoff
-    return {"role": role, "session_id": session, "model": observation.get("model"),
+    return {"role": role, "harness": harness, "session_id": session, "model": observation.get("model"),
             "reasoning_effort": observation.get("reasoning_effort"),
             "chat_name": observation.get("chat_name"),
             "state": observation["state"] if fresh else "unknown"}
@@ -401,7 +401,7 @@ def overview() -> dict:
         titles = {}
         queue = queues.get(path)
         if queue:
-            lead = _participant("lead", queue["source_session_id"], observations, cutoff)
+            lead = _participant("lead", queue["lead_harness"], queue["source_session_id"], observations, cutoff)
             if lead["state"] == "working":
                 working.add(lead["session_id"])
         for run in by_project[path]:
@@ -414,8 +414,8 @@ def overview() -> dict:
             stage = task["meta"].get("status", "")
             if not dispatch.assignment_open(pipeline, stage, run["state"]):
                 continue
-            lead = _participant("lead", run["source_session_id"], observations, cutoff)
-            executor = _participant("executor", run["session_id"], observations, cutoff)
+            lead = _participant("lead", run["lead_harness"], run["source_session_id"], observations, cutoff)
+            executor = _participant("executor", run["harness"], run["session_id"], observations, cutoff)
             participants = [lead, executor]
             state = _state(run)
             for person in participants:

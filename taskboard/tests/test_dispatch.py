@@ -199,7 +199,7 @@ class DispatchTest(unittest.TestCase):
         self.task("TASK-042")
         self.task("TASK-041")
         self.codex = CodexFixture()
-        self.worker = dispatch.Worker(dispatch.store, CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.store, {"codex": CodexAgent(self.codex)})
         self.request = Request({"type": "http", "scheme": "http", "path": "/api/dispatch/TASK-042",
                                 "headers": [(b"host", b"127.0.0.1"), (b"x-taskmark-dispatch", b"local")],
                                 "client": ("127.0.0.1", 1)})
@@ -423,7 +423,7 @@ class DispatchTest(unittest.TestCase):
         self.codex.turn(session, "external", "inProgress")
         self.request_run("resume", request_id="resume-383")
         self.worker.tick()
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         self.run_script("TASK-042", "--note", "Сборка снова работает", "--agent", "A", source=session)
         self.run_script("TASK-042", "--note", "Личное", "--agent", "A", source="other")
         self.run_script("TASK-042", "--note", "Сверил сборку", "--agent", "B")
@@ -712,7 +712,7 @@ class DispatchTest(unittest.TestCase):
         self.tick_queue()
         session, first = self.queue_handoff("TASK-042", "first.txt")
         self.queue_command("pause", queue_id=plan["id"], request_id="pause")
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.assertEqual(self.codex.threads[session]["turns"][-1]["status"], "inProgress")
         self.codex.turn(session, "first", "completed")
         self.tick_queue()
@@ -762,7 +762,7 @@ class DispatchTest(unittest.TestCase):
         self.worker.tick()  # Загружаем исходную сессию исполнителя.
         self.codex.lose_response = True
         self.worker.tick()
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.worker.tick()
         repeat = self.command(*args[:-1], "recovery-duplicate")
         self.assertEqual(repeat["action"]["id"], accepted["id"])
@@ -787,7 +787,7 @@ class DispatchTest(unittest.TestCase):
         self.task("TASK-042", "development")
         self.codex.turn(session, original["turn_id"], "failed")
         self.tick_queue()
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.worker.tick()
         recovery = self.state()["recovery"]
         self.assertEqual(recovery["owner"], "human")
@@ -855,9 +855,9 @@ class DispatchTest(unittest.TestCase):
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN recovery_event")
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN manual_stop_turn")
             db.execute("PRAGMA user_version = 4")
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.tick_queue()
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         stopped = self.state()["recovery"]
         self.assertEqual(stopped["reason"], "stopped")
         self.queue_command("resume", queue_id=plan["id"], request_id="resume-queue")
@@ -881,7 +881,7 @@ class DispatchTest(unittest.TestCase):
         self.command(*args)
         self.codex.lose_response = self.codex.suppress_turn = True
         self.worker.tick()
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.worker.tick()
         self.assertEqual(self.state()["recovery"]["reason"], "uncertain")
         self.assertEqual(self.command(*args)["action"]["state"], "verifying")
@@ -1617,7 +1617,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("cleanup", "TASK-042", source="reviewer")
 
         def verify_preserved(path, detail):
-            dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+            dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
             self.assertIn(detail, self.command("status", "TASK-042")["workspace"]["detail"])
             self.assertEqual(path.read_text(encoding="utf-8"), "локальный файл")
             self.assertTrue(self.git("branch", "--list", branch))
@@ -1679,7 +1679,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             finally:
                 child.communicate(timeout=10)
 
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
 
         self.assertEqual(delayed["phase"], "cleaning")
         self.assertIn("Закройте приложение, которое её удерживает", delayed["detail"])
@@ -1847,7 +1847,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.git("commit", "-am", "Предыдущая приёмка")
         self.request_run("accept", source="reviewer")
         self.worker.tick()
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "resolving")
         self.assertEqual(self.state()["session_id"], session)
@@ -2045,7 +2045,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.request_run()
         self.task("TASK-042", extra="paused: Ждём решение\n")
         self.worker.tick()
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         failed = self.request_run("status")["dispatch"]
         self.assertEqual(failed["state"], "failed")
@@ -2073,7 +2073,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                                            session_id, question_id, question)
                 VALUES (?, 'TASK-042', ?, 'codex', '', 'idle', ?, 'old-question', 'Какой цвет?')
             """, (str(self.tasks), str(self.tasks.parent), session))
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         run = self.request_run("status", source="other-chat")["dispatch"]
         self.assertIsNone(run["source_session_id"])
@@ -2085,6 +2085,78 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         append_note(self.task("TASK-042", "development"), "Берём синий", "Codex")
         self.request_run("resolve", "Берём синий", session, question_id="old-question")
         self.assertIsNone(self.state()["question"])
+
+    def downgrade_to_13(self):
+        """Вернуть схему, в которой среда ведущего ещё не записывалась."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for table, column in (("dispatch_runs", "lead_harness"), ("dispatch_queues", "lead_harness"),
+                                  ("dispatch_transfers", "target_harness")):
+                db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+            db.execute("PRAGMA user_version = 13")
+
+    def test_existing_assignments_belong_to_codex_on_both_sides(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        with dispatch.store.connection() as db:
+            before = [dict(row) for row in db.execute("SELECT * FROM dispatch_runs")]
+            db.execute("INSERT INTO dispatch_transfers (tasks_dir, target, items) VALUES (?, 'old', '[]')",
+                       (str(self.tasks),))
+        self.assertEqual(len(before), 1)
+        self.downgrade_to_13()
+        with dispatch.store.connection() as db:
+            self.assertEqual([dict(row) for row in db.execute("SELECT * FROM dispatch_runs")], before)
+            self.assertEqual(db.execute("SELECT harness, lead_harness FROM dispatch_runs").fetchone()[:], ("codex", "codex"))
+            self.assertEqual(db.execute("SELECT lead_harness FROM dispatch_queues").fetchone()[0], "codex")
+            self.assertEqual(db.execute("SELECT target_harness FROM dispatch_transfers").fetchone()[0], "codex")
+        run = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertEqual((run["harness"], run["lead_harness"]), ("codex", "codex"))
+        self.assertEqual([person["harness"] for person in run["participants"]], ["codex", "codex"])
+
+    def test_each_side_uses_its_own_harness(self):
+        session = self.launch()
+        lead = CodexFixture()
+        for codex in (lead, self.codex):
+            codex.threads["sender"] = {"cwd": str(self.tasks.parent), "turns": [], "status": {"type": "idle"}}
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET lead_harness = 'other'")
+        self.worker = dispatch.Worker(dispatch.store, {"codex": CodexAgent(self.codex), "other": CodexAgent(lead)})
+        self.request_run("question", "Какой цвет?", session, request_id="color")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual([target for target, _ in lead.notifications], ["sender"])
+        self.assertEqual(self.codex.notifications, [])
+        with patch.object(self.codex, "read") as read:
+            self.worker.observe_leads()
+        read.assert_not_called()
+        run = self.state()
+        self.assertEqual((run["harness"], run["lead_harness"]), ("codex", "other"))
+
+    def test_follow_up_assignment_keeps_both_harnesses(self):
+        self.launch()
+        work = dispatch.store.workspace(self.tasks, "TASK-042")
+        for enqueue in (lambda: dispatch.store.enqueue_conflict(work),
+                        lambda: dispatch.store.enqueue_discard(work, "Остались правки")):
+            with self.subTest():
+                with dispatch.store.connection() as db:
+                    db.execute("UPDATE dispatch_runs SET state = 'closed', harness = 'first', lead_harness = 'second'")
+                self.assertTrue(enqueue())
+                run = dispatch.store.find(self.tasks, "TASK-042")
+                self.assertIn(run["kind"], {"conflict", "discard"})
+                self.assertEqual((run["harness"], run["lead_harness"]), ("first", "second"))
+
+    def test_unknown_harness_does_not_stop_other_assignments(self):
+        self.enable()
+        self.request_run()
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET harness = 'future', lead_harness = 'future'")
+        dispatch.store.enqueue(self.second, "TASK-042", "lead", "", "", "", {"cwd": str(self.second.parent)})
+        (self.second / "TASK-042-fixture.md").write_text(
+            "---\nid: TASK-042\ntitle: Проверка\nstatus: todo\n---\n", encoding="utf-8")
+        self.worker.tick()
+        self.worker.observe_leads()
+        self.assertEqual(self.state()["state"], "queued")
+        self.assertNotEqual(dispatch.store.find(self.second, "TASK-042")["state"], "queued")
 
     def test_submit_rejects_an_http_origin_outside_local_board(self):
         self.enable()
@@ -2249,7 +2321,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         session = self.launch()
         self.codex.turn(session, "first", "completed")
         self.request_run("question", "Какой цвет используем?", session, request_id="first-question")
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         waiting = self.state()
         self.assertEqual(waiting["state"], "waiting")
@@ -2365,7 +2437,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertEqual(self.send_message(question)["state"], "verifying")
         self.codex.lose_response = False
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.worker.tick()
         self.worker.tick()
         self.assertEqual(len(self.codex.steered), 2)
@@ -2440,7 +2512,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             db.execute("DROP TABLE dispatch_consultation_permissions")
             db.execute("PRAGMA user_version = 8")
 
-        self.worker = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.assertEqual(self.state()["dialogue"], [accepted])
         self.worker.tick()
         self.worker.tick()
@@ -2477,7 +2549,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         turn["items"].append({"type": "agentMessage", "id": "answer", "phase": "final_answer",
                               "text": '{"answer_' + accepted["id"] + '":"Начните с первого шага."}'})
         self.codex.turn(session, turn["id"], "completed")
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         after = self.state()
         self.assertEqual((self.task_status("TASK-042"), after["state"], after["checks"]),
                          ("testing", "ready", "Готово к проверке"))
@@ -2617,7 +2689,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.threads[session]["turns"][-1]["items"] = [
             {"type": "userMessage", "content": [{"type": "text", "text": "Берём синий"}]},
         ]
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         self.assertEqual(self.send_reply(target)["state"], "verifying")
         self.assertEqual(len(self.codex.sent), 2)
@@ -2632,7 +2704,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.lose_response = True
         session = self.launch()
         self.assertEqual(self.state()["state"], "reconcile")
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         restarted.tick()
         self.assertEqual(self.state()["state"], "running")
@@ -2716,14 +2788,14 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertFalse(run["can_reply"])
             self.assertEqual([x["kind"] for x in run["dialogue"]], ["question", "reply"])
             self.assertNotEqual(self.request_run("status")["dispatch"]["state"], "waiting")
-            restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+            restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
             with patch.object(self.codex, "rate_limits", wraps=self.codex.rate_limits) as read:
                 restarted.tick()
                 read.assert_not_called()
             self.codex.lose_response = True
             clock.return_value = 1200
             restarted.tick()
-            restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+            restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
             restarted.tick()
             restarted.tick()
             self.assertEqual(len(self.codex.sent), 3)
@@ -2737,7 +2809,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.codex.lose_response = self.codex.suppress_turn = True
             clock.return_value = 1200
             self.worker.tick()
-            restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+            restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
             restarted.tick()
             self.assertEqual(self.state()["next_probe"], 1205)
             self.codex.turn(session, "confirmed", "inProgress")
@@ -2822,7 +2894,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.codex.rate_limits = cancel
             clock.return_value = 1200
             self.worker.tick()
-            dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+            dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
             self.assertIn("отменено", self.limit_view()["detail"])
             self.assertIsNone(self.limit_view()["next_probe"])
             self.assertEqual(len(self.codex.sent), 1)
@@ -2908,7 +2980,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.codex.lose_response = True
             clock.return_value = 1200
             self.worker.tick()
-            restarted = dispatch.Worker(dispatch.store, CodexAgent(self.codex))
+            restarted = dispatch.Worker(dispatch.store, {"codex": CodexAgent(self.codex)})
             restarted.tick()
             restarted.tick()
             self.assertEqual(self.state()["state"], "running")
@@ -3002,7 +3074,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.worker.tick()
             clock.return_value += 5
             self.worker.tick()
-            restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+            restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
             clock.return_value += 6
             api.api_dispatch_wake()
             restarted.tick()
@@ -3102,7 +3174,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         result = self.request_run("status")["dispatch"]
         self.assertEqual([event["kind"] for event in result["events"]], ["ready"])
         self.assertEqual(result["events"][0]["text"], result["checks"])
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         self.assertEqual(self.request_run("status")["dispatch"]["events"], result["events"])
 
     def test_ready_card_shows_saved_result_and_checks_separately(self):
@@ -3164,7 +3236,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
         self.codex.lose_response = False
         self.codex.turn("sender", "notice-1", "completed")
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         self.assertEqual(self.command("inbox")["events"], [])
         self.assertEqual(len(self.codex.notifications), 1)
@@ -3575,7 +3647,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.lose_response = True
         self.worker.tick()
         self.assertEqual(self.command(*action)["action"]["state"], "verifying")
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         repeat = self.command(*action)
         self.assertEqual((repeat["action"]["id"], repeat["action"]["turn_id"]), (accepted["id"], "turn-2"))
@@ -3685,7 +3757,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertTrue(cwd.is_dir())
         self.codex.turn(session, "first", "interrupted")
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         state = self.request_run("status")
         self.assertEqual(state["workspace"]["phase"], "discarded")
         self.assertEqual(state["dispatch"]["run_id"], run_id)
@@ -3757,7 +3829,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
         agent = self.request_run("status")["dispatch"]
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
         self.assertEqual(self.request_run(task_id="TASK-041"), {"route": "local"})
         self.enable()
@@ -3789,7 +3861,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         else:
             (cwd / "tasks").unlink()
         self.git("worktree", "remove", str(cwd))
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         state = self.request_run("status")
         self.assertEqual(state["workspace"]["phase"], "discarded")
         self.assertEqual(state["dispatch"]["session_id"], session)
@@ -3809,7 +3881,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         cwd.rename(self.home / "manually-saved-workspace")
         self.assertIn(workspace["branch"], self.git("worktree", "list", "--porcelain"))
 
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "discarded")
         self.assertNotIn(workspace["branch"], self.git("worktree", "list", "--porcelain"))
         self.assertTrue((self.home / "manually-saved-workspace/message.txt").is_file())
@@ -3840,7 +3912,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         task = self.tasks / "TASK-042-fixture.md"
         original = task.read_bytes()
 
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
 
         state = self.request_run("status")
         self.assertEqual(state["workspace"]["phase"], "discarded")
@@ -3861,7 +3933,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
     def test_restarted_worker_preserves_unexpected_residual_contents(self, _clock):
         cwd, branch, _, _ = self.leave_cancelled_workspace_directory()
         shared = cwd / "tasks"
-        restarted = dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex))
+        restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         shared.mkdir()
         restarted.tick()
         status = self.request_run("status")["workspace"]
@@ -3900,7 +3972,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         tip = self.git("rev-parse", branch)
         self.assertNotEqual(tip, self.git("rev-parse", "dev"))
 
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
 
         status = self.request_run("status")["workspace"]
         self.assertEqual(status["phase"], "discard_blocked")
@@ -3920,7 +3992,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.cancel_fixture()
         dispatch.store.finish_early(self.state()["run_id"], "closed", "Отменено")
 
-        dispatch.Worker(dispatch.Store(self.path), CodexAgent(self.codex)).tick()
+        dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
 
         status = self.request_run("status")["workspace"]
         self.assertEqual(status["phase"], "discard_blocked")

@@ -47,27 +47,30 @@ def _items(db, path):
     return list(groups.values())
 
 
-def _apply(db, path, items, target):
+def _apply(db, path, items, target, harness):
     for item in items:
         if "queue" in item:
-            db.execute("UPDATE dispatch_queues SET source_session_id = ? WHERE id = ?", (target, item["queue"]))
+            db.execute("UPDATE dispatch_queues SET source_session_id = ?, lead_harness = ? WHERE id = ?",
+                       (target, harness, item["queue"]))
             db.execute("""
                 UPDATE dispatch_lead_delivery SET state = 'queued'
                 WHERE event_id IN (SELECT id FROM dispatch_events WHERE queue_id = ? AND run_id IS NULL)
                   AND (state <> 'seen' OR event_id IN (SELECT proposal_id FROM dispatch_queues WHERE id = ?))
             """, (item["queue"], item["queue"]))
         for run in item["runs"]:
-            db.execute("UPDATE dispatch_runs SET source_session_id = ? WHERE id = ?", (target, run["id"]))
+            db.execute("UPDATE dispatch_runs SET source_session_id = ?, lead_harness = ? WHERE id = ?",
+                       (target, harness, run["id"]))
             db.execute("""
                 UPDATE dispatch_lead_delivery SET state = 'queued'
                 WHERE event_id IN (SELECT id FROM dispatch_events WHERE run_id = ?)
                   AND (state <> 'seen' OR event_id IN (SELECT question_version FROM dispatch_runs WHERE id = ?))
             """, (run["id"], run["id"]))
-    db.execute("INSERT INTO dispatch_transfers(tasks_dir, target, items) VALUES (?, ?, ?)",
-               (path, target, json.dumps(items, ensure_ascii=False)))
+    db.execute("INSERT INTO dispatch_transfers(tasks_dir, target, target_harness, items) VALUES (?, ?, ?, ?)",
+               (path, target, harness, json.dumps(items, ensure_ascii=False)))
 
 
-def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False):
+def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False,
+             harness=dispatch.DEFAULT_HARNESS):
     if not dispatch.enabled(tasks_dir):
         raise dispatch.DispatchError("Автономный режим выключен.", 403)
     if not target and not dispatch.store.path.is_file():
@@ -97,7 +100,7 @@ def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=Fals
             if not target or not items or not keys or set(keys) != {i["key"] for i in items} or token != confirm:
                 raise dispatch.DispatchError("Состав или ведущий изменился. Проверьте передачу заново.")
             try:
-                _apply(db, path, items, target)
+                _apply(db, path, items, target, harness)
             except sqlite3.IntegrityError as exc:
                 raise dispatch.DispatchError("Этот чат уже запускал проход с таким идентификатором.") from exc
         return dict(items=items, history=history, target=target, token=token, transferred=bool(confirm))
