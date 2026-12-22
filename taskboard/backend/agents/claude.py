@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from backend import config
 from backend.agents import Address, Message, MessageState, Sent, Snapshot
 from backend.agents.agent_process import alive, identity, kill_tree, locked, read_json, write_json
+from backend.proc import no_window_flags
 
 # Признаки чужого чата. Настройки профиля и подключения исполнитель сохраняет.
 FOREIGN_CHAT = {
@@ -249,7 +250,9 @@ class Claude:
         })
         env = {key: value for key, value in os.environ.items() if key.upper() not in FOREIGN_CHAT}
         env["TASKMARK_AGENT_TURN"] = mid
-        detached = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        # Без DETACHED_PROCESS: python из venv запускает второй процесс, и тому,
+        # не найдя консоли, Windows открывала бы видимое окно на каждый ход.
+        detached = ({"creationflags": no_window_flags(subprocess.CREATE_NEW_PROCESS_GROUP)}
                     if os.name == "nt" else {"start_new_session": True})
         try:
             holder = subprocess.Popen([sys.executable, str(Path(__file__).with_name("claude_turn.py")), str(attempt)],
