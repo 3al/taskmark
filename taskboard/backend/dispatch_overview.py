@@ -27,7 +27,7 @@ def _load_history(db, runs, *, dialogue=False):
     if run_by_id:
         placeholders = ",".join("?" for _ in run_by_id)
         for entry in db.execute(f"""
-            SELECT id, run_id, kind, text, occurred_at, request_id FROM dispatch_events
+            SELECT id, run_id, kind, text, occurred_at, request_id, origin FROM dispatch_events
             WHERE run_id IN ({placeholders}) ORDER BY id
         """, tuple(run_by_id)):
             run_by_id[entry["run_id"]]["events"].append(dict(entry))
@@ -227,12 +227,42 @@ def _interrupted(run: dict) -> bool:
                 {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
 
 
-_SOURCES = {
-    "executor_note": "Исполнитель", "lead_note": "Ведущий", "script_note": "Скрипт",
-    "lead_reply": "Через ведущего", "reply": "С доски", "returned": "Ведущий",
-    "question": "Исполнитель", "summary": "Исполнитель", "result": "Исполнитель",
-    "blocked": "Исполнитель", "checked": "Исполнитель", "telegram_reply": "Через Telegram",
-}
+_CHANNELS = {"lead_reply": "Через ведущего", "reply": "С доски", "telegram_reply": "Через Telegram"}
+_ROLES = {"executor": "Исполнитель", "lead": "Ведущий", "service": "Диспетчер",
+          "user": "Пользователь", "unknown": "Источник неизвестен"}
+
+
+def _event_view(event):
+    item = {k: v for k, v in event.items() if k not in {"request_id", "origin"}}
+    kind, origin = event["kind"], event.get("origin")
+    role = "service"
+    if kind == "blocked":
+        role = {"executor": "executor", "service": "service", "refresh": "service"}.get(origin, "unknown")
+    elif kind in {"executor_note", "question", "summary", "result", "checked"}:
+        role = "executor"
+    elif kind in {"lead_note", "returned", "recovery_question"}:
+        role = "lead"
+    elif kind in _CHANNELS:
+        role = "user"
+        item["channel"] = _CHANNELS[kind]
+    item.update(role=role, source="Скрипт" if kind == "script_note" else _ROLES[role],
+                important=kind in {"blocked", "failed", "recovery_limit", "recovery_unavailable"}
+                or kind in dispatch.STOPPED_EVENTS)
+    text = event["text"]
+    if origin in {"refresh", "service"} and text.startswith("Не удалось проверить окружение:"):
+        reason = "Не удалось получить сводку." if origin == "refresh" else "Операция остановлена."
+        item.update(text=reason + " Не удалось проверить окружение проекта.",
+                    action="Проверьте баннеры обновлений и сверьте обе рабочие папки. Затем повторите запрос.",
+                    details=text)
+    elif kind.startswith(dispatch.RECOVERY_PREFIX):
+        reason, action = dispatch.RECOVERY.get(kind.removeprefix(dispatch.RECOVERY_PREFIX), ("", ""))
+        if action and text.startswith(reason):
+            item.update(text=reason, action=action)
+            if text[len(reason):].strip() not in ("", action):
+                item["details"] = text
+    elif item["important"] and role == "service" and "\n" in text:
+        item.update(text=text.splitlines()[0], details=text)
+    return item
 
 
 def _history_entries(run):
@@ -305,8 +335,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             if key in reports:
                 continue
             reports.add(key)
-        events.append({**{key: value for key, value in event.items() if key != "request_id"},
-                       "source": _SOURCES.get(kind, "Диспетчер"), "stage": stages[-1]["id"]})
+        events.append(dict(_event_view(event), stage=stages[-1]["id"]))
 
     if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()

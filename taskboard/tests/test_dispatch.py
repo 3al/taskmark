@@ -383,11 +383,36 @@ class DispatchTest(unittest.TestCase):
                     dispatch.Store._event(db, target["run_id"], "returned", "Исправить")
         events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
         [answer] = [e for e in events if e["kind"] == "reply"]
-        self.assertEqual((answer["source"], answer["stage"]), ("С доски", "work"))
+        self.assertEqual((answer["source"], answer["channel"], answer["stage"]), ("Пользователь", "С доски", "work"))
         self.assertNotIn("Берём синий", str(events))
         reports = [e for e in events if "Сборка готова" in e["text"]]
         self.assertEqual(len(reports), 3)
         self.assertEqual(len({e["stage"] for e in reports}), 3)
+
+    def test_obstacle_source_and_environment_details(self):
+        session = self.launch()
+        run = self.state()["run_id"]
+        detail = "Не удалось проверить окружение: Проверьте окружение проекта.\nСкрипты: set_status.py."
+        self.request_run("refresh", request_id="refresh-383")
+        action = dispatch.store.active_lead_action(run)
+        dispatch.store.update_lead_action(action, "failed", detail=detail)
+        self.request_run("blocked", "Ожидаю данные", session, request_id="executor")
+        dispatch.store.record_blocked(run, "Ошибка доставки", "delivery")
+        def obstacles():
+            return [e for e in self.dispatch_history()["events"] if e["kind"] == "blocked"]
+
+        service, executor, delivery = obstacles()
+        self.assertEqual([e["role"] for e in obstacles()], ["service", "executor", "service"])
+        self.assertTrue(all(e["important"] for e in obstacles()))
+        self.assertEqual(service["details"], detail)
+        self.assertIn("сводку", service["text"])
+        self.assertIn("баннер", service["action"])
+        self.assertNotIn("action", executor)
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_events SET origin = NULL WHERE run_id = ?", (run,))
+            db.execute("PRAGMA user_version = 11")
+        self.assertEqual([e["source"] for e in obstacles()],
+                         ["Диспетчер", "Источник неизвестен", "Источник неизвестен"])
 
     def test_progress_after_observing_resumed_turn(self):
         session = self.launch()
@@ -419,7 +444,7 @@ class DispatchTest(unittest.TestCase):
         def answer():
             events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
             [reply] = [e for e in events if e["kind"] == "lead_reply"]
-            self.assertEqual(reply["source"], "Через ведущего")
+            self.assertEqual((reply["role"], reply["channel"]), ("user", "Через ведущего"))
             self.assertEqual(reply["stage"], events[-2]["stage"])
             return reply
 

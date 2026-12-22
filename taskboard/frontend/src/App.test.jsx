@@ -585,6 +585,28 @@ test('шапка и состояние службы остаются вне пр
   expect(dialog.getByRole('heading', { name: 'Диспетчер' })).toBe(title)
 })
 
+test('источник события независим от важности, подробности ошибки свёрнуты', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects.flatMap(entry => entry.runs).find(entry => entry.run_id === 7)
+  run.events = ['service', 'executor', 'lead', 'user'].map((role, id) => ({
+    id, role, source: ['Диспетчер', 'Исполнитель', 'Ведущий', 'Пользователь'][id],
+    stage: 'revision', text: 'Запись ' + id, important: id < 2,
+    channel: id === 3 ? 'С доски' : null,
+    ...(id === 0 && { details: 'set_status.py', action: 'Проверьте баннеры' }),
+  }))
+  const dialog = await openDispatcher()
+  const history = within(dialog.getByRole('region', { name: 'События поручения' }))
+  expect(history.getAllByText('Препятствие')).toHaveLength(2)
+  expect(history.getByText('Запись 1').closest('li').dataset.role).toBe('executor')
+  expect(history.getByText('Запись 2').closest('li').dataset.role).toBe('lead')
+  expect(history.getByText(/Пользователь · С доски/)).toBeTruthy()
+  expect(history.getByText('Проверьте баннеры')).toBeTruthy()
+  const details = history.getByText('set_status.py').closest('details')
+  expect(details.open).toBe(false)
+  fireEvent.click(history.getByText('Подробности'))
+  expect(details.open).toBe(true)
+})
+
 test('новый результат появляется с источником и этапом в открытой ленте', async () => {
   const { dashboard, changed } = mockDispatcher()
   const run = dashboard.projects.flatMap(entry => entry.runs).find(entry => entry.run_id === 7)

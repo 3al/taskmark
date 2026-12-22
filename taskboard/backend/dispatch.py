@@ -180,7 +180,7 @@ class Store:
                     PRIMARY KEY (queue_id, request_id)
                 );
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 12:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -279,7 +279,19 @@ class Store:
                     columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
                     if "limit_scope" not in columns:
                         db.execute("ALTER TABLE dispatch_runs ADD COLUMN limit_scope TEXT")
-                    db.execute("PRAGMA user_version = 11")
+                if version < 12:
+                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
+                    if "origin" not in columns:
+                        db.execute("ALTER TABLE dispatch_events ADD COLUMN origin TEXT")
+                    # Отказ запроса записывался вместе с событием без request_id.
+                    db.execute("""
+                        UPDATE dispatch_events SET origin = 'refresh'
+                        WHERE kind = 'blocked' AND request_id IS NULL AND origin IS NULL
+                        AND EXISTS (SELECT 1 FROM dispatch_lead_actions a
+                            WHERE a.run_id = dispatch_events.run_id AND a.kind = 'refresh'
+                            AND a.state = 'failed' AND a.detail = dispatch_events.text)
+                    """)
+                    db.execute("PRAGMA user_version = 12")
                 db.commit()
             yield db
 
@@ -887,11 +899,11 @@ class Store:
 
     @staticmethod
     def _event(db, run_id: int, kind: str, text: str, question_id: str | None = None,
-               request_id: str | None = None) -> int:
+               request_id: str | None = None, *, origin: str | None = None) -> int:
         event_id = db.execute("""
-            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id, occurred_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (run_id, kind, text, question_id, request_id, event_time())).lastrowid
+            INSERT INTO dispatch_events (run_id, kind, text, question_id, request_id, occurred_at, origin)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (run_id, kind, text, question_id, request_id, event_time(), origin)).lastrowid
         if kind in LEAD_EVENTS or kind.startswith(RECOVERY_PREFIX):
             db.execute("""
                 INSERT INTO dispatch_lead_delivery (event_id)
@@ -1448,7 +1460,8 @@ class Store:
                 if action["prior_state"] in FINISHED_STATES:
                     db.execute("UPDATE dispatch_runs SET state = ?, detail = ? WHERE id = ?",
                                (action["prior_state"], detail, action["run_id"]))
-                self._event(db, action["run_id"], "blocked", detail)
+                self._event(db, action["run_id"], "blocked", detail,
+                            origin="refresh" if action["kind"] == "refresh" else "service")
             if item.rowcount and state == "started" and action["kind"] == "return":
                 self._fact(db, action["run_id"], "returned", action["text"], action["id"])
                 db.execute("DELETE FROM dispatch_consultation_permissions WHERE run_id = ?", (action["run_id"],))
@@ -1521,7 +1534,7 @@ class Store:
             """, (detail, environment, run_id))
             if item.rowcount:
                 self._expire_queued_replies(db, run_id)
-                self._event(db, run_id, "blocked", detail)
+                self._event(db, run_id, "blocked", detail, origin="service")
 
     def worker_ready(self, run_id: int, *, observed: dict | None = None) -> bool:
         with self.connection() as db:
@@ -1558,14 +1571,14 @@ class Store:
             if not latest or (latest["kind"], latest["text"]) != ("result", text):
                 self._event(db, run_id, "result", text)
 
-    def record_blocked(self, run_id: int, text: str, request_id: str) -> None:
+    def record_blocked(self, run_id: int, text: str, request_id: str, *, origin: str = "service") -> None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("""
                 SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'blocked' AND request_id = ?
             """, (run_id, request_id)).fetchone()
             if not previous:
-                self._event(db, run_id, "blocked", text, request_id=request_id)
+                self._event(db, run_id, "blocked", text, request_id=request_id, origin=origin)
             elif previous["text"] != text:
                 raise DispatchError("Этот идентификатор уже использован для другой блокировки.")
 
@@ -2269,7 +2282,7 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
     elif operation == "blocked":
         if not request_id:
             raise DispatchError("Укажите идентификатор сообщения о блокировке.", 400)
-        store.record_blocked(run["id"], text.strip(), request_id)
+        store.record_blocked(run["id"], text.strip(), request_id, origin="executor")
     elif operation == "checked":
         work = store.workspace(tasks_dir, task_id)
         if work is not None and run["kind"] != "conflict":

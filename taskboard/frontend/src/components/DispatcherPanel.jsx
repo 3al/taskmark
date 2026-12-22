@@ -507,15 +507,19 @@ function History({ run, stage, onShowAll }) {
       {events.length ? (
         <ol key={stage?.id || 'all'} tabIndex={0} className={`dispatcher-events${showDate ? ' dispatcher-events--dated' : ''}`} aria-live="polite">
           {events.map(event => (
-            <li key={event.id}>
+            <li key={event.id} data-role={event.role} data-important={event.important || undefined}>
               {event.occurred_at ? <Timestamp value={event.occurred_at} date={showDate} />
                 : <span className="dispatcher-code">Без даты</span>}
-              <span>
-                <small className="block text-zinc-400">
-                  {event.source || 'Диспетчер'} · {run.stages.find(step => step.id === event.stage)?.label}
+              <div className="dispatcher-event-body">
+                <small>
+                  {[event.source || 'Источник неизвестен', event.channel,
+                    run.stages.find(step => step.id === event.stage)?.label].filter(Boolean).join(' · ')}
                 </small>
+                {event.important && <strong>Препятствие</strong>}
                 <span>{event.text}</span>
-              </span>
+                {event.action && <p>{event.action}</p>}
+                {event.details && <details><summary>Подробности</summary>{event.details}</details>}
+              </div>
             </li>
           ))}
         </ol>
