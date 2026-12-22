@@ -140,8 +140,13 @@ class CodexAgent:
                 raise Busy(*exc.args) from exc
             raise
 
-    def trusted(self, root: Path) -> bool:
+    @staticmethod
+    def trusted(root: Path) -> bool:
         return dispatch_codex.trusted(root)
+
+    @staticmethod
+    def label(model: str | None, effort: str | None) -> str:
+        return dispatch_codex.agent_label(model, effort)
 
     def read(self, session: str, *, turns: bool = True) -> CodexSnapshot:
         # thread/read сохраняет исходную сессию и не подписывается на неё.

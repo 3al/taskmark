@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from backend.agents import NotSent, Rejected, Unavailable
+from backend.agents import NotSent, Rejected, Unavailable, own_environment
 from backend.proc import no_window_flags
 
 try:
@@ -180,6 +180,8 @@ class Codex:
                 subprocess.run([executable, "app-server", "daemon", "start"],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=15, check=True,
+                               # Служба передаёт своё окружение командам всех сессий.
+                               env=own_environment(),
                                creationflags=no_window_flags())
             except (OSError, subprocess.SubprocessError) as exc:
                 raise Unavailable from exc
