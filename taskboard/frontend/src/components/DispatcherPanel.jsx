@@ -574,7 +574,7 @@ function LimitWait({ project, run }) {
   if (cancelled) return <p role="status">Автопродолжение отменено.</p>
   return (
     <div>
-      <p>Ждём восстановления лимита. Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
+      <p>Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
       <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
         Отменить автопродолжение
       </button>
@@ -612,7 +612,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (
-            <LimitWait key={run.recovery.id} project={project} run={run} />
+            <LimitWait key={`${run.recovery.id}-${run.next_probe}`} project={project} run={run} />
           )}
         </div>
       )}

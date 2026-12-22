@@ -212,6 +212,26 @@ test.each([
   expect(panel.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
 })
 
+test('лимит после ответа показывает только актуальную проверку и подробности события', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects[0].runs[0]
+  Object.assign(run, { state: 'idle', display_state: 'limit', question: null,
+    detail: 'Лимит ещё не восстановлен. Ожидаемое восстановление — 05:20.',
+    last_probe: 1000, next_probe: 2000000000, recovery: { id: 414, reason: 'limit' },
+    events: [{ id: 414, stage: 'revision', kind: 'recovery_limit', important: true,
+      role: 'service', source: 'Диспетчер', text: 'Лимит исчерпан. Восстановление — 03:00.',
+      details: 'Usage limit reached.' }] })
+  const panel = await openDispatcher()
+  expect(panel.getByText(/Лимит ещё не восстановлен/)).toBeTruthy()
+  expect(panel.queryByText(/Ждём восстановления лимита/)).toBeNull()
+  expect(panel.getByText(/Следующая проверка/).textContent).toContain(new Date(2000000000000).toLocaleString('ru-RU'))
+  expect(panel.getByRole('button', { name: 'Отменить автопродолжение' })).toBeTruthy()
+  const details = panel.getByText('Usage limit reached.').closest('details')
+  expect(details.open).toBe(false)
+  fireEvent.click(panel.getByText('Подробности'))
+  expect(details.open).toBe(true)
+})
+
 test('ожидание лимита можно отменить в поручении диспетчера', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects[0].runs[0]
