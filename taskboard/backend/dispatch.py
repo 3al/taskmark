@@ -18,6 +18,8 @@ from time import monotonic, time
 from uuid import uuid4
 
 from backend import config, dispatch_codex, dispatch_git, dispatch_limits, notices, registry
+from backend.agents import Busy, NotSent, Rejected, Turn, Unavailable
+from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
@@ -560,13 +562,13 @@ class Store:
             db.execute("INSERT OR IGNORE INTO dispatch_consultation_permissions VALUES (?, ?)",
                        (run_id, json.dumps(permissions)))
 
-    def capture_message_output(self, message: dict, turn: dict, output: list[tuple]) -> bool:
+    def capture_message_output(self, message: dict, turn: Turn, output: list[tuple]) -> bool:
         with self.connection() as db:
             changed = False
             for kind, item_id, content in output:
-                key = json.dumps([message["session_id"], turn["id"], item_id], separators=(",", ":"))
+                key = json.dumps([message["session_id"], turn.id, item_id], separators=(",", ":"))
                 changed |= self._fact(db, message["run_id"], kind, content, key)
-            if turn.get("status") in {"completed", "failed", "interrupted"}:
+            if turn.state in {"completed", "failed", "interrupted"}:
                 db.execute("UPDATE dispatch_messages SET captured = 1 WHERE id = ?", (message["id"],))
             return changed
 
@@ -2438,11 +2440,21 @@ def _is_offramp(work: dict) -> bool:
     return pipeline.is_offramp(task["meta"].get("status", ""))
 
 
+def _reply_text(reply: dict) -> str:
+    # Среда может не вернуть ID сообщения после потери подтверждения,
+    # поэтому попытка названа и в самом тексте.
+    return (
+        f"Адресный ответ Taskmark на вопрос {reply['question_id']}, версия {reply['question_version']} "
+        f"(попытка {reply['id']}).\n\n"
+        f"{reply['text']}"
+    )
+
+
 class Worker:
-    def __init__(self, state: Store, codex: dispatch_codex.Codex,
+    def __init__(self, state: Store, agent: CodexAgent,
                  on_change: Callable[[], None] | None = None):
         self.store = state
-        self.codex = codex
+        self.agent = agent
         self.on_change = on_change
         self.discard_retry: dict[tuple[str, str], float] = {}
 
@@ -2498,29 +2510,16 @@ class Worker:
     def observe_leads(self) -> None:
         for session in self.store.lead_sessions():
             try:
-                thread = self.codex.read(session, include_turns=False)
-            except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                snapshot = self.agent.read(session, turns=False)
+            except (Rejected, Unavailable):
                 self.store.observe_participant(session, "unknown")
             else:
-                self._observe_participant(session, thread)
+                self._observe_participant(session, snapshot)
 
-    def _observe_participant(self, session: str, thread: dict) -> None:
-        status = thread.get("status") or {}
-        active = status.get("type") == "active"
-        flags = status.get("activeFlags") or []
-        if active:
-            state = "waiting" if {"waitingOnUserInput", "waitingOnApproval"}.intersection(flags) else "working"
-        else:
-            state = "idle" if status.get("type") in {"idle", "notLoaded"} else "unknown"
-        model, effort = dispatch_codex.model_info(thread)
-        previous, previous_effort = self.codex.models.get(session, (None, None))
-        if not model or model == previous:
-            model = model or previous
-            effort = effort or previous_effort
-        self.codex.models[session] = (model, effort)
-        name = thread.get("name")
-        chat_name = name.strip() if isinstance(name, str) else ""
-        self.store.observe_participant(session, state, model, chat_name or None, effort)
+    def _observe_participant(self, session: str, snapshot: CodexSnapshot) -> None:
+        state = snapshot.state if snapshot.state != "unavailable" else "unknown"
+        model, effort = self.agent.model(session, snapshot)
+        self.store.observe_participant(session, state, model, snapshot.name or None, effort)
 
     def _discard_cancelled(self, work: dict) -> None:
         key = (work["tasks_dir"], work["task_id"])
@@ -2556,7 +2555,7 @@ class Worker:
         try:
             if run["kind"] != "discard" and not enabled(tasks):
                 return "Автономный режим выключен. Сверьте маршрут через --list перед повтором."
-            if not registry.find_project(tasks) or not dispatch_codex.trusted(tasks.parent):
+            if not registry.find_project(tasks) or not self.agent.trusted(tasks.parent):
                 return "Проект должен быть зарегистрирован и доверен в Codex."
             work = self.store.workspace(tasks, run["task_id"])
             cwd = Path(run["cwd"])
@@ -2577,7 +2576,7 @@ class Worker:
             return
         work = self.store.workspace(tasks_dir, run["task_id"])
         try:
-            if not registry.find_project(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+            if not registry.find_project(tasks_dir) or not self.agent.trusted(tasks_dir.parent):
                 raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
             if from_queue:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
@@ -2595,10 +2594,10 @@ class Worker:
                 _task_for_start(tasks_dir, run["task_id"])
             session = run["session_id"]
             if session:
-                if self.codex.read(session).get("status", {}).get("type") == "notLoaded":
-                    self.codex.resume_thread(session)
+                if not self.agent.read(session).loaded:
+                    self.agent.load(session)
             else:
-                session = self.codex.start_thread(cwd)
+                session = self.agent.start_session(cwd)
         except OSError as exc:
             if not from_queue:
                 raise
@@ -2607,7 +2606,7 @@ class Worker:
         except (DispatchError, dispatch_git.WorkspaceError) as exc:
             self._fail(run, str(exc))
             return
-        except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+        except (Rejected, Unavailable):
             self._fail(run, "Не удалось открыть сессию в локальном Codex App Server.")
             return
         # Пока Codex открывал сессию, пользователь мог переключить режим или применить баннер.
@@ -2616,21 +2615,21 @@ class Worker:
             self._fail(run, problem, environment=True)
             return
         # Запись до отправки сохраняет инвариант при выключении процесса и при
-        # потере ответа. Восстановление читается только через thread/read.
+        # потере ответа. Восстановление только читает сессию.
         if from_queue:
             if not self.store.check_queue_launch(run, session):
                 return
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
-            turn_id = self.codex.start_turn(session, _prompt(run) + dispatch_codex.RULES_SUFFIX)
-        except dispatch_codex.Rejected:
+            turn_id = self.agent.send(session, _prompt(run))
+        except Rejected:
             self._fail(run, "Codex отклонил запуск хода.")
-        except dispatch_codex.Unavailable:
+        except Unavailable:
             self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
         else:
             self._update_state(run, "running", turn_id=turn_id)
-            model, effort = self.codex.models.get(session, (None, None))
+            model, effort = self.agent.model(session)
             self.store.observe_participant(session, "working", model, reasoning_effort=effort)
 
     def _update_state(self, run: dict, state: str, **fields) -> None:
@@ -2657,20 +2656,20 @@ class Worker:
         self._update_state(run, "reconcile", detail=detail, last_probe=now,
                            next_probe=now + PROBE_DELAYS[step], probe_step=step + 1)
 
-    def _delivery_mismatch(self, run: dict, turn: dict, work: dict) -> bool:
-        if turn["id"] != run["turn_id"]:
+    def _delivery_mismatch(self, run: dict, turn: Turn, work: dict) -> bool:
+        if turn.id != run["turn_id"]:
             self._retry(run, "Сдача относится к другому ходу.")
             return True
-        if turn["status"] == "interrupted" and run["manual_stop_turn"] != turn["id"]:
+        if turn.state == "interrupted" and run["manual_stop_turn"] != turn.id:
             # Поставка и обрыв противоречат друг другу. Повторно запрашиваем
             # тот же ход один раз, даже если между ответами пропала связь.
             detail = "Ход прерван после поставки. Сверяем результат."
             with self.store.connection() as db:
-                first = self.store._fact(db, run["id"], "interruption", detail, turn["id"])
+                first = self.store._fact(db, run["id"], "interruption", detail, turn.id)
             if first:
                 self._retry(run, detail)
                 return True
-        if turn["status"] != "completed":
+        if turn.state != "completed":
             return False
         try:
             current = dispatch_git.head(Path(run["tasks_dir"]).parent, work["target"])
@@ -2689,8 +2688,6 @@ class Worker:
 
     def _check_limit(self, run: dict) -> None:
         tasks = Path(run["tasks_dir"])
-        # В версии 11 после списка окон также сохраняли сообщение Codex.
-        key, required = json.loads(run["limit_scope"])[:2]
 
         def stop(reason):
             self.store.update_limit(run, f"Остановка по лимиту. {reason}")
@@ -2698,24 +2695,21 @@ class Worker:
         if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
             stop("Автопродолжение недоступно.")
             return
-        available, reset, windows = dispatch_limits.check(self.codex, key, required, time())
+        available, reset, scope = self.agent.check_limit(run["limit_scope"], time())
         if not available:
-            self.store.update_limit(run, dispatch_limits.description(reset, repeated=True), reset,
-                                    json.dumps([key, windows]) if reset else None)
+            self.store.update_limit(run, dispatch_limits.description(reset, repeated=True), reset, scope)
             return
         try:
-            thread = self.codex.read(run["session_id"])
-            turn = (thread.get("turns") or [{}])[-1]
-            status = (thread.get("status") or {}).get("type")
-            if (thread.get("id", run["session_id"]) != run["session_id"]
-                    or not thread.get("cwd") or Path(thread["cwd"]).resolve() != Path(run["cwd"]).resolve()
-                    or status not in {"idle", "notLoaded"} or turn.get("id") != run["turn_id"]
-                    or turn.get("status") not in {"failed", "interrupted"}):
+            snapshot = self.agent.read(run["session_id"])
+            turn = snapshot.latest
+            if (snapshot.session != run["session_id"] or snapshot.cwd != Path(run["cwd"]).resolve()
+                    or snapshot.state != "idle" or turn.id != run["turn_id"]
+                    or turn.state not in {"failed", "interrupted"}):
                 stop("Сессия занята или исходный ход изменился. Сверьте поручение.")
                 return
-            if status == "notLoaded":
-                self._resume_for_delivery(run, thread)
-        except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+            if not snapshot.loaded:
+                self._resume_for_delivery(run, snapshot)
+        except (Rejected, Unavailable):
             stop("Не удалось подтвердить состояние исходной сессии.")
             return
         task = parse_task(tasks, run["task_id"])
@@ -2729,11 +2723,10 @@ class Worker:
             stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
             return
         try:
-            prompt = self._lead_prompt(run, action) + dispatch_codex.RULES_SUFFIX
-            turn_id = self.codex.start_turn(run["session_id"], prompt)
-        except dispatch_codex.Unavailable:
+            turn_id = self.agent.send(run["session_id"], self._lead_prompt(run, action))
+        except Unavailable:
             return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
-        except dispatch_codex.Rejected as exc:
+        except Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
             self._update_state(run, "idle", detail=f"Codex отклонил запрос. {exc}",
                                recovery_event=run["recovery_event"])
@@ -2745,18 +2738,18 @@ class Worker:
     def _observe(self, run: dict) -> None:
         run_id = run["id"]
         try:
-            thread = self.codex.read(run["session_id"])
-        except dispatch_codex.Rejected as exc:
+            snapshot = self.agent.read(run["session_id"])
+        except Rejected as exc:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail=f"Codex не открыл исходную сессию. {exc}")
             if run["in_open_queue"] and run["turn_id"]:
-                reason = "busy" if "active writer" in str(exc).casefold() else "unavailable"
+                reason = "busy" if isinstance(exc, Busy) else "unavailable"
                 self._record_recovery(run, run["turn_id"], reason, "reconcile")
             self._retry(run, "Исполнитель не открыл исходную сессию.")
             return
-        except dispatch_codex.Unavailable:
+        except Unavailable:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] in {"resume", "return"}:
@@ -2769,49 +2762,43 @@ class Worker:
         current = self.store.find(Path(run["tasks_dir"]), run["task_id"])
         if not current or any(current[k] != run[k] for k in ("id", "session_id", "turn_id", "state")):
             return
-        if thread.get("id", run["session_id"]) != run["session_id"]:
+        if snapshot.session != run["session_id"]:
             self._retry(run, "Ответ относится к другой сессии.")
             return
-        cwd = thread.get("cwd")
         project_cwd = Path(run["tasks_dir"]).parent
         valid = {Path(run["cwd"]), project_cwd} if run["kind"] == "local" else {Path(run["cwd"])}
-        if not cwd or Path(cwd).resolve() not in valid:
+        if snapshot.cwd not in valid:
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail="Рабочая папка сессии Codex изменилась.")
             self._retry(run, "Рабочая папка сессии изменилась.")
             return
-        self._observe_participant(run["session_id"], thread)
-        message = self._observe_messages(run, thread)
-        if run["queue_id"] is not None and self._interrupt_queue_turn(run, thread):
+        self._observe_participant(run["session_id"], snapshot)
+        message = self._observe_messages(run, snapshot)
+        if run["queue_id"] is not None and self._interrupt_queue_turn(run, snapshot):
             return
-        if self._deliver_replies(run, thread):
+        if self._deliver_replies(run, snapshot):
             return  # Снимок до отправки не должен затереть новый ход или причину отказа.
-        if self._deliver_lead_action(run, thread):
+        if self._deliver_lead_action(run, snapshot):
             return
-        if message and self._deliver_message(run, thread, message):
+        if message and self._deliver_message(run, snapshot, message):
             return
-        turns = thread.get("turns") or []
-        if not turns:
+        if not snapshot.turns:
             self._retry(run, "В сессии пока нет сведений о ходе.")
             return
-        turn = turns[-1]
-        if run["turn_id"] and turn.get("id") != run["turn_id"] and run["next_probe"] is not None:
+        turn = snapshot.latest
+        if run["turn_id"] and turn.id != run["turn_id"] and run["next_probe"] is not None:
             self._retry(run, "Ответ относится к другому ходу.")
             return
-        if run["kind"] in {"conflict", "discard"} and turn["id"] == run["prior_turn_id"]:
+        if run["kind"] in {"conflict", "discard"} and turn.id == run["prior_turn_id"]:
             detail = "Сверяем запуск разбора рабочей папки." if run["kind"] == "discard" else "Сверяем запуск разбора конфликта."
             self._update_state(run, "reconcile", detail=detail)
             return
-        status = thread.get("status") or {}
-        if status.get("type") == "active":
-            flags = status.get("activeFlags") or []
-            waiting = "waitingOnUserInput" in flags or "waitingOnApproval" in flags
-            if waiting and run["in_open_queue"]:
-                reason = "approval" if "waitingOnApproval" in flags else "input"
-                self._record_recovery(run, turn["id"], reason, "input")
+        if snapshot.active:
+            if snapshot.waiting and run["in_open_queue"]:
+                self._record_recovery(run, turn.id, snapshot.waiting, "input")
             else:
-                self._update_state(run, "input" if waiting else "running", turn_id=turn["id"], detail=None)
+                self._update_state(run, "input" if snapshot.waiting else "running", turn_id=turn.id, detail=None)
             return
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
@@ -2821,26 +2808,16 @@ class Worker:
                 self.on_change()
             return
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
-        outcome = turn.get("status")
-        if status.get("type") not in {"idle", "notLoaded"} or outcome not in {
+        outcome = turn.state
+        if snapshot.state != "idle" or outcome not in {
                 "completed", "failed", "interrupted"}:
             self._retry(run, "Исполнитель пока не подтвердил состояние хода.")
             return
-        error = turn.get("error")
-        if not isinstance(error, dict):
-            error = {"message": error}
-        if (outcome != "completed" and (error.get("kind") == "limit"
-                or error.get("codexErrorInfo") == "usageLimitExceeded")
-                and run["manual_stop_turn"] != turn["id"]):
-            reset, scope = dispatch_limits.initial(self.codex, error, time())
-            detail = dispatch_limits.description(reset)
-            # У старых источников бывает только подпись времени без даты и часового пояса.
-            hint = error.get("resetsAt")
-            if not reset and isinstance(hint, str) and re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", hint):
-                detail += f" Время по данным Codex — {hint}."
-            if self.store.record_recovery(run, turn["id"], "limit", "idle", detail,
+        if outcome != "completed" and turn.limit and run["manual_stop_turn"] != turn.id:
+            reset, scope, detail = self.agent.limit(turn, time())
+            if self.store.record_recovery(run, turn.id, "limit", "idle", detail,
                                           reset=reset, scope=scope,
-                                          details=dispatch_limits.cause(error) or None) and self.on_change:
+                                          details=turn.cause or None) and self.on_change:
                 self.on_change()
             return
         if (task["meta"].get("status") == _review_status(pipeline) and not stall_of(task["meta"])["paused"]
@@ -2857,20 +2834,19 @@ class Worker:
                 self.on_change()
             return
         detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
-        cause = dispatch_limits.cause(error)
-        if detail and cause:
-            detail += " " + cause
+        if detail and turn.cause:
+            detail += " " + turn.cause
         if run["in_open_queue"]:
-            if run["turn_id"] == turn["id"] and run["recovery_kind"] == "recovery_busy":
+            if run["turn_id"] == turn.id and run["recovery_kind"] == "recovery_busy":
                 return  # Подключившийся человек освобождает сессию или продолжает исходный ход.
             if run["question_id"] and outcome == "completed" and not run["recovery_event"]:
-                self._update_state(run, "idle", turn_id=turn["id"], detail=None)
+                self._update_state(run, "idle", turn_id=turn.id, detail=None)
                 return
-            if any(item.get("status") == "declined" for item in turn.get("items", ())):
+            if turn.declined:
                 reason = "declined"
             else:
                 reason = "unfinished" if outcome == "completed" else outcome
-            self._record_recovery(run, turn["id"], reason, detail=detail if cause and detail else "")
+            self._record_recovery(run, turn.id, reason, detail=detail if turn.cause and detail else "")
             return
         if run["kind"] == "conflict" and not run["question_id"]:
             self._fail(run, detail or "Разбор конфликта завершился без проверенного результата.")
@@ -2878,27 +2854,25 @@ class Worker:
             if self.store.finish_early(run_id, "failed", detail) and self.on_change is not None:
                 self.on_change()
         else:
-            self._update_state(run, "idle", turn_id=turn["id"], detail=detail)
+            self._update_state(run, "idle", turn_id=turn.id, detail=detail)
 
-    def _interrupt_queue_turn(self, run: dict, thread: dict) -> bool:
+    def _interrupt_queue_turn(self, run: dict, snapshot: CodexSnapshot) -> bool:
         target = self.store.queue_stop_target(run)
         if not target:
             return False
-        turns = thread.get("turns") or []
-        latest = turns[-1] if turns else {}
-        status = (thread.get("status") or {}).get("type")
-        if latest.get("id") != target or latest.get("status") != "inProgress":
-            detail = (f"Ход {run['task_id']} прерван." if latest.get("status") == "interrupted"
-                      and latest.get("id") == target else f"Адресованный ход {run['task_id']} уже завершился.")
+        latest = snapshot.latest
+        if latest.id != target or latest.state != "running":
+            detail = (f"Ход {run['task_id']} прерван." if latest.state == "interrupted"
+                      and latest.id == target else f"Адресованный ход {run['task_id']} уже завершился.")
             self.store.finish_queue_stop(run, target, detail)
             return False
-        if status != "active":
+        if not snapshot.active:
             return True  # Ещё нельзя подтвердить состояние конкретного хода.
         try:
-            self.codex.interrupt(run["session_id"], target)
-        except dispatch_codex.Unavailable:
+            self.agent.interrupt(run["session_id"], target)
+        except Unavailable:
             return True  # При повторе сверяем тот же ход.
-        except dispatch_codex.Rejected as exc:
+        except Rejected as exc:
             self.store.finish_queue_stop(run, target, f"Codex отклонил остановку {run['task_id']}. {exc}")
         else:
             self.store.finish_queue_stop(run, target, f"Codex принял остановку {run['task_id']}.")
@@ -2911,39 +2885,35 @@ class Worker:
             recovery = (event["kind"].startswith(RECOVERY_PREFIX)
                         and event["kind"] != "recovery_question")
             try:
-                thread = self.codex.read(lead)
-            except dispatch_codex.Rejected:
+                snapshot = self.agent.read(lead)
+            except Rejected:
                 self._lead_inbox(event)
                 continue
-            except dispatch_codex.Unavailable:
+            except Unavailable:
                 if recovery and state == "queued":
                     self._lead_inbox(event)
                 continue  # Входящие доступны и без локального App Server.
-            status = (thread.get("status") or {}).get("type")
             if state == "verifying":
-                turn = self._find_lead_event(thread, event)
-                if turn and turn.get("status") == "completed" and any(
-                        item.get("type") == "agentMessage" and item.get("phase") != "commentary"
-                        and item.get("text") for item in turn.get("items", ())):
+                turn = snapshot.event_turn(event)
+                if turn and turn.state == "completed" and turn.answered:
                     self.store.move_lead_event(event["id"], state, "seen", lead)
-                elif status in {"idle", "notLoaded"} and (not turn or turn.get("status") != "inProgress"):
+                elif snapshot.state == "idle" and (not turn or turn.state != "running"):
                     self._lead_inbox(event)
                 continue
-            cwd = thread.get("cwd")
-            in_project = cwd and Path(cwd).resolve().is_relative_to(Path(event["tasks_dir"]).parent)
-            if status == "notLoaded" and recovery and in_project:
+            cwd = snapshot.cwd
+            in_project = cwd and cwd.is_relative_to(Path(event["tasks_dir"]).parent)
+            if not snapshot.loaded and recovery and in_project:
                 try:
-                    self.codex.resume_thread(lead)
-                    thread = self.codex.read(lead)
-                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                    self.agent.load(lead)
+                    snapshot = self.agent.read(lead)
+                except (Rejected, Unavailable):
                     self._lead_inbox(event)
                     continue
-                status = (thread.get("status") or {}).get("type")
-                in_project = thread.get("cwd") == cwd
-            if status in {"notLoaded", "systemError"} or (recovery and not in_project):
+                in_project = snapshot.cwd == cwd
+            if not snapshot.loaded or snapshot.state == "unavailable" or (recovery and not in_project):
                 self._lead_inbox(event)
                 continue
-            if status != "idle" or not in_project:
+            if snapshot.state != "idle" or not in_project:
                 continue
             if not self.store.move_lead_event(event["id"], state, "verifying", lead):
                 continue
@@ -2961,31 +2931,15 @@ class Worker:
                     "указанную карточку. Сам не подтверждай запуск по событию."
                 )
             try:
-                self.codex.send_event(lead, json.dumps(payload, ensure_ascii=False))
-            except dispatch_codex.Rejected:
+                self.agent.send_event(lead, payload)
+            except Rejected:
                 self._lead_inbox({**event, "delivery": "verifying"})
-            except dispatch_codex.Unavailable:
+            except Unavailable:
                 pass  # Исход асинхронно сверяется по записи в исходной сессии.
 
     def _lead_inbox(self, event: dict) -> None:
         if self.store.move_lead_event(event["id"], event["delivery"], "inbox", event["source_session_id"]) and self.on_change is not None:
             self.on_change()
-
-    @staticmethod
-    def _find_lead_event(thread: dict, event: dict) -> dict | None:
-        for turn in reversed(thread.get("turns", ())):
-            for item in turn.get("items", ()):
-                if (item.get("type"), item.get("namespace"), item.get("name")) != (
-                        "functionCallOutput", "taskmark", "taskmark_event"):
-                    continue
-                try:
-                    payload = json.loads(item.get("output"))
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(payload, dict) and all(payload.get(key) == event[key] for key in
-                                                     ("tasks_dir", "run_id", "id")):
-                    return turn
-        return None
 
     @staticmethod
     def _lead_prompt(run: dict, action: dict) -> str:
@@ -3013,28 +2967,12 @@ class Worker:
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
         return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}"
 
-    def _resume_for_delivery(self, run: dict, thread: dict) -> None:
-        """Сверить результат загрузки до захвата запроса и отправки turn/start."""
-        session = run["session_id"]
-        previous = (thread.get("turns") or [{}])[-1].get("id")
-        try:
-            self.codex.resume_thread(session)
-            current = self.codex.read(session)
-        except dispatch_codex.Unavailable as exc:
-            raise dispatch_codex.Rejected("Не удалось подтвердить загрузку исходной сессии Codex.") from exc
-        status = (current.get("status") or {}).get("type")
-        latest = (current.get("turns") or [{}])[-1]
-        if status != "idle":
-            raise dispatch_codex.Rejected(f"После загрузки исходная сессия Codex не готова ({status}).")
-        if current.get("id", session) != session:
-            raise dispatch_codex.Rejected("Codex вернул другую сессию после загрузки.")
-        if current.get("cwd") != thread.get("cwd"):
-            raise dispatch_codex.Rejected("При загрузке изменилась рабочая папка сессии Codex.")
-        if latest.get("id") != previous or latest.get("status") == "inProgress":
-            raise dispatch_codex.Rejected("При загрузке изменился последний ход Codex. Сверьте историю сессии.")
+    def _resume_for_delivery(self, run: dict, snapshot: CodexSnapshot) -> None:
+        """Сверить результат загрузки до захвата запроса и отправки."""
+        self.agent.load_unchanged(run["session_id"], snapshot)
         problem = self._environment_problem(run)
         if problem:
-            raise dispatch_codex.Rejected(problem)
+            raise Rejected(problem)
 
     def _confirm_turn(self, run: dict, turn_id: str) -> None:
         """Ход начат нашей отправкой, хотя её подтверждение потерялось.
@@ -3044,36 +2982,33 @@ class Worker:
         if run["turn_id"] != turn_id and self.store.update(run["id"], turn_id=turn_id):
             run["turn_id"] = turn_id
 
-    def _deliver_lead_action(self, run: dict, thread: dict) -> bool:
+    def _deliver_lead_action(self, run: dict, snapshot: CodexSnapshot) -> bool:
         action = self.store.active_lead_action(run["id"])
         if not action:
             return False
-        turns = thread.get("turns") or []
-        latest = turns[-1] if turns else {}
-        status = (thread.get("status") or {}).get("type")
+        latest = snapshot.latest
         kind = action["kind"]
         message = self._lead_prompt(run, action)
         state = action["state"]
         if state == "verifying":
-            if dispatch_codex.has_user_input(thread, message):
-                turn = next(turn for turn in reversed(turns)
-                            if dispatch_codex.has_user_input({"turns": [turn]}, message))
-                self.store.update_lead_action(action, "started", turn["id"])
-                self._confirm_turn(run, turn["id"])
+            turn = snapshot.input_turn(message)
+            if turn:
+                self.store.update_lead_action(action, "started", turn.id)
+                self._confirm_turn(run, turn.id)
                 return False
             if kind == "resume" and action["request_id"].startswith("limit:"):
                 self._retry(run, "Codex не подтвердил продолжение. Сверяем исходную сессию без повторной отправки.")
                 return True
-            if kind == "recover" and latest.get("id") and latest["id"] != run["turn_id"]:
-                self.store.update_lead_action(action, "observing", latest["id"])
+            if kind == "recover" and latest.id and latest.id != run["turn_id"]:
+                self.store.update_lead_action(action, "observing", latest.id)
                 return False
-            if kind == "recover" and status in {"idle", "notLoaded"}:
+            if kind == "recover" and snapshot.state == "idle":
                 self._record_recovery(run, run["turn_id"], "uncertain", "reconcile")
             else:
                 self._update_state(run, "reconcile", detail="Сверяем продолжение с исходной сессией Codex.")
             return True
         if state == "started":
-            if status not in {"idle", "notLoaded"}:
+            if snapshot.state != "idle":
                 return False
             if kind == "refresh":
                 self.store.update_lead_action(action, "failed", action["turn_id"],
@@ -3083,22 +3018,22 @@ class Worker:
             return False
         if kind == "recover" and (run["recovery_event"] != int(action["request_id"].removeprefix("recovery:"))
                                   or run["manual_stop_turn"] == run["turn_id"]
-                                  or latest.get("id") != run["turn_id"]):
+                                  or latest.id != run["turn_id"]):
             self.store.update_lead_action(action, "failed", detail="Исходный ход изменился. Сверьте состояние поручения.")
             return False
-        if status == "active":
+        if snapshot.active:
             if kind in {"resume", "recover"}:
-                self.store.update_lead_action(action, "observing", latest.get("id"))
+                self.store.update_lead_action(action, "observing", latest.id)
             return False
         if self.store.pending_replies(run["id"]):
             return True
-        if status not in {"idle", "notLoaded"} or latest.get("status") == "inProgress":
+        if snapshot.state != "idle" or latest.state == "running":
             return False
         if kind == "recover":
             tasks_dir = Path(run["tasks_dir"])
             task = parse_task(tasks_dir, run["task_id"])
             if (not task or stall_of(task["meta"])["paused"] or not run["in_open_queue"]
-                    or not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent)):
+                    or not enabled(tasks_dir) or not self.agent.trusted(tasks_dir.parent)):
                 self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
                 return False
         problem = self._environment_problem(run)
@@ -3106,25 +3041,21 @@ class Worker:
             self.store.update_lead_action(action, "failed", detail=problem)
             return False
         try:
-            if status == "notLoaded":
+            if not snapshot.loaded:
                 if kind != "return":
-                    self.codex.resume_thread(run["session_id"])
+                    self.agent.load(run["session_id"])
                     return True
-                self._resume_for_delivery(run, thread)
+                self._resume_for_delivery(run, snapshot)
             if not self.store.update_lead_action(action, "verifying"):
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            if permissions:
-                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX,
-                                                permissions=permissions)
-            else:
-                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
-        except dispatch_codex.Rejected as exc:
+            turn_id = self.agent.send(run["session_id"], message, permissions=permissions)
+        except Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
-            if run["in_open_queue"] and run["turn_id"] and "active writer" in str(exc).casefold():
+            if run["in_open_queue"] and run["turn_id"] and isinstance(exc, Busy):
                 self._record_recovery(run, run["turn_id"], "busy")
-        except dispatch_codex.Unavailable:
+        except Unavailable:
             if action["state"] == "queued":
                 self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
             else:
@@ -3135,9 +3066,9 @@ class Worker:
             self.store.observe_participant(run["session_id"], "working")
         return True
 
-    def _deliver_replies(self, run: dict, thread: dict) -> bool:
+    def _deliver_replies(self, run: dict, snapshot: CodexSnapshot) -> bool:
         for reply in self.store.pending_replies(run["id"]):
-            message = dispatch_codex.reply_input(reply)
+            message = _reply_text(reply)
             if reply["question_kind"] == "recovery_question":
                 message = (
                     "Ведущий согласовал с человеком следующий шаг для исходного поручения. "
@@ -3146,21 +3077,19 @@ class Worker:
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )
             if reply["state"] == "verifying":
-                turn = next((turn for turn in reversed(thread.get("turns") or ())
-                             if dispatch_codex.has_user_input({"turns": [turn]}, message)), None)
+                turn = snapshot.input_turn(message)
                 if turn:
                     if self.store.set_reply_state(reply, "delivered"):
-                        self._confirm_turn(run, turn["id"])
+                        self._confirm_turn(run, turn.id)
                         if self.on_change is not None:
                             self.on_change()
                 continue
-            status = (thread.get("status") or {}).get("type")
             tasks_dir = Path(run["tasks_dir"])
             task = parse_task(tasks_dir, run["task_id"])
             pipeline = load_pipeline(config.load_project_config(tasks_dir))
             if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
                 continue
-            if status not in {"idle", "notLoaded"}:
+            if snapshot.state != "idle":
                 continue
             problem = self._environment_problem(run)
             if problem:
@@ -3170,19 +3099,19 @@ class Worker:
                 return True
             claimed = False
             try:
-                if status == "notLoaded":
-                    self._resume_for_delivery(run, thread)
+                if not snapshot.loaded:
+                    self._resume_for_delivery(run, snapshot)
                 claimed = self.store.claim_reply(reply)
                 if not claimed:
                     continue
-                turn_id = self.codex.start_turn(run["session_id"], message + dispatch_codex.RULES_SUFFIX)
-            except dispatch_codex.Rejected as exc:
+                turn_id = self.agent.send(run["session_id"], message)
+            except Rejected as exc:
                 if claimed or self.store.claim_reply(reply):
                     self.store.set_reply_state(reply, "failed")
                     detail = f"Не удалось передать ответ в исходную сессию Codex. {exc}"
                     self.store.record_blocked(run["id"], detail, f"reply:{reply['id']}")
                     self._update_state(run, "idle", detail=detail)
-            except dispatch_codex.Unavailable:
+            except Unavailable:
                 pass  # Исход неизвестен. Сверяем запись, не отправляя второй раз.
             else:
                 self._update_state(run, "running", turn_id=turn_id, detail=None)
@@ -3191,11 +3120,11 @@ class Worker:
             return True
         return False
 
-    def _observe_messages(self, run: dict, thread: dict, *, stale: bool = False) -> dict | None:
+    def _observe_messages(self, run: dict, snapshot: CodexSnapshot, *, stale: bool = False) -> dict | None:
         messages = [row for row in self.store.pending_messages(run["id"]) if row["session_id"] == run["session_id"]]
         if not messages:
             return None
-        turns = {turn["id"]: turn for turn in thread.get("turns") or ()}
+        turns = {turn.id: turn for turn in snapshot.turns}
         latest_id = next(reversed(turns), None)
         changed = False
         next_message = None
@@ -3203,9 +3132,7 @@ class Worker:
             state = message["state"]
             if state == "verifying":
                 expected = message["delivery_turn"] or (message["attempt_turn"] if message["steered"] else None)
-                accepted = next((tid for tid, turn in turns.items() if (not expected or tid == expected)
-                                 and any(dispatch_codex.is_message_input(item, message)
-                                         for item in turn.get("items", ()))), None)
+                accepted = snapshot.message_turn(message, expected)
                 if accepted:
                     changed |= self.store.update_message(message, "delivered", accepted)
                     message["delivery_turn"] = accepted
@@ -3213,13 +3140,12 @@ class Worker:
                 else:
                     # Отсутствие ввода в ещё идущем ходе не доказывает, что Codex его не принял.
                     attempt = message["delivery_turn"] or message["attempt_turn"]
-                    attempt_status = turns.get(attempt, {}).get("status")
-                    thread_status = (thread.get("status") or {}).get("type")
+                    attempt_state = turns[attempt].state if attempt in turns else ""
                     if message["steered"] or message["delivery_turn"]:
-                        past_attempt = attempt_status in {"completed", "failed", "interrupted"}
+                        past_attempt = attempt_state in {"completed", "failed", "interrupted"}
                     else:
-                        past_attempt = latest_id != attempt and thread_status in {"idle", "notLoaded"}
-                    if past_attempt or (stale and thread_status in {"idle", "notLoaded"}):
+                        past_attempt = latest_id != attempt and snapshot.state == "idle"
+                    if past_attempt or (stale and snapshot.state == "idle"):
                         changed |= self.store.update_message(message, "failed" if stale else "queued")
                     # На следующей итерации захват снова проверит актуальную очередь.
                     if next_message is None:
@@ -3228,7 +3154,7 @@ class Worker:
             if state == "queued" and next_message is None:
                 next_message = message
             if state == "delivered" and (turn := turns.get(message["delivery_turn"])):
-                output = self._message_output(turn, message, messages)
+                output = snapshot.message_output(turn, message, messages)
                 changed |= self.store.capture_message_output(message, turn, output)
         if changed and self.on_change is not None:
             self.on_change()
@@ -3246,126 +3172,84 @@ class Worker:
         if not available:
             self.store.expire_consultations(run["id"])
         try:
-            thread = self.codex.read(run["session_id"])
-        except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+            snapshot = self.agent.read(run["session_id"])
+        except (Rejected, Unavailable):
             return
-        message = self._observe_messages(run, thread, stale=not available)
+        message = self._observe_messages(run, snapshot, stale=not available)
         if available and message and message["consultation"]:
-            self._deliver_consultation(run, thread, message)
+            self._deliver_consultation(run, snapshot, message)
 
-    def _deliver_consultation(self, run: dict, thread: dict, message: dict) -> None:
-        status = (thread.get("status") or {}).get("type")
-        turns = thread.get("turns") or []
-        latest = turns[-1] if turns else {}
-        if ((status not in {"idle", "notLoaded"}) or latest.get("status") == "inProgress"
-                or not thread.get("cwd") or Path(thread["cwd"]).resolve() != Path(run["cwd"])):
+    def _deliver_consultation(self, run: dict, snapshot: CodexSnapshot, message: dict) -> None:
+        latest = snapshot.latest
+        if snapshot.state != "idle" or latest.state == "running" or snapshot.cwd != Path(run["cwd"]):
             return
-        if not self.store.claim_message(message, latest.get("id"), False):
+        if not self.store.claim_message(message, latest.id, False):
             return
         session_id = run["session_id"]
-        if status == "notLoaded" or not self.store.consultation_permissions(run["id"]):
+        if not snapshot.loaded or not self.store.consultation_permissions(run["id"]):
             try:
-                permissions = self.codex.consultation_permissions(session_id)
+                permissions = self.agent.consultation_permissions(session_id)
                 self.store.save_consultation_permissions(run["id"], permissions)
-            except dispatch_codex.Rejected as exc:
+            except Rejected as exc:
                 self.store.update_message(message, "failed", detail=str(exc))
                 if self.on_change is not None:
                     self.on_change()
                 return
-            except dispatch_codex.Unavailable:
+            except Unavailable:
                 self.store.update_message(message, "queued")
                 return
         try:
-            turn_id = self.codex.start_consultation(session_id, message)
-        except dispatch_codex.NotSent:
+            turn_id = self.agent.start_consultation(session_id, message)
+        except NotSent:
             self.store.update_message(message, "queued")
             return
-        except dispatch_codex.Rejected as exc:
-            if any(reason in str(exc) for reason in ("ActiveTurnOutputSchemaMismatch", "NotIdle", "active writer")):
-                self.store.update_message(message, "queued")
-                return
+        except Rejected as exc:
             self.store.update_message(message, "failed", detail=str(exc))
-        except dispatch_codex.Unavailable:
+        except Unavailable:
             pass  # Исход неизвестен. Сначала сверяем историю исходной сессии.
         else:
             self.store.update_message(message, "verifying", turn_id)
         if self.on_change is not None:
             self.on_change()
 
-    @staticmethod
-    def _message_output(turn: dict, message: dict, messages: list[dict]) -> list[tuple]:
-        items = turn.get("items", ())
-        start = next((i for i, item in enumerate(items) if dispatch_codex.is_message_input(item, message)), None)
-        if start is None:
-            return []
-        output = []
-        for item in items[start + 1:]:
-            if item.get("type") == "userMessage":
-                if not any(dispatch_codex.is_message_input(item, other) for other in messages):
-                    break
-                continue
-            if item.get("type") != "agentMessage" or not item.get("id") or not item.get("text"):
-                continue
-            content = item["text"].strip()
-            if content.startswith(dispatch_codex.REACTION_PREFIX):
-                reaction = content.removeprefix(dispatch_codex.REACTION_PREFIX).strip()
-                if reaction:
-                    output.append(("message_reaction", item["id"], reaction))
-            elif (turn.get("status") == "completed" and
-                  (item.get("phase") == "final_answer" or (item.get("phase") is None and item is items[-1]))):
-                if message["consultation"]:
-                    try:
-                        content = json.loads(content)[f"answer_{message['id']}"]
-                    except (ValueError, KeyError, TypeError):
-                        continue
-                output.append(("message_answer", item["id"], content))
-        return output
-
-    def _deliver_message(self, run: dict, thread: dict, message: dict) -> bool:
+    def _deliver_message(self, run: dict, snapshot: CodexSnapshot, message: dict) -> bool:
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         if message["consultation"] or not _dialogue_controls(run, task, pipeline, enabled(tasks_dir))["can_message"]:
             return False
-        status = thread.get("status") or {}
-        turns = thread.get("turns") or []
-        turn = turns[-1] if turns else {}
-        active = status.get("type") == "active"
+        turn = snapshot.latest
+        active = snapshot.active
         if active:
-            if (turn.get("status") != "inProgress" or not turn.get("id")
-                    or {"waitingOnUserInput", "waitingOnApproval"}.intersection(status.get("activeFlags") or ())):
+            if turn.state != "running" or not turn.id or snapshot.waiting:
                 return False
         else:
-            if (turn.get("status") == "inProgress"
+            if (turn.state == "running"
                     or any(reply["state"] == "queued" for reply in self.store.pending_replies(run["id"]))):
                 return False
             problem = self._environment_problem(run)
             if problem:
-                if self.store.claim_message(message, turn.get("id"), active):
+                if self.store.claim_message(message, turn.id, active):
                     self.store.update_message(message, "failed", detail=problem)
                     self.store.record_blocked(run["id"], problem, f"environment:{message['id']}")
                 return False
-            if status.get("type") == "notLoaded":
+            if not snapshot.loaded:
                 try:
-                    self.codex.resume_thread(run["session_id"])
-                except (dispatch_codex.Rejected, dispatch_codex.Unavailable):
+                    self.agent.load(run["session_id"])
+                except (Rejected, Unavailable):
                     pass
                 return False
-            if status.get("type") != "idle":
+            if snapshot.state != "idle":
                 return False
-        if not self.store.claim_message(message, turn.get("id"), active):
+        if not self.store.claim_message(message, turn.id, active):
             return False
         session_id = message["session_id"]
-        prompt = dispatch_codex.message_input(message)
         try:
-            if active:
-                turn_id = self.codex.steer(session_id, turn["id"], prompt, message["id"])
-            else:
-                turn_id = self.codex.start_turn(session_id, prompt + dispatch_codex.RULES_SUFFIX, message_id=message["id"])
-        except (dispatch_codex.Rejected, dispatch_codex.NotSent):
+            turn_id = self.agent.send_message(session_id, message, turn.id if active else None)
+        except (Rejected, NotSent):
             self.store.update_message(message, "queued")
             return False  # Состояние хода перечитывается при следующей итерации.
-        except dispatch_codex.Unavailable:
+        except Unavailable:
             # Запрос мог дойти до Codex. Сначала ищем его в истории исходной сессии.
             if self.on_change is not None:
                 self.on_change()
@@ -3433,45 +3317,29 @@ class Worker:
         if self.on_change is not None:
             self.on_change()
 
-    def _cleanup_codex_status(self, work: dict) -> str | None:
+    def _workspace_snapshot(self, work: dict) -> CodexSnapshot | None:
+        """Снимок исходной сессии, если она всё ещё относится к этой папке."""
         session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
         if not session:
             return None
         try:
-            thread = self.codex.read(session, include_turns=False)
-        except (dispatch_codex.Unavailable, dispatch_codex.Rejected):
+            snapshot = self.agent.read(session, turns=False)
+        except (Unavailable, Rejected):
             return None
-        cwd = thread.get("cwd")
-        if cwd and Path(cwd).resolve() == Path(work["cwd"]):
-            return (thread.get("status") or {}).get("type")
-        return None
+        return snapshot if snapshot.cwd == Path(work["cwd"]) else None
 
     def _idle_server(self, work: dict) -> int | None:
         session = _workspace_session(work, self.store.find(Path(work["tasks_dir"]), work["task_id"]))
-        try:
-            pid, loaded = self.codex.loaded()
-            if session not in loaded:
-                return None
-            for other in loaded:
-                if other != session:
-                    cwd = self.codex.read(other, include_turns=False).get("cwd")
-                    if not cwd or Path(cwd).resolve() == Path(work["cwd"]):
-                        return None
-            if self._cleanup_codex_status(work) == "idle":
-                return pid
-        except (dispatch_codex.Unavailable, dispatch_codex.Rejected):
-            pass
-        return None
+        return self.agent.idle_server(session, Path(work["cwd"]))
 
     def _cleanup_accepted(self, work: dict) -> None:
-        # thread/read сохраняет исходную сессию и не подписывается на неё.
-        codex_status = self._cleanup_codex_status(work)
-        if codex_status == "active":
+        snapshot = self._workspace_snapshot(work)
+        if snapshot and snapshot.active:
             phase, detail = "cleaning", "Очистка ждёт завершения хода Codex в исходной сессии."
         else:
             try:
                 dispatch_git.cleanup(work, idle_server=lambda: self._idle_server(work)
-                                     if codex_status == "idle" else None)
+                                     if snapshot and snapshot.state == "idle" and snapshot.loaded else None)
             except dispatch_git.CleanupPending as exc:
                 phase, detail = "cleaning", str(exc)
             except PermissionError:
@@ -3611,8 +3479,8 @@ def main() -> None:
         sys.stdout.buffer.write(CHANGE_SIGNAL)
         sys.stdout.buffer.flush()
 
-    worker = Worker(store, dispatch_codex.Codex(), on_change=notify_change)
-    observer = Worker(store, dispatch_codex.Codex())
+    worker = Worker(store, CodexAgent(), on_change=notify_change)
+    observer = Worker(store, CodexAgent())
 
     def observe_leads():
         while not stop.is_set():

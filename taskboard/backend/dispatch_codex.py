@@ -11,24 +11,13 @@ import subprocess
 import time
 from pathlib import Path
 
+from backend.agents import NotSent, Rejected, Unavailable
 from backend.proc import no_window_flags
 
 try:
     import tomllib
 except ImportError:  # Python 3.10
     import tomli as tomllib
-
-
-class Unavailable(Exception):
-    """Транспорт недоступен или исход отправки неизвестен."""
-
-
-class NotSent(Unavailable):
-    """Запрос ещё не был передан в транспорт Codex."""
-
-
-class Rejected(Exception):
-    """App Server вернул ошибку на конкретный запрос."""
 
 
 REACTION_PREFIX = "Реакция на сообщение из карточки:"
@@ -71,16 +60,6 @@ def is_message_input(item: dict, message: dict) -> bool:
             part.get("type") == "text" and part.get("text") in (message_input(message), message_input(message) + RULES_SUFFIX)
             for part in item.get("content", ())
         )
-    )
-
-
-def reply_input(reply: dict) -> str:
-    # У turn/start нет обязательного ID входного сообщения, который можно
-    # сверить после потери подтверждения. Сохраняем ID попытки во входе хода.
-    return (
-        f"Адресный ответ Taskmark на вопрос {reply['question_id']}, версия {reply['question_version']} "
-        f"(попытка {reply['id']}).\n\n"
-        f"{reply['text']}"
     )
 
 

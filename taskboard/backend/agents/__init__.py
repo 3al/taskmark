@@ -10,6 +10,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+class Unavailable(Exception):
+    """Среда недоступна или исход отправки неизвестен."""
+
+
+class NotSent(Unavailable):
+    """Запрос точно не дошёл до среды, его можно повторить."""
+
+
+class Rejected(Exception):
+    """Среда отклонила конкретный запрос."""
+
+
+class Busy(Rejected):
+    """Сессию держит другое подключение."""
+
+
 @dataclass(frozen=True)
 class Address:
     harness: str
@@ -50,6 +66,31 @@ class MessageState:
 
 
 @dataclass(frozen=True)
+class Turn:
+    """Ход сессии. Пустое состояние означает, что среда его не подтвердила."""
+    id: str | None = None
+    state: str = ""  # running · completed · failed · interrupted
+    limit: bool = False
+    cause: str = ""  # Объяснение ошибки словами среды.
+    declined: bool = False  # В ходе отклонено действие.
+    answered: bool = False  # Есть итоговый ответ, а не только промежуточные реплики.
+
+
+@dataclass(frozen=True)
 class Snapshot:
-    state: str  # working · idle
+    state: str  # working · waiting · idle · unavailable · unknown
     messages: dict[str, MessageState] = field(default_factory=dict)
+    session: str = ""
+    cwd: Path | None = None
+    loaded: bool = True  # False: перед отправкой сессию нужно загрузить.
+    waiting: str = ""  # approval · input
+    name: str = ""
+    turns: tuple[Turn, ...] = ()
+
+    @property
+    def active(self) -> bool:
+        return self.state in {"working", "waiting"}
+
+    @property
+    def latest(self) -> Turn:
+        return self.turns[-1] if self.turns else Turn()
