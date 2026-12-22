@@ -1,0 +1,242 @@
+"""Адаптер Codex. Переводит ответы App Server в общий снимок сессии."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+
+from backend import dispatch_codex, dispatch_limits
+from backend.agents import Busy, NotSent, Rejected, Snapshot, Turn, Unavailable
+
+_TURN_STATES = {"inProgress": "running", "completed": "completed", "failed": "failed", "interrupted": "interrupted"}
+# Codex принимает консультацию только в свободную сессию, иначе её можно повторить.
+_CONSULTATION_BUSY = ("ActiveTurnOutputSchemaMismatch", "NotIdle", "active writer")
+
+
+@dataclass(frozen=True)
+class CodexTurn(Turn):
+    raw: dict = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def items(self) -> list[dict]:
+        return self.raw.get("items") or []
+
+
+def _error(raw: dict) -> dict:
+    error = raw.get("error")
+    return error if isinstance(error, dict) else {"message": error}
+
+
+def _turn(raw: dict) -> CodexTurn:
+    error = _error(raw)
+    items = raw.get("items") or []
+    return CodexTurn(
+        id=raw.get("id"),
+        state=_TURN_STATES.get(raw.get("status"), ""),
+        limit=error.get("kind") == "limit" or error.get("codexErrorInfo") == "usageLimitExceeded",
+        cause=dispatch_limits.cause(error),
+        declined=any(item.get("status") == "declined" for item in items),
+        answered=any(item.get("type") == "agentMessage" and item.get("phase") != "commentary"
+                     and item.get("text") for item in items),
+        raw=raw,
+    )
+
+
+@dataclass(frozen=True)
+class CodexSnapshot(Snapshot):
+    status: str = ""  # Состояние словами Codex, только для текста ошибки.
+    model: tuple[str | None, str | None] = (None, None)
+
+    def input_turn(self, text: str) -> Turn | None:
+        """Последний ход, начатый этим текстом."""
+        return next((turn for turn in reversed(self.turns)
+                     if dispatch_codex.has_user_input({"turns": [turn.raw]}, text)), None)
+
+    def message_turn(self, message: dict, expected: str | None) -> str | None:
+        """Ход, принявший свободное сообщение. expected ограничивает поиск одним ходом."""
+        return next((turn.id for turn in self.turns if (not expected or turn.id == expected)
+                     and any(dispatch_codex.is_message_input(item, message) for item in turn.items)), None)
+
+    def event_turn(self, event: dict) -> Turn | None:
+        """Ход ведущего, в переписку которого попало событие Taskmark."""
+        for turn in reversed(self.turns):
+            for item in turn.items:
+                if (item.get("type"), item.get("namespace"), item.get("name")) != (
+                        "functionCallOutput", "taskmark", "taskmark_event"):
+                    continue
+                try:
+                    payload = json.loads(item.get("output"))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(payload, dict) and all(payload.get(key) == event[key] for key in
+                                                     ("tasks_dir", "run_id", "id")):
+                    return turn
+        return None
+
+    @staticmethod
+    def message_output(turn: CodexTurn, message: dict, messages: list[dict]) -> list[tuple]:
+        """Реакция и ответ на сообщение: вид события, ID записи и текст."""
+        items = turn.items
+        start = next((i for i, item in enumerate(items) if dispatch_codex.is_message_input(item, message)), None)
+        if start is None:
+            return []
+        output = []
+        for item in items[start + 1:]:
+            if item.get("type") == "userMessage":
+                if not any(dispatch_codex.is_message_input(item, other) for other in messages):
+                    break
+                continue
+            if item.get("type") != "agentMessage" or not item.get("id") or not item.get("text"):
+                continue
+            content = item["text"].strip()
+            if content.startswith(dispatch_codex.REACTION_PREFIX):
+                reaction = content.removeprefix(dispatch_codex.REACTION_PREFIX).strip()
+                if reaction:
+                    output.append(("message_reaction", item["id"], reaction))
+            elif (turn.state == "completed" and
+                  (item.get("phase") == "final_answer" or (item.get("phase") is None and item is items[-1]))):
+                if message["consultation"]:
+                    try:
+                        content = json.loads(content)[f"answer_{message['id']}"]
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                output.append(("message_answer", item["id"], content))
+        return output
+
+
+def _snapshot(session: str, thread: dict) -> CodexSnapshot:
+    status = thread.get("status") or {}
+    kind = status.get("type")
+    flags = status.get("activeFlags") or []
+    waiting = ""
+    if kind == "active":
+        waiting = ("approval" if "waitingOnApproval" in flags
+                   else "input" if "waitingOnUserInput" in flags else "")
+        state = "waiting" if waiting else "working"
+    else:
+        state = {"idle": "idle", "notLoaded": "idle", "systemError": "unavailable"}.get(kind, "unknown")
+    name, cwd = thread.get("name"), thread.get("cwd")
+    return CodexSnapshot(
+        state=state, session=thread.get("id", session), cwd=Path(cwd).resolve() if cwd else None,
+        loaded=kind != "notLoaded", waiting=waiting, name=name.strip() if isinstance(name, str) else "",
+        turns=tuple(_turn(raw) for raw in thread.get("turns") or ()),
+        status=str(kind), model=dispatch_codex.model_info(thread),
+    )
+
+
+class CodexAgent:
+    harness = "codex"
+
+    def __init__(self, client=None):
+        self.client = client if client is not None else dispatch_codex.Codex()
+
+    def _call(self, method: str, *args, **kwargs):
+        try:
+            return getattr(self.client, method)(*args, **kwargs)
+        except Rejected as exc:
+            if "active writer" in str(exc).casefold():
+                raise Busy(*exc.args) from exc
+            raise
+
+    def trusted(self, root: Path) -> bool:
+        return dispatch_codex.trusted(root)
+
+    def read(self, session: str, *, turns: bool = True) -> CodexSnapshot:
+        # thread/read сохраняет исходную сессию и не подписывается на неё.
+        return _snapshot(session, self._call("read", session, include_turns=turns))
+
+    def start_session(self, cwd: Path) -> str:
+        return self._call("start_thread", cwd)
+
+    def load(self, session: str) -> None:
+        self._call("resume_thread", session)
+
+    def load_unchanged(self, session: str, before: CodexSnapshot) -> None:
+        """Загрузить сессию и убедиться, что она та же и по-прежнему свободна."""
+        try:
+            self.load(session)
+            current = self.read(session)
+        except Unavailable as exc:
+            raise Rejected("Не удалось подтвердить загрузку исходной сессии Codex.") from exc
+        if current.state != "idle" or not current.loaded:
+            raise Rejected(f"После загрузки исходная сессия Codex не готова ({current.status}).")
+        if current.session != session:
+            raise Rejected("Codex вернул другую сессию после загрузки.")
+        if current.cwd != before.cwd:
+            raise Rejected("При загрузке изменилась рабочая папка сессии Codex.")
+        if current.latest.id != before.latest.id or current.latest.state == "running":
+            raise Rejected("При загрузке изменился последний ход Codex. Сверьте историю сессии.")
+
+    def model(self, session: str, snapshot: CodexSnapshot | None = None) -> tuple[str | None, str | None]:
+        """Последние известные модель и уровень. thread/read сообщает их не всегда."""
+        previous, previous_effort = self.client.models.get(session, (None, None))
+        if snapshot is None:
+            return previous, previous_effort
+        model, effort = snapshot.model
+        if not model or model == previous:
+            model = model or previous
+            effort = effort or previous_effort
+        self.client.models[session] = (model, effort)
+        return model, effort
+
+    def send(self, session: str, text: str, *, permissions: dict | None = None) -> str:
+        options = {"permissions": permissions} if permissions else {}
+        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX, **options)
+
+    def send_message(self, session: str, message: dict, turn_id: str | None = None) -> str:
+        """Свободное сообщение: новым ходом либо в указанный идущий ход."""
+        text = dispatch_codex.message_input(message)
+        if turn_id:
+            return self._call("steer", session, turn_id, text, message["id"])
+        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX, message_id=message["id"])
+
+    def send_event(self, session: str, payload: dict) -> str:
+        return self._call("send_event", session, json.dumps(payload, ensure_ascii=False))
+
+    def consultation_permissions(self, session: str) -> dict:
+        return self._call("consultation_permissions", session)
+
+    def start_consultation(self, session: str, message: dict) -> str:
+        try:
+            return self.client.start_consultation(session, message)
+        except Rejected as exc:
+            if any(reason in str(exc) for reason in _CONSULTATION_BUSY):
+                raise NotSent(*exc.args) from exc
+            raise
+
+    def interrupt(self, session: str, turn_id: str) -> None:
+        self._call("interrupt", session, turn_id)
+
+    def limit(self, turn: CodexTurn, now: float) -> tuple[float | None, str | None, str]:
+        """Срок, область повторной проверки и описание исчерпанного лимита."""
+        error = _error(turn.raw)
+        reset, scope = dispatch_limits.initial(self.client, error, now)
+        detail = dispatch_limits.description(reset)
+        # У старых источников бывает только подпись времени без даты и часового пояса.
+        hint = error.get("resetsAt")
+        if not reset and isinstance(hint, str) and re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", hint):
+            detail += f" Время по данным Codex — {hint}."
+        return reset, scope, detail
+
+    def check_limit(self, scope: str, now: float) -> tuple[bool, float | None, str | None]:
+        """Доступность, новый срок и область следующей проверки."""
+        # В версии 11 после списка окон также сохраняли сообщение Codex.
+        key, required = json.loads(scope)[:2]
+        available, reset, windows = dispatch_limits.check(self.client, key, required, now)
+        return available, reset, json.dumps([key, windows]) if reset else None
+
+    def idle_server(self, session: str, cwd: Path) -> int | None:
+        """PID службы, если папку держит только свободная исходная сессия."""
+        try:
+            pid, loaded = self._call("loaded")
+            if session not in loaded:
+                return None
+            for other in loaded:
+                if other != session and self.read(other, turns=False).cwd in {None, cwd}:
+                    return None
+            own = self.read(session, turns=False)
+        except (Unavailable, Rejected):
+            return None
+        return pid if own.cwd == cwd and own.state == "idle" and own.loaded else None
