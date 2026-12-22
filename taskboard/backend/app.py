@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.agents import HARNESS_NAMES, Rejected, Unavailable
 from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, dispatch_transfer, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
@@ -1121,7 +1122,13 @@ def api_task(task_id: str) -> dict:
     return task
 
 
-class DispatchIn(BaseModel):
+class DispatchCaller(BaseModel):
+    """Чат, из которого выполнена команда. Скрипты прежних версий среду не называют."""
+    harness: Literal["codex", "claude", "opencode"] = "codex"
+    executor: bool = False
+
+
+class DispatchIn(DispatchCaller):
     tasks_dir: str
     session_id: str = Field(default="", max_length=128)
     operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
@@ -1154,7 +1161,7 @@ class DispatchReplyIn(DispatchMessageIn):
     question_version: int = Field(gt=0)
 
 
-class DispatchQueueIn(BaseModel):
+class DispatchQueueIn(DispatchCaller):
     tasks_dir: str
     session_id: str = Field(min_length=1, max_length=128)
     operation: Literal["start", "status", "approve", "pause", "resume", "stop", "finish"]
@@ -1183,7 +1190,12 @@ def _dispatch_project(path: str, request: Request) -> Path:
     return tasks_dir
 
 
-class TransferIn(BaseModel):
+def _refuse_executor(body: DispatchCaller) -> None:
+    if body.executor:
+        raise HTTPException(403, "Исполнителю доступны только команды выданного ему поручения.")
+
+
+class TransferIn(DispatchCaller):
     tasks_dir: str
     session_id: str
     operation: Literal["transfer", "outgoing"] = "transfer"
@@ -1200,6 +1212,10 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
             raise HTTPException(404, "Проект недоступен.")
     else:
         tasks_dir = _dispatch_project(body.tasks_dir, request)
+    _refuse_executor(body)
+    if body.harness not in dispatch.ADAPTERS:
+        raise HTTPException(409, {"code": "transfer_target", "message":
+                                  f"Ведущий чат в {HARNESS_NAMES[body.harness]} пока недоступен."})
     target = body.session_id.strip()
     target_name = None
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", target):
@@ -1208,20 +1224,19 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
         if not dispatch.enabled(tasks_dir):
             raise HTTPException(403, "Автономный режим выключен.")
         try:
-            thread = dispatch.dispatch_codex.Codex().read(target, include_turns=False)
-        except dispatch.dispatch_codex.Rejected as exc:
+            snapshot = dispatch.ADAPTERS[body.harness]().read(target, turns=False)
+        except Rejected as exc:
             raise HTTPException(409, {"code": "transfer_target", "message": "Чат не найден. Проверьте ID."}) from exc
-        except dispatch.dispatch_codex.Unavailable as exc:
+        except Unavailable as exc:
             raise HTTPException(503, "Codex недоступен. Проверьте подключение и повторите попытку.") from exc
-        target_name = thread.get("name")
-        cwd = thread.get("cwd")
-        if not cwd or not Path(cwd).resolve().is_relative_to(tasks_dir.parent):
+        target_name = snapshot.name
+        if not snapshot.cwd or not snapshot.cwd.is_relative_to(tasks_dir.parent):
             raise HTTPException(409, {"code": "transfer_target",
                                       "message": "Укажите ID чата в папке выбранного проекта."})
     try:
         with dispatch._delivery_lock:
             result = dispatch_transfer.transfer(tasks_dir, target, body.items, body.confirm,
-                                                outgoing=body.operation == "outgoing")
+                                                outgoing=body.operation == "outgoing", harness=body.harness)
     except dispatch_transfer.InvalidTarget as exc:
         raise HTTPException(exc.status, {"code": "transfer_target", "message": str(exc)}) from exc
     except dispatch.DispatchError as exc:
@@ -1237,9 +1252,10 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
 def api_dispatch_queue(body: DispatchQueueIn, request: Request) -> dict:
     """Запустить или настроить ограниченный проход Codex по живой очереди проекта."""
     tasks_dir = _dispatch_project(body.tasks_dir, request)
+    _refuse_executor(body)
     try:
         return dispatch.queue_command(tasks_dir, body.session_id, body.operation,
-                                      **body.model_dump(exclude={"tasks_dir", "session_id", "operation"}))
+                                      **body.model_dump(exclude={"tasks_dir", "session_id", "operation", "executor"}))
     except dispatch.DispatchError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
 
@@ -1360,19 +1376,21 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
     special = (body.operation, task_id) in {("inbox", "inbox"), ("seen", "queue")}
     if not special and not re.fullmatch(r"TASK-[0-9]{3,}", task_id):
         raise HTTPException(400, "Укажите номер задачи TASK-NNN.")
+    operation = body.operation
+    if body.event_id:
+        operation = {"resume": "recover", "question": "recover-question"}.get(operation, operation)
     try:
+        if body.executor:
+            dispatch.check_executor(dispatch.store.find(tasks_dir, task_id), body.harness, body.session_id, operation)
         if body.operation == "start":
             result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
                                      local=body.local, context=body.context, constraints=body.constraints,
-                                     allowed_task_id=body.allowed_task_id)
+                                     allowed_task_id=body.allowed_task_id, harness=body.harness)
             if result["route"] == "local" and result.get("cwd"):
                 watcher.send("changed")
             return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
-        operation = body.operation
-        if body.event_id:
-            operation = {"resume": "recover", "question": "recover-question"}.get(operation, operation)
         if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:
             result = dispatch.lead_command(tasks_dir, task_id, body.session_id, operation,
                                            body.text, body.request_id, body.event_id)
@@ -1390,12 +1408,13 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return {"ok": True}
         if body.operation == "accept":
             with dispatch._delivery_lock:
-                dispatch.check_former_lead(dispatch.store.find(tasks_dir, task_id), body.session_id)
+                dispatch.check_lead(dispatch.store.find(tasks_dir, task_id), body.harness, body.session_id)
                 result = dispatch.accept_workspace(tasks_dir, task_id)
             watcher.send("changed")
             return result
         if body.operation in {"prepare", "integrate", "delivered", "confirm", "cleanup"}:
-            result = dispatch.delivery_command(tasks_dir, task_id, body.session_id, body.operation, body.text)
+            result = dispatch.delivery_command(tasks_dir, task_id, body.session_id, body.operation, body.text,
+                                               body.harness)
             watcher.send("changed")
             return result
         result = dispatch.agent_update(tasks_dir, task_id, body.session_id, body.operation,

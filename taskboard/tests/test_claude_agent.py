@@ -173,13 +173,14 @@ class ClaudeAgentTest(unittest.TestCase):
 
     def test_executor_does_not_inherit_another_chat(self):
         foreign = {"CODEX_THREAD_ID": "lead", "CLAUDE_CODE_SESSION_ID": "lead", "CLAUDECODE": "1",
-                   "CLAUDE_CONFIG_DIR": "личный профиль"}
+                   "TASKMARK_EXECUTOR": "codex:чужой", "CLAUDE_CONFIG_DIR": "личный профиль"}
         with patch.dict(os.environ, foreign):
             message, _ = self.send("Начни")
             self.stage(message, "done")
         env = self.transcript()[0]["env"]
         self.assertFalse({"CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"} & env.keys())
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], "личный профиль")
+        self.assertEqual(env["TASKMARK_EXECUTOR"], f"claude:{self.address.session}")
 
     @unittest.skipUnless(os.name == "nt", "окно консоли создаёт только Windows")
     def test_background_work_opens_no_console_window(self):

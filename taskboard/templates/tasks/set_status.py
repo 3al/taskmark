@@ -3222,10 +3222,12 @@ def _handoff_task(tasks_dir: Path, task_id: str) -> dict:
 
 
 def _handoff_transfer(tasks_dir: Path, refs: str | None = None) -> dict:
-    session = _dispatch_session()
-    if not session or _stored_project_config(tasks_dir).get("autonomy_enabled") is not True:
+    caller = _dispatch_caller()
+    session = caller["session_id"]
+    if (not session or caller["executor"] or caller["harness"] in _UNSUPPORTED_START_HARNESSES
+            or _stored_project_config(tasks_dir).get("autonomy_enabled") is not True):
         return {}
-    payload = {"session_id": session, "operation": "outgoing" if refs is None else "transfer"}
+    payload = {**caller, "operation": "outgoing" if refs is None else "transfer"}
     if refs is not None:
         source, _, keys = refs.partition(":")
         if not keys or session == source:
@@ -3612,8 +3614,28 @@ def _read_workspace(tasks_dir: Path, task_id: str) -> dict | None:
     """, tasks_dir, task_id)
 
 
+_SESSION_VARIABLES = (("codex", "CODEX_SESSION_ID"), ("codex", "CODEX_THREAD_ID"),
+                      ("claude", "CLAUDE_CODE_SESSION_ID"), ("opencode", "OPENCODE_SESSION_ID"))
+
+
+def _dispatch_caller() -> dict:
+    """Адрес текущего чата.
+
+    Исполнителю его явно задаёт Taskmark: остальные переменные процесс мог
+    унаследовать от чата, из которого запущен.
+    """
+    address = os.environ.get("TASKMARK_EXECUTOR")
+    if address:
+        harness, _, session = address.partition(":")
+        return {"harness": harness, "session_id": session, "executor": True}
+    for harness, name in _SESSION_VARIABLES:
+        if os.environ.get(name):
+            return {"harness": harness, "session_id": os.environ[name], "executor": False}
+    return {"harness": "codex", "session_id": "", "executor": False}
+
+
 def _dispatch_session() -> str:
-    return os.environ.get("CODEX_SESSION_ID") or os.environ.get("CODEX_THREAD_ID") or ""
+    return _dispatch_caller()["session_id"]
 
 
 _UNSUPPORTED_START_HARNESSES = {"claude": "Claude Code", "opencode": "OpenCode"}
@@ -3622,6 +3644,8 @@ _UNSUPPORTED_START_HARNESSES = {"claude": "Claude Code", "opencode": "OpenCode"}
 def _start_harness(requested: str | None) -> str:
     if requested in _UNSUPPORTED_START_HARNESSES:
         return requested
+    if os.environ.get("TASKMARK_EXECUTOR"):
+        return _dispatch_caller()["harness"]
     if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return "claude"
     if os.environ.get("OPENCODE_SESSION_ID"):
@@ -3749,8 +3773,8 @@ def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
         guidance = cleanup
         if phase == "delivered":
             guidance = (
-                "Коммит уже записан при сдаче. После явного подтверждения человека "
-                "в основной папке отметьте подтверждение этапа, если оно настроено, "
+                "Коммит уже записан при сдаче. Приёмку записывает действующий ведущий чат. "
+                "После явного подтверждения человека в нём в основной папке отметьте подтверждение этапа, если оно настроено, "
                 f'и выполните `py tasks/set_status.py dispatch confirm {task_id} "слова человека"`. '
                 f"{cleanup}"
             )
@@ -3774,7 +3798,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         parser.add_argument("--confirm", default="", help="Код проверенного состава после согласия человека")
         args = parser.parse_args(argv[1:])
         return _dispatch_http(args.tasks_dir.resolve(), "transfer", {
-            "operation": "transfer", "session_id": _dispatch_session(),
+            "operation": "transfer", **_dispatch_caller(),
             "items": args.items.split(",") if args.items else None, "confirm": args.confirm,
         })
     if argv[:1] == ["queue"]:
@@ -3812,7 +3836,6 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         if standalone and route["harness"] != "codex":
             print(json.dumps({"route": "local"}))
             return 0
-    session = _dispatch_session()
     if args.operation == "inbox":
         if args.task_id:
             parser.error("входящие читаются для ведущего чата целиком")
@@ -3820,7 +3843,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     elif (args.operation, args.task_id) != ("seen", "queue") and (
             not args.task_id or not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id)):
         parser.error("укажите номер задачи TASK-NNN")
-    payload = {"operation": args.operation, "session_id": session, "text": args.text,
+    payload = {"operation": args.operation, **_dispatch_caller(), "text": args.text,
                "question_id": args.question_id, "question_version": args.question_version,
                "request_id": args.request_id, "run_id": args.run_id, "event_id": args.event_id,
                "executor_session_id": args.executor_session_id,
@@ -3849,10 +3872,10 @@ def _dispatch_queue(argv: list[str]) -> int:
     parser.add_argument("--constraints", default="")
     payload = vars(parser.parse_args(argv))
     tasks_dir = payload.pop("tasks_dir").resolve()
-    session = _dispatch_session()
-    if not session:
+    caller = _dispatch_caller()
+    if not caller["session_id"]:
         parser.error("откройте ведущий чат Codex в папке проекта")
-    payload["session_id"] = session
+    payload.update(caller)
     return _dispatch_http(tasks_dir, "queue/control", payload)
 
 

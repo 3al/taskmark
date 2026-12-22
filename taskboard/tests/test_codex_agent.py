@@ -1,9 +1,11 @@
 """Адаптер Codex: ответы App Server становятся общим снимком сессии."""
 
+import os
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from backend import dispatch_codex
 from backend.agents import Busy, NotSent, Rejected
 from backend.agents.codex import CodexAgent
 
@@ -99,6 +101,19 @@ class CodexAgentTest(unittest.TestCase):
         self.assertEqual(self.agent.model("session", self.read(model="gpt")), ("gpt", "high"))
         self.assertEqual(self.agent.model("session", self.read(model="новая")), ("новая", None))
         self.assertEqual(self.agent.model("session"), ("новая", None))
+
+    def test_service_does_not_inherit_chat_of_taskmark(self):
+        foreign = {"CODEX_SESSION_ID": "lead", "CLAUDECODE": "1", "TASKMARK_EXECUTOR": "claude:lead",
+                   "CODEX_HOME": "профиль"}
+        codex = dispatch_codex.Codex()
+        with (patch.dict(os.environ, foreign), patch.object(dispatch_codex, "_socket_path", return_value=Path("нет")),
+              patch.object(dispatch_codex.shutil, "which", return_value="codex"),
+              patch.object(dispatch_codex.subprocess, "run") as run,
+              patch.object(codex, "_rpc", return_value={"thread": {"id": "new"}})):
+            self.assertEqual(codex.start_thread(Path.cwd()), "new")
+        env = run.call_args.kwargs["env"]
+        self.assertFalse({"CODEX_SESSION_ID", "CLAUDECODE", "TASKMARK_EXECUTOR"} & env.keys())
+        self.assertEqual(env["CODEX_HOME"], "профиль")
 
 
 if __name__ == "__main__":

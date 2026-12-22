@@ -17,8 +17,8 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from backend import config, dispatch_codex, dispatch_git, dispatch_limits, notices, registry
-from backend.agents import Busy, NotSent, Rejected, Turn, Unavailable
+from backend import config, dispatch_git, dispatch_limits, notices, registry
+from backend.agents import HARNESS_NAMES, Busy, NotSent, Rejected, Turn, Unavailable
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
@@ -59,6 +59,8 @@ STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped
 # Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
 ADAPTERS = {"codex": CodexAgent}
 DEFAULT_HARNESS = "codex"
+EXECUTOR_OPERATIONS = {"start", "question", "resolve", "checked", "reconciled", "recheck", "prepare", "integrate",
+                       "delivered", "gate", "cleanup_report", "summary", "result", "blocked"}
 TASK_ID = re.compile(r"TASK-[0-9]{3,}")
 WORKSPACE_BUSY = "Рабочая папка занята. Taskmark повторит очистку, когда она освободится"
 
@@ -798,7 +800,7 @@ class Store:
         """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
         return Store._workspace(db, tasks_dir, task_id)
 
-    def change_workspace(self, work: dict, *, record_acceptance: bool = False,
+    def change_workspace(self, work: dict, *, record_acceptance: bool = False, accepted_in: str = "",
                          ending_review: int | None = None, review_note: Callable[[], None] | None = None,
                          **fields) -> bool:
         assignments = ", ".join(f"{key} = ?" for key in fields)
@@ -818,7 +820,8 @@ class Store:
                     AND kind IN ('development', 'local') ORDER BY id DESC LIMIT 1
                 """, (work["tasks_dir"], work["task_id"])).fetchone()
                 if run:
-                    self._fact(db, run["id"], "accepted", "Человек подтвердил приёмку.", "accepted")
+                    place = f" Чат {HARNESS_NAMES[accepted_in]}." if accepted_in else ""
+                    self._fact(db, run["id"], "accepted", f"Человек подтвердил приёмку.{place}", "accepted")
             return item.rowcount > 0
 
     def pending_workspaces(self) -> list[dict]:
@@ -959,6 +962,11 @@ class Store:
                 SELECT model, reasoning_effort FROM dispatch_participants WHERE session_id = ?
             """, (session,)).fetchone()
         return (row["model"], row["reasoning_effort"]) if row else (None, None)
+
+    def participant_name(self, session: str) -> str | None:
+        with self.connection() as db:
+            row = db.execute("SELECT chat_name FROM dispatch_participants WHERE session_id = ?", (session,)).fetchone()
+        return row["chat_name"] if row else None
 
     def lead_sessions(self) -> list[tuple[str, str]]:
         if not self.path.is_file():
@@ -1211,7 +1219,7 @@ class Store:
                 return self._queue_view(db, queue)
             if self._open_queue(db, tasks_dir):
                 raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
-            if not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+            if not enabled(tasks_dir) or not ADAPTERS[lead_harness].trusted(tasks_dir.parent):
                 raise DispatchError("Включите автономность и откройте Codex в доверенной папке проекта.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
@@ -1324,7 +1332,7 @@ class Store:
                 return
             if current:
                 db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
-            if not registry.find_project(tasks_dir) or not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+            if not registry.find_project(tasks_dir) or not enabled(tasks_dir) or not ADAPTERS[queue["lead_harness"]].trusted(tasks_dir.parent):
                 detail = "Выдача приостановлена. Проверьте регистрацию проекта, автономность и доверие в Codex."
                 db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?",
                            (detail, queue_id))
@@ -1735,7 +1743,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
     if operation in {"recover", "recover-question"}:
         if not event_id:
             raise DispatchError("Укажите идентификатор остановки.", 400)
-        if not enabled(tasks_dir) or not dispatch_codex.trusted(tasks_dir.parent):
+        if not enabled(tasks_dir) or not ADAPTERS[run["harness"]].trusted(tasks_dir.parent):
             raise DispatchError("Для восстановления нужны автономность и доверие Codex к папке проекта.", 403)
     task = parse_task(tasks_dir, task_id)
     if not task or stall_of(task["meta"])["paused"]:
@@ -2005,7 +2013,10 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
                   queue_id: int | None = None, mode: str | None = None, all_tasks: bool = False,
                   allowed_task_ids: list[str] | None = None, max_tasks: int | None = None,
                   proposal_id: int | None = None, run_id: int | None = None, turn_id: str = "",
-                  text: str = "", context: str = "", constraints: str = "") -> dict:
+                  text: str = "", context: str = "", constraints: str = "",
+                  harness: str = DEFAULT_HARNESS) -> dict:
+    if harness not in ADAPTERS:
+        raise DispatchError(f"Ведущий чат в {HARNESS_NAMES[harness]} пока недоступен. Откройте Codex.", 403)
     if not source.strip():
         raise DispatchError("Откройте ведущий чат Codex в папке проекта.", 403)
     if operation != "status" and not request_id.strip():
@@ -2017,7 +2028,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
         if not mode or not text.strip() or (mode == "once" and max_tasks not in {None, 1}):
             raise DispatchError("Укажите режим и текст поручения. Для одной задачи предел равен одному.", 400)
         queue = store.start_queue(tasks_dir, source, request_id, mode, ids, 1 if mode == "once" else max_tasks,
-                                  text, context, constraints)
+                                  text, context, constraints, harness)
     else:
         if operation != "status" and queue_id is None:
             raise DispatchError("Укажите номер прохода из его текущего состояния.", 400)
@@ -2031,6 +2042,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
 
 
 def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool = False,
+           harness: str = DEFAULT_HARNESS,
            context: str = "", constraints: str = "", allowed_task_id: str = "") -> dict:
     if allowed_task_id and task_id != allowed_task_id:
         raise DispatchError(f"Поручение выходит за границы работы. Согласована задача {allowed_task_id}.")
@@ -2048,14 +2060,15 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
         # Задача в работе без выделенной копии ведётся в основной папке.
         if work is None and task["meta"].get("status") == pipeline.action("start"):
             return {"route": "local"}
-        if not source or not dispatch_codex.trusted(tasks_dir.parent):
+        if not source or harness not in ADAPTERS or not ADAPTERS[harness].trusted(tasks_dir.parent):
             raise DispatchError("Для поручения откройте Codex в доверенной папке проекта.")
         try:
             work = store.prepare_workspace(tasks_dir, task_id)
             # У --local нет фонового запуска, который мог бы остановить выдачу.
             if local:
                 dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]))
-            run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local)
+            run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local,
+                                lead_harness=harness)
         except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
             raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
     if source and run["session_id"] == source:
@@ -2075,8 +2088,33 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     return {"route": "dispatcher", "dispatch": snapshot(run)}
 
 
+def check_executor(run: dict | None, harness: str, session: str, operation: str) -> None:
+    """Исполнитель с явным адресом работает только со своим поручением."""
+    if operation == "status":
+        return
+    if (operation not in EXECUTOR_OPERATIONS or not run
+            or (run["harness"], run["session_id"]) != (harness, session)):
+        raise DispatchError("Исполнителю доступны только команды выданного ему поручения.", 403)
+
+
+def check_lead(run: dict | None, harness: str, source: str) -> None:
+    """Приёмку записывает только действующий ведущий, в какой бы среде он ни был."""
+    if not run or not run["source_session_id"]:
+        return  # У поручений первых версий адрес ведущего не сохранён.
+    lead = run["source_session_id"]
+    if (run["lead_harness"], lead) == (harness, source):
+        return
+    name = store.participant_name(lead)
+    chat = f"{HARNESS_NAMES.get(run['lead_harness'], run['lead_harness'])} " + (f"«{name}» ({lead})" if name else lead)
+    raise DispatchError(
+        f"Проверку подтверждает действующий ведущий, чат {chat}. Чтобы принять работу в другом чате, "
+        "сначала передайте ему управление. Выполните в нём `py tasks/set_status.py dispatch transfer` "
+        "или откройте «Диспетчер → По ведущим → Сменить ведущего».", 403)
+
+
 def check_former_lead(run: dict | None, source: str) -> None:
-    # Независимый проверяющий может принять работу из своего чата.
+    # Очистку после приёмки может завершить любой чат, кроме передавшего управление:
+    # принятое поручение уже не передать, и без ведущего папка осталась бы навсегда.
     if not run or run["source_session_id"] == source:
         return
     with store.connection() as db:
@@ -2238,7 +2276,8 @@ def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
     store.change_workspace(work, phase="delivered", detail=text)
 
 
-def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str) -> dict:
+def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str,
+                     harness: str = DEFAULT_HARNESS) -> dict:
     with _delivery_lock:
         work = store.workspace(tasks_dir, task_id)
         task = parse_task(tasks_dir, task_id)
@@ -2251,8 +2290,8 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         if operation in {"confirm", "cleanup"}:
             if not source:
                 raise DispatchError("Укажите сессию, в которой человек подтвердил проверку.", 403)
-            check_former_lead(run, source)
             if operation == "confirm":
+                check_lead(run, harness, source)
                 if work["phase"] == "confirmed":
                     return status(tasks_dir, task_id)
                 if work["phase"] != "delivered" or stage != review or not text:
@@ -2261,11 +2300,13 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                 notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
                 def record_decision() -> None:
                     if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
-                        append_note(Path(tasks_dir) / task["file"], decision, "человек")
+                        append_note(Path(tasks_dir) / task["file"], decision, f"человек ({HARNESS_NAMES[harness]})")
 
-                store.change_workspace(work, phase="confirmed", record_acceptance=True,
+                store.change_workspace(work, phase="confirmed", record_acceptance=True, accepted_in=harness,
                                        ending_review=run["id"] if run else None, review_note=record_decision)
-            elif work["phase"] in {"confirmed", "integrated"} and review and stage in pipeline.forward(review):
+                return status(tasks_dir, task_id)
+            check_former_lead(run, source)
+            if work["phase"] in {"confirmed", "integrated"} and review and stage in pipeline.forward(review):
                 _ensure_integration_worker()
                 store.change_workspace(work, phase="cleaning", detail=None)
             elif work["phase"] != "cleaning":
@@ -2305,7 +2346,7 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
             model, effort = store.participant_model(source)
             notices.emit("agent", f"{task_id} · Исполнитель ждёт ответа",
                          project=project["name"] if project else "", task=task_id,
-                         agent=dispatch_codex.agent_label(model, effort))
+                         agent=ADAPTERS[run["harness"]].label(model, effort))
     elif operation == "resolve":
         task = parse_task(tasks_dir, task_id)
         body = task["body"] if task else ""

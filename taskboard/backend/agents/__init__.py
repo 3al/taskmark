@@ -7,7 +7,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+
+
+HARNESS_NAMES = {"codex": "Codex", "claude": "Claude Code", "opencode": "OpenCode"}
+# Признаки чужого чата. Исполнитель, запущенный из него, не должен их унаследовать.
+FOREIGN_CHAT = {
+    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED",
+    "CODEX_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID", "TASKMARK_EXECUTOR",
+}
+
+
+def own_environment() -> dict[str, str]:
+    """Окружение для запуска среды. Настройки профиля и подключения сохраняются."""
+    return {key: value for key, value in os.environ.items() if key.upper() not in FOREIGN_CHAT}
 
 
 class Unavailable(Exception):

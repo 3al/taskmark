@@ -630,7 +630,7 @@ class DispatchTest(unittest.TestCase):
         completed = next(event for event in inbox if event["kind"] == "queue_finished")
         self.command("seen", "queue", "--event-id", str(completed["id"]))
         self.assertNotIn(completed["id"], [event["id"] for event in self.command("inbox")["events"]])
-        self.request_run("confirm", "Первую проверил", source="reviewer")
+        self.request_run("confirm", "Первую проверил")
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
         self.assertEqual(self.request_run("status", task_id="TASK-041")["workspace"]["phase"], "delivered")
         self.task("TASK-044")
@@ -1086,7 +1086,8 @@ class DispatchTest(unittest.TestCase):
             context.enter_context(patch.object(Path, "home", return_value=self.home))
             context.enter_context(patch.dict(os.environ, {
                 "CODEX_SESSION_ID": "", "CODEX_THREAD_ID": source, "CLAUDECODE": "",
-                "CLAUDE_CODE_SESSION_ID": "", "OPENCODE_SESSION_ID": "", **(environment or {}),
+                "CLAUDE_CODE_SESSION_ID": "", "OPENCODE_SESSION_ID": "", "TASKMARK_EXECUTOR": "",
+                **(environment or {}),
             }))
             context.enter_context(patch("urllib.request.urlopen", send))
             try:
@@ -1444,7 +1445,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("start", "TASK-041", "Возьми TASK-041", source="second-chat")
         other = Path(self.request_run("status", task_id="TASK-041")["dispatch"]["cwd"])
         (other / "message.txt").write_text("другая задача\n", encoding="utf-8")
-        self.request_run("accept", "Проверено", source="reviewer")
+        self.request_run("accept", "Проверено")
         for _ in range(3):
             self.worker.tick()
         self.assertEqual(self.git("show", "dev:message.txt"), "проверенная правка")
@@ -1506,7 +1507,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
         targets = json.loads(self.run_script("--targets", "TASK-042", source="reviewer"))
         self.assertIn("dispatch confirm TASK-042", targets["workspace"]["guidance"])
-        self.command("confirm", "TASK-042", "Проверил в билде", source="reviewer")
+        self.command("confirm", "TASK-042", "Проверил в билде")
         self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
         targets = json.loads(self.run_script("--targets", "TASK-042", source="reviewer"))
         self.assertIn("dispatch cleanup TASK-042", targets["workspace"]["guidance"])
@@ -1539,7 +1540,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.run_script("TASK-042", "testing", "--via", "handoff-task", source=session)
         self.codex.turn(session, "turn-2" if resume else "first", "completed")
         self.worker.tick()
-        self.command("confirm", "TASK-042", "Проверил в рабочей версии", source="reviewer")
+        self.command("confirm", "TASK-042", "Проверил в рабочей версии")
         self.run_script("TASK-042", "done", "--via", "finalize-task", source="reviewer")
         return cwd, workspace["branch"]
 
@@ -1845,7 +1846,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         session, cwd = self.review_change()
         (self.tasks.parent / "message.txt").write_text("параллельная правка\n", encoding="utf-8")
         self.git("commit", "-am", "Предыдущая приёмка")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         self.worker.tick()
         restarted = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         restarted.tick()
@@ -1855,7 +1856,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertIn("разобрать конфликт", self.codex.sent[-1][1])
         self.assertEqual(self.git("show", "dev:message.txt"), "параллельная правка")
         self.assertIn("<<<<<<<", (cwd / "message.txt").read_text(encoding="utf-8"))
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         restarted.tick()
         self.assertEqual(len(self.codex.sent), 2)
 
@@ -1871,7 +1872,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         session, cwd = self.review_change()
         (self.tasks.parent / "message.txt").write_text("параллельная правка\n", encoding="utf-8")
         self.git("commit", "-am", "Предыдущая приёмка")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         self.worker.tick()
         self.worker.tick()
         question = self.request_run("question", "Сохранить второй вариант?", source=session)["dispatch"]
@@ -1888,7 +1889,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "ready")
         self.assertEqual(self.git("show", "dev:message.txt"), "параллельная правка")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         for _ in range(3):
             self.worker.tick()
         self.assertEqual(self.git("show", "dev:message.txt"), "второй вариант")
@@ -1897,7 +1898,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         _, cwd = self.review_change()
         primary = self.tasks.parent / "message.txt"
         primary.write_text("ручная правка\n", encoding="utf-8")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         self.worker.tick()
         self.worker.tick()
         work = self.request_run("status")["workspace"]
@@ -1907,7 +1908,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual((cwd / "message.txt").read_text(encoding="utf-8"), "правка задачи\n")
         self.assertEqual(self.git("show", "dev:message.txt"), "исходный файл")
         primary.write_text("исходный файл\n", encoding="utf-8")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         self.worker.tick()
         self.assertEqual(self.git("show", "dev:message.txt"), "правка задачи")
 
@@ -1929,7 +1930,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.task("TASK-041", extra="blocked_by: TASK-042\n")
         with self.assertRaisesRegex(HTTPException, "ждёт интеграции TASK-042"):
             self.request_run(task_id="TASK-041")
-        self.request_run("accept", source="reviewer")
+        self.request_run("accept")
         for _ in range(3):
             self.worker.tick()
         self.task("TASK-042", "done")
@@ -2157,6 +2158,84 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.observe_leads()
         self.assertEqual(self.state()["state"], "queued")
         self.assertNotEqual(dispatch.store.find(self.second, "TASK-042")["state"], "queued")
+
+    def delivered_to_lead(self):
+        session = self.launch()
+        cwd = Path(self.state()["cwd"])
+        self.task("TASK-042", "development")
+        (cwd / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверено", source=session)
+        self.request_run("integrate", source=session)
+        self.request_run("delivered", "Доска запущена", source=session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        return session
+
+    def test_only_current_lead_accepts_work(self):
+        session = self.delivered_to_lead()
+        dispatch.store.observe_participant("sender", "idle", chat_name="Разбор очереди")
+        for operation in ("confirm", "accept"):
+            for source in ("reviewer", session, ""):
+                with self.subTest(operation=operation, source=source):
+                    with self.assertRaises(HTTPException) as error:
+                        self.request_run(operation, "Проверил", source=source)
+                    self.assertEqual(error.exception.status_code, 403)
+                    if source:
+                        self.assertRegex(error.exception.detail, "Codex «Разбор очереди» .sender.*dispatch transfer")
+        with self.assertRaises(HTTPException):
+            self.request_run("confirm", "Проверил", harness="claude")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "delivered")
+        self.request_run("confirm", "Проверил")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+
+    def test_lead_from_another_harness_accepts_work(self):
+        self.delivered_to_lead()
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET source_session_id = 'claude-lead', lead_harness = 'claude'")
+        with self.assertRaisesRegex(HTTPException, "Claude Code"):
+            self.command("confirm", "TASK-042", "Проверил")
+        self.run_script("dispatch", "confirm", "TASK-042", "Проверил в билде", environment={
+            "CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "claude-lead"})
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+        card = (self.tasks / "TASK-042-fixture.md").read_text(encoding="utf-8")
+        self.assertRegex(card, r"человек \(Claude Code\) · Проверил в билде")
+        accepted = next(event for event in api.api_dispatch_history("TASK-042", "проект")["events"]
+                        if event["kind"] == "accepted")
+        self.assertIn("Claude Code", accepted["text"])
+
+    def test_executor_ignores_inherited_lead_session(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        # Процесс исполнителя запущен из ведущего чата и унаследовал его ID.
+        executor = {"TASKMARK_EXECUTOR": f"codex:{session}"}
+        def call(*args):
+            return json.loads(self.run_script("dispatch", *args, source="sender", environment=executor))
+        call("question", "TASK-042", "Какой цвет?", "--request-id", "color")
+        self.assertEqual(self.state()["question"], "Какой цвет?")
+        self.assertEqual(call("start", "TASK-042")["route"], "local")
+        for args in (("return", "TASK-042", "Ещё", "--request-id", "1"), ("resume", "TASK-042", "--request-id", "2"),
+                     ("refresh", "TASK-042", "--request-id", "3"), ("inbox",), ("confirm", "TASK-042", "Принято"),
+                     ("accept", "TASK-042", "Принято"), ("start", "TASK-041"),
+                     ("question", "TASK-041", "Чужой вопрос", "--request-id", "4"),
+                     ("transfer",), ("queue", "status")):
+            with self.subTest(args=args):
+                with self.assertRaises(HTTPException) as error:
+                    call(*args)
+                self.assertEqual(error.exception.status_code, 403)
+                self.assertIn("Исполнителю", error.exception.detail)
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+
+    def test_control_is_not_transferred_to_unsupported_harness(self):
+        self.launch()
+        claude = {"CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "claude-chat"}
+        with self.assertRaisesRegex(HTTPException, "Claude Code"):
+            self.run_script("dispatch", "transfer", environment=claude)
+        with self.assertRaisesRegex(HTTPException, "Claude Code"):
+            self.run_script("dispatch", "queue", "start", "Взять", "--mode", "once", "--all",
+                            "--request-id", "one", environment=claude)
+        self.assertEqual(self.state()["source_session_id"], "sender")
 
     def test_submit_rejects_an_http_origin_outside_local_board(self):
         self.enable()
@@ -3329,11 +3408,11 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             api.api_dispatch_transfer(body, request)
         self.assertEqual(error.exception.detail["code"], "transfer_target")
         body.session_id = "another"
-        with patch.object(dispatch.dispatch_codex.Codex, "read", return_value={"cwd": str(self.second.parent)}):
+        with patch.object(dispatch_codex.Codex, "read", return_value={"cwd": str(self.second.parent)}):
             with self.assertRaises(HTTPException) as error:
                 api.api_dispatch_transfer(body, request)
         self.assertEqual(error.exception.detail["code"], "transfer_target")
-        with patch.object(dispatch.dispatch_codex.Codex, "read", side_effect=dispatch.dispatch_codex.Unavailable()):
+        with patch.object(dispatch_codex.Codex, "read", side_effect=dispatch_codex.Unavailable()):
             with self.assertRaises(HTTPException) as error:
                 api.api_dispatch_transfer(body, request)
         self.assertIsInstance(error.exception.detail, str)
@@ -3348,14 +3427,14 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         request = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
         body = api.TransferIn(tasks_dir=str(self.tasks), session_id="new")
-        with patch.object(dispatch.dispatch_codex.Codex, "read", return_value={"cwd": str(self.tasks.parent)}):
+        with patch.object(dispatch_codex.Codex, "read", return_value={"cwd": str(self.tasks.parent)}):
             preview = api.api_dispatch_transfer(body, request)
             body.items = [preview["items"][0]["key"]]
             body.confirm = preview["token"]
             api.api_dispatch_transfer(body, request)
         with self.assertRaises(HTTPException):
             self.command("return", "TASK-042", "Ещё", "--request-id", "old")
-        with self.assertRaisesRegex(HTTPException, "передано"):
+        with self.assertRaisesRegex(HTTPException, "действующий ведущий.*new"):
             self.request_run("confirm", "Принял")
         self.command("return", "TASK-042", "Ещё", "--request-id", "new", source="new")
         self.worker.tick()

@@ -13,17 +13,10 @@ import time
 from uuid import UUID, uuid4
 
 from backend import config
-from backend.agents import Address, Message, MessageState, Sent, Snapshot
+from backend.agents import Address, Message, MessageState, Sent, Snapshot, own_environment
 from backend.agents.agent_process import alive, identity, kill_tree, locked, read_json, write_json
 from backend.proc import no_window_flags
 
-# Признаки чужого чата. Настройки профиля и подключения исполнитель сохраняет.
-FOREIGN_CHAT = {
-    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
-    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED",
-    "CODEX_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID",
-}
 START_GRACE = 10
 RUNNING = {"accepted", "running"}
 _holders: list[subprocess.Popen] = []
@@ -248,7 +241,8 @@ class Claude:
                         *options, "--resume" if created else "--session-id", address.session],
             "input": {"type": "user", "uuid": mid, "message": {"role": "user", "content": message.text}},
         })
-        env = {key: value for key, value in os.environ.items() if key.upper() not in FOREIGN_CHAT}
+        env = own_environment()
+        env["TASKMARK_EXECUTOR"] = f"{self.harness}:{address.session}"
         env["TASKMARK_AGENT_TURN"] = mid
         # Без DETACHED_PROCESS: python из venv запускает второй процесс, и тому,
         # не найдя консоли, Windows открывала бы видимое окно на каждый ход.
