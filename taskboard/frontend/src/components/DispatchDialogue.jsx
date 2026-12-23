@@ -1,15 +1,16 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
+import { harnessName } from '../harness'
 import { mdComponents } from '../markdown'
 
-const REPLY_LABELS = {
-  queued: 'Принято, ждём свободного хода Codex',
+const replyLabels = (agent) => ({
+  queued: `Принято, ждём свободного хода ${agent}`,
   verifying: 'Сверяем доставку',
   delivered: 'Доставлено',
-  failed: 'Codex отклонил ответ',
+  failed: `${agent} отклонил ответ`,
   superseded: 'Вопрос изменился до доставки',
-}
+})
 
 const MESSAGE_LABELS = {
   queued: 'Ожидает доставки',
@@ -123,7 +124,7 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
   )
 }
 
-function DialogueEntries({ entries, label = 'Диалог с исполнителем' }) {
+function DialogueEntries({ entries, agent, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
@@ -133,7 +134,7 @@ function DialogueEntries({ entries, label = 'Диалог с исполните�
     <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 space-y-2 overflow-y-auto p-2.5">
       {entries.map((entry) => {
         const fromAgent = ['question', 'reaction', 'agent'].includes(entry.kind)
-        const state = (entry.kind === 'message' ? MESSAGE_LABELS : REPLY_LABELS)[entry.state]
+        const state = (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
         return (
           <li key={entry.id} className={`rounded-md px-3 py-2 ${fromAgent ? 'bg-[#191919]' : 'bg-[#122536]'}`}>
             <div className="flex flex-wrap gap-x-2">
@@ -155,6 +156,7 @@ function DialogueEntries({ entries, label = 'Диалог с исполните�
 
 export default function DispatchDialogue({ taskId, project, run, showHeader = true }) {
   const [accepted, setAccepted] = useState([])
+  const agent = harnessName(run.harness)
   const history = run.dialogue || []
   const entries = [...history, ...accepted.filter((entry) => !history.some((row) => row.id === entry.id))]
   const answered = entries.some((entry) => entry.kind === 'reply' && entry.question_version === run.question_version)
@@ -167,16 +169,16 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
   return (
     <div className="dispatcher-thread overflow-hidden rounded-md border border-zinc-700 bg-[#0b0b0b] font-mono text-[13px] leading-relaxed">
       {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-[#191919] px-3 py-2">
-        <span className="font-semibold text-zinc-100">Codex</span>
+        <span className="font-semibold text-zinc-100">{agent}</span>
         <span className="break-all text-zinc-400">{run.session_id}</span>
       </div>}
       {previous.length > 0 && (
         <details className="border-b border-zinc-700" open>
           <summary className="cursor-pointer px-3 py-2 text-zinc-400">Сообщения предыдущих поручений</summary>
-          <DialogueEntries entries={previous} label="Диалог предыдущих поручений" />
+          <DialogueEntries entries={previous} agent={agent} label="Диалог предыдущих поручений" />
         </details>
       )}
-      {entries.length > 0 && <DialogueEntries entries={entries} />}
+      {entries.length > 0 && <DialogueEntries entries={entries} agent={agent} />}
       {(canReply || canMessage) && (
         <DispatchForm taskId={taskId} project={project} run={run}
                       canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />

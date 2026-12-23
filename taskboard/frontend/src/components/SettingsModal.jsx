@@ -187,9 +187,11 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
 
   const set = (key, value) => {
     setConfig({ ...config, [key]: value })
-    if (fieldErrors[key]) {
+    // У составной настройки поля названы «ключ.часть»
+    const own = (name) => name === key || name.startsWith(key + '.')
+    if (Object.keys(fieldErrors).some(own)) {
       setFieldErrors((current) => Object.fromEntries(
-        Object.entries(current).filter(([name]) => name !== key)))
+        Object.entries(current).filter(([name]) => !own(name))))
     }
   }
 
@@ -314,6 +316,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     if (fields && typeof fields === 'object' && Object.keys(fields).length) {
       setFieldErrors(fields)
       if (Object.keys(fields).some((key) => key.startsWith('card_'))) openTab('board')
+      if (Object.keys(fields).some((key) => key.startsWith('launch_commands'))) openTab('agentic')
       return
     }
     setError(error.message)
@@ -968,9 +971,11 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
               {tab === 'agentic' && (
                 <div>
                   <span className={label}>Среды агентов</span>
-                  <div className="space-y-2">
+                  {/* Шаг между пунктами вкладки один — 20px. Под средой в него
+                      вписана строка для отказа, поэтому место под неё не выделяется */}
+                  <div className="space-y-0.5">
                     {[['claude', 'Claude Code', '.claude/skills · CLAUDE.md'],
-                      ['opencode', 'opencode', '.opencode/commands · AGENTS.md'],
+                      ['opencode', 'OpenCode', '.opencode/commands · AGENTS.md'],
                       ['codex', 'Codex', '.codex/skills · .codex/hooks.json · AGENTS.md']].map(
                       ([key, title, where]) => (
                         <div key={key}>
@@ -995,17 +1000,22 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                             команда запуска harness
                             <input value={config.launch_commands?.[key] || ''}
                               placeholder={`${key} или полный путь`}
+                              aria-invalid={!!fieldErrors[`launch_commands.${key}`]}
+                              aria-describedby={fieldErrors[`launch_commands.${key}`] ? `launch-error-${key}` : undefined}
                               onChange={(e) => set('launch_commands', {
                                 ...(config.launch_commands || {}), [key]: e.target.value,
                               })}
                               className="min-w-0 flex-1 max-w-xs rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-zinc-200 focus:outline-none focus:border-sky-500" />
                           </label>
                         )}
+                        <div id={`launch-error-${key}`} className="ml-5 mt-0.5 min-h-4 text-[11px] leading-4 text-rose-400">
+                          {fieldErrors[`launch_commands.${key}`]}
+                        </div>
                         </div>
                       ))}
                   </div>
                   {typeof config.autonomy_enabled === 'boolean' && (
-                    <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-4">
+                    <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-0.5">
                       <input type="checkbox" checked={config.autonomy_enabled}
                         onChange={(e) => set('autonomy_enabled', e.target.checked)}
                         className="mt-0.5 accent-sky-500" />
@@ -1060,7 +1070,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                   )}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
                       диалогом, но передумать можно только здесь */}
-                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-2">
+                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-5">
                     <input
                       type="checkbox"
                       checked={!!config.vault}
@@ -1077,7 +1087,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                   </label>
                   {/* Ходить ли агенту в чужой форж — решение человека: наличие
                       MCP-инструмента об этом не говорит */}
-                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-2">
+                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-5">
                     <input
                       type="checkbox"
                       checked={!!config.review_sources}
@@ -1094,7 +1104,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                   </label>
                   {/* Согласование результата до кода меняет порядок работы —
                       включает его человек, а не поставка */}
-                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-2">
+                  <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-5">
                     <input
                       type="checkbox"
                       checked={!!config.scenarios}
@@ -1115,9 +1125,9 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       </div>
                     </span>
                   </label>
-                  <div className="text-[11px] text-zinc-400 mt-1">
+                  <div className="text-[11px] text-zinc-400 mt-5">
                     Недостающее развернётся кнопками на баннере. Скиллы лежат одной
-                    копией, пока средам хватает общего каталога: opencode читает
+                    копией, пока средам хватает общего каталога: OpenCode читает
                     и .claude/skills. Codex её не читает — с ним появляется вторая
                     копия в .codex/skills
                     {onOpenHelp && (
@@ -1645,12 +1655,13 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
             </>
           )}
 
-          {error && <div className="text-sm text-rose-400">{error}</div>}
         </div>
 
         {/* Кнопки сохранения общие для всех вкладок: конфиг уходит целиком,
             и «сохранил на одной вкладке, потерял на другой» невозможно */}
-        <div className="px-5 py-4 border-t border-zinc-800 flex justify-end gap-2">
+        <div className="px-5 py-4 border-t border-zinc-800 flex items-center justify-end gap-2">
+          {/* Вне прокрутки: отказ виден с любого места формы */}
+          {error && <div role="alert" className="mr-auto min-w-0 break-words text-[11px] text-rose-400">{error}</div>}
           <button onClick={onClose} className="px-4 py-2 text-sm text-zinc-400 hover:text-zinc-200">
             Отмена
           </button>

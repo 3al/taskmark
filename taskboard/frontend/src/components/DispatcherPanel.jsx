@@ -5,6 +5,7 @@ import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
 import CopyButton from './CopyButton'
 import { PauseMark } from './TaskCard'
+import { HARNESS_NAMES, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import './DispatcherPanel.css'
 
@@ -462,7 +463,7 @@ function Participants({ people, displayState }) {
         {people.map(person => {
           const role = person.role === 'lead' ? 'Ведущий' : 'Исполнитель'
           const effort = person.reasoning_effort
-          const model = [person.model, effort && effort[0].toUpperCase() + effort.slice(1)].filter(Boolean).join(' · ')
+          const model = [HARNESS_NAMES[person.harness], person.model, effort && effort[0].toUpperCase() + effort.slice(1)].filter(Boolean).join(' · ')
           let state = person.state
           if (person.role === 'executor' && ['question', 'input', 'interrupted', 'stopped', 'ready'].includes(displayState)) {
             state = displayState === 'question' ? 'waiting' : displayState
@@ -531,6 +532,7 @@ function History({ run, stage, onShowAll }) {
 function Dialogue({ run, project }) {
   const [role, setRole] = useState(run.session_id ? 'executor' : 'lead')
   const session = role === 'lead' ? run.source_session_id : run.session_id
+  const harness = role === 'lead' ? run.lead_harness : run.harness
   return (
     <section className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
       <div className="dispatcher-dialogue-header">
@@ -545,6 +547,7 @@ function Dialogue({ run, project }) {
           <CopyButton key={session} text={`/resume ${session}`} className="dispatcher-control"
                       title="Скопировать команду открытия чата" label="Скопировать команду открытия чата" />
         )}
+        {session && harness && <small>Вставьте в {harnessName(harness)}</small>}
       </div>
       {role === 'executor' && hasDispatchDialogue(run)
         ? <DispatchDialogue key={run.run_id} taskId={run.task_id} project={project} run={run} showHeader={false} />

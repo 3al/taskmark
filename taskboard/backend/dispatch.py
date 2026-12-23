@@ -42,18 +42,35 @@ PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "co
 LEAD_ACTIONS = {"refresh", "resume", "return", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
 RECOVERY = {
-    "approval": ("Codex ждёт решения по разрешению.", "Откройте сессию исполнителя и ответьте на запрос разрешения в Codex."),
-    "input": ("Codex ждёт ввода на активном ходе.", "Откройте сессию исполнителя и ответьте на запрос Codex."),
-    "interrupted": ("Ход Codex прерван. Причина прерывания не подтверждена.", ""),
-    "declined": ("В ходе Codex отклонено действие.", ""),
-    "failed": ("Ход Codex завершился ошибкой.", ""),
-    "unfinished": ("Ход Codex завершился без сдачи задачи.", ""),
-    "limit": ("Исчерпан лимит Codex.", "Когда лимит станет доступен, попросите ведущего продолжить задачу."),
+    "approval": ("{agent} ждёт решения по разрешению.", "Откройте сессию исполнителя и ответьте на запрос разрешения в {agent}."),
+    "input": ("{agent} ждёт ввода на активном ходе.", "Откройте сессию исполнителя и ответьте на запрос {agent}."),
+    "interrupted": ("Ход {agent} прерван. Причина прерывания не подтверждена.", ""),
+    "declined": ("В ходе {agent} отклонено действие.", ""),
+    "failed": ("Ход {agent} завершился ошибкой.", ""),
+    "unfinished": ("Ход {agent} завершился без сдачи задачи.", ""),
+    "limit": ("Исчерпан лимит {agent}.", "Когда лимит станет доступен, попросите ведущего продолжить задачу."),
     "busy": ("Сессия исполнителя занята другим подключением.", "Закройте подключение к сессии исполнителя и попросите ведущего продолжить задачу."),
     "unavailable": ("Сессия исполнителя недоступна для сверки.", "Ведущий сверит исходный ход при восстановлении связи."),
-    "uncertain": ("Codex не подтвердил запуск нового хода.", "Откройте исходную сессию исполнителя и проверьте её историю."),
+    "uncertain": ("{agent} не подтвердил запуск нового хода.", "Откройте исходную сессию исполнителя и проверьте её историю."),
     "stopped": ("Ход остановлен по команде пользователя.", "Попросите ведущего продолжить задачу, когда будете готовы."),
 }
+
+
+def agent_name(run: dict, side: str = "harness") -> str:
+    """Название среды исполнителя, а с side="lead_harness" — ведущего."""
+    return HARNESS_NAMES.get(run[side], run[side])
+
+
+def recovery_text(reason: str, run: dict) -> tuple[str, str]:
+    """Причина остановки и следующий шаг словами для среды исполнителя."""
+    text, action = RECOVERY.get(reason, ("", ""))
+    return text.format(agent=agent_name(run)), action.format(agent=agent_name(run))
+
+
+def turn_stopped(run: dict) -> bool:
+    return run["detail"] in {f"Ход {agent_name(run)} завершился ошибкой.", f"Ход {agent_name(run)} прерван."}
+
+
 RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
 STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped"}}
 # Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
@@ -361,7 +378,7 @@ class Store:
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
             """, (str(tasks_dir), task_id, run_id)).fetchone()
             if not run or run["session_id"] != session_id or run["harness"] not in ADAPTERS:
-                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+                raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
             previous = db.execute("""
                 SELECT * FROM dispatch_replies WHERE run_id = ? AND source = ? AND request_id = ?
             """, (run_id, source, request_id)).fetchone()
@@ -437,7 +454,7 @@ class Store:
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
             """, (str(tasks_dir), task_id, run_id)).fetchone()
             if not run or run["harness"] not in ADAPTERS:
-                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+                raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
             previous = db.execute("""
                 SELECT * FROM dispatch_messages WHERE run_id = ? AND request_id = ?
             """, (run_id, request_id)).fetchone()
@@ -449,7 +466,7 @@ class Store:
                 SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
             """, (str(tasks_dir), task_id)).fetchone()[0]
             if run_id != latest or run["session_id"] != session_id:
-                raise DispatchError("Адрес поручения или сессии Codex изменился.")
+                raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
             if not autonomy:
                 raise DispatchError("Автономный режим выключен.", 403)
             work = self._workspace(db, tasks_dir, task_id)
@@ -1073,7 +1090,7 @@ class Store:
             WHERE event.id = ?
         """, (run["recovery_event"],)).fetchone()
         reason = event["kind"].removeprefix(RECOVERY_PREFIX)
-        next_step = RECOVERY[reason][1]
+        next_step = recovery_text(reason, run)[1]
         owner = "lead"
         if run["question_id"]:
             owner, next_step = "human", "Ответьте на открытый вопрос в карточке или ведущем чате."
@@ -1113,7 +1130,7 @@ class Store:
             if current["manual_stop_turn"] == turn_id and state == "idle":
                 reason, state, detail = "stopped", "idle", ""
             kind = RECOVERY_PREFIX + reason
-            detail = detail or RECOVERY[reason][0]
+            detail = detail or recovery_text(reason, current)[0]
             event = db.execute("""
                 SELECT id FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
             """, (run["id"], kind, turn_id)).fetchone()
@@ -1706,7 +1723,7 @@ def lead_payload(event: dict) -> dict:
         payload["instruction"] = (
             "Разбери остановку как ведущий. Сверь dispatch status задачи и dispatch queue status, "
             "сравни ID остановки и поручения, прочитай согласованные границы. "
-            "На активном запросе Codex, при исчерпанном лимите, занятой сессии, явной остановке "
+            "На активном запросе исполнителя, при исчерпанном лимите, занятой сессии, явной остановке "
             "или неизвестном исходе отправки сообщи условие продолжения, не запускай новый ход. "
             "Если остановка допускает восстановление и у тебя есть безопасный следующий шаг, выполни "
             f'dispatch resume {task_id} "конкретная инструкция" '
@@ -1744,7 +1761,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         if not event_id:
             raise DispatchError("Укажите идентификатор остановки.", 400)
         if not enabled(tasks_dir) or not ADAPTERS[run["harness"]].trusted(tasks_dir.parent):
-            raise DispatchError("Для восстановления нужны автономность и доверие Codex к папке проекта.", 403)
+            raise DispatchError("Для восстановления нужны автономность и доверие среды исполнителя к папке проекта.", 403)
     task = parse_task(tasks_dir, task_id)
     if not task or stall_of(task["meta"])["paused"]:
         raise DispatchError("Карточка отсутствует или задача на паузе.")
@@ -1793,9 +1810,10 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
         return None
     result = {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
     if work["phase"] in {"cleaning", "integrated"}:
-        session = _workspace_session(work, store.find(tasks_dir, task_id))
+        run = store.find(tasks_dir, task_id)
+        session = _workspace_session(work, run)
         if session:
-            result["session_id"] = session
+            result.update(session_id=session, harness=run["harness"])
     return result
 
 
@@ -2623,7 +2641,7 @@ class Worker:
             if run["kind"] != "discard" and not enabled(tasks):
                 return "Автономный режим выключен. Сверьте маршрут через --list перед повтором."
             if not registry.find_project(tasks) or not self._agent(run).trusted(tasks.parent):
-                return "Проект должен быть зарегистрирован и доверен в Codex."
+                return f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}."
             work = self.store.workspace(tasks, run["task_id"])
             cwd = Path(run["cwd"])
             if work and dispatch_git.verify(work) != cwd:
@@ -2644,7 +2662,7 @@ class Worker:
         work = self.store.workspace(tasks_dir, run["task_id"])
         try:
             if not registry.find_project(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent):
-                raise DispatchError("Проект должен быть зарегистрирован и доверен в Codex.")
+                raise DispatchError(f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}.")
             if from_queue:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
             problem = self._environment_problem(run)
@@ -2677,7 +2695,7 @@ class Worker:
             self._fail(run, str(exc))
             return
         except (Rejected, Unavailable):
-            self._fail(run, "Не удалось открыть сессию в локальном Codex App Server.")
+            self._fail(run, f"Не удалось открыть сессию {agent_name(run)}.")
             return
         # Пока Codex открывал сессию, пользователь мог переключить режим или применить баннер.
         problem = self._environment_problem(run)
@@ -2694,9 +2712,9 @@ class Worker:
         try:
             turn_id = self._agent(run).send(session, _prompt(run))
         except Rejected:
-            self._fail(run, "Codex отклонил запуск хода.")
+            self._fail(run, f"{agent_name(run)} отклонил запуск хода.")
         except Unavailable:
-            self.store.update(run_id, state="reconcile", detail="Сверяем запуск с сессией Codex.")
+            self.store.update(run_id, state="reconcile", detail=f"Сверяем запуск с сессией {agent_name(run)}.")
         else:
             self._update_state(run, "running", turn_id=turn_id)
             model, effort = self._agent(run).model(session)
@@ -2713,8 +2731,7 @@ class Worker:
             fields["limit_scope"] = None
             interrupted = (run.get("recovery_kind") in STOPPED_EVENTS
                            or (run["turn_id"] is not None and run["manual_stop_turn"] == run["turn_id"])
-                           or (run["state"] == "idle" and run["detail"] in
-                               {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
+                           or (run["state"] == "idle" and turn_stopped(run)))
             resumed = bool(interrupted and fields.get("turn_id") != run["turn_id"])
         updated = self.store.update(run["id"], state=state, resumed=resumed, **fields)
         if updated and self.on_change and (state != run["state"] or fields.get("next_probe")):
@@ -2797,8 +2814,8 @@ class Worker:
         except Unavailable:
             return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
         except Rejected as exc:
-            self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
-            self._update_state(run, "idle", detail=f"Codex отклонил запрос. {exc}",
+            self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} отклонил запрос. {exc}")
+            self._update_state(run, "idle", detail=f"{agent_name(run)} отклонил запрос. {exc}",
                                recovery_event=run["recovery_event"])
         else:
             self.store.update_lead_action(action, "started", turn_id)
@@ -2813,7 +2830,7 @@ class Worker:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
-                self.store.update_lead_action(action, "failed", detail=f"Codex не открыл исходную сессию. {exc}")
+                self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} не открыл исходную сессию. {exc}")
             if run["in_open_queue"] and run["turn_id"]:
                 reason = "busy" if isinstance(exc, Busy) else "unavailable"
                 self._record_recovery(run, run["turn_id"], reason, "reconcile")
@@ -2823,7 +2840,7 @@ class Worker:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] in {"resume", "return"}:
-                self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
+                self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} недоступен.")
             if run["in_open_queue"] and run["turn_id"] and not run["recovery_event"]:
                 self._record_recovery(run, run["turn_id"], "unavailable", "reconcile")
             self._retry(run, "Ждём доступа к сессии исполнителя.")
@@ -2840,7 +2857,7 @@ class Worker:
         if snapshot.cwd not in valid:
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued":
-                self.store.update_lead_action(action, "failed", detail="Рабочая папка сессии Codex изменилась.")
+                self.store.update_lead_action(action, "failed", detail=f"Рабочая папка сессии {agent_name(run)} изменилась.")
             self._retry(run, "Рабочая папка сессии изменилась.")
             return
         self._observe_participant(self._agent(run), run["session_id"], snapshot)
@@ -2903,7 +2920,7 @@ class Worker:
             if self.on_change is not None:
                 self.on_change()
             return
-        detail = {"failed": "Ход Codex завершился ошибкой.", "interrupted": "Ход Codex прерван."}.get(outcome)
+        detail = {"failed": f"Ход {agent_name(run)} завершился ошибкой.", "interrupted": f"Ход {agent_name(run)} прерван."}.get(outcome)
         if detail and turn.cause:
             detail += " " + turn.cause
         if run["in_open_queue"]:
@@ -2943,9 +2960,9 @@ class Worker:
         except Unavailable:
             return True  # При повторе сверяем тот же ход.
         except Rejected as exc:
-            self.store.finish_queue_stop(run, target, f"Codex отклонил остановку {run['task_id']}. {exc}")
+            self.store.finish_queue_stop(run, target, f"{agent_name(run)} отклонил остановку {run['task_id']}. {exc}")
         else:
-            self.store.finish_queue_stop(run, target, f"Codex принял остановку {run['task_id']}.")
+            self.store.finish_queue_stop(run, target, f"{agent_name(run)} принял остановку {run['task_id']}.")
         return True
 
     def _deliver_lead_events(self) -> None:
@@ -3018,7 +3035,7 @@ class Worker:
     def _lead_prompt(run: dict, action: dict) -> str:
         task_id = run["task_id"]
         if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
-            instruction = ("Лимит Codex восстановлен. Продолжи в этой сессии с сохранённого шага. "
+            instruction = (f"Лимит {agent_name(run)} восстановлен. Продолжи в этой сессии с сохранённого шага. "
                            "Сверь карточку, имеющиеся правки и согласованные границы поручения.")
         elif action["kind"] == "refresh":
             instruction = (
@@ -3070,7 +3087,7 @@ class Worker:
                 self._confirm_turn(run, turn.id)
                 return False
             if kind == "resume" and action["request_id"].startswith("limit:"):
-                self._retry(run, "Codex не подтвердил продолжение. Сверяем исходную сессию без повторной отправки.")
+                self._retry(run, f"{agent_name(run)} не подтвердил продолжение. Сверяем исходную сессию без повторной отправки.")
                 return True
             if kind == "recover" and latest.id and latest.id != run["turn_id"]:
                 self.store.update_lead_action(action, "observing", latest.id)
@@ -3078,14 +3095,14 @@ class Worker:
             if kind == "recover" and snapshot.state == "idle":
                 self._record_recovery(run, run["turn_id"], "uncertain", "reconcile")
             else:
-                self._update_state(run, "reconcile", detail="Сверяем продолжение с исходной сессией Codex.")
+                self._update_state(run, "reconcile", detail=f"Сверяем продолжение с исходной сессией {agent_name(run)}.")
             return True
         if state == "started":
             if snapshot.state != "idle":
                 return False
             if kind == "refresh":
                 self.store.update_lead_action(action, "failed", action["turn_id"],
-                                              "Ход Codex завершился без сохранённой сводки.")
+                                              f"Ход {agent_name(run)} завершился без сохранённой сводки.")
             else:
                 self.store.update_lead_action(action, "completed", action["turn_id"])
             return False
@@ -3125,14 +3142,14 @@ class Worker:
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
             turn_id = self._agent(run).send(run["session_id"], message, permissions=permissions)
         except Rejected as exc:
-            self.store.update_lead_action(action, "failed", detail=f"Codex отклонил запрос. {exc}")
+            self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} отклонил запрос. {exc}")
             if run["in_open_queue"] and run["turn_id"] and isinstance(exc, Busy):
                 self._record_recovery(run, run["turn_id"], "busy")
         except Unavailable:
             if action["state"] == "queued":
-                self.store.update_lead_action(action, "failed", detail="Общий Codex App Server недоступен.")
+                self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} недоступен.")
             else:
-                self._update_state(run, "reconcile", detail="Сверяем продолжение с исходной сессией Codex.")
+                self._update_state(run, "reconcile", detail=f"Сверяем продолжение с исходной сессией {agent_name(run)}.")
         else:
             self.store.update_lead_action(action, "started", turn_id)
             self._update_state(run, "running", turn_id=turn_id, detail=None)
@@ -3146,7 +3163,7 @@ class Worker:
                 message = (
                     "Ведущий согласовал с человеком следующий шаг для исходного поручения. "
                     "Сверь карточку, границы задачи и имеющиеся правки. Сохрани ответ человека дословно и закрой вопрос. "
-                    "Учитывай ранее отклонённые действия и действующие ограничения Codex.\n\n"
+                    f"Учитывай ранее отклонённые действия и действующие ограничения {agent_name(run)}.\n\n"
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )
             if reply["state"] == "verifying":
@@ -3181,7 +3198,7 @@ class Worker:
             except Rejected as exc:
                 if claimed or self.store.claim_reply(reply):
                     self.store.set_reply_state(reply, "failed")
-                    detail = f"Не удалось передать ответ в исходную сессию Codex. {exc}"
+                    detail = f"Не удалось передать ответ в исходную сессию {agent_name(run)}. {exc}"
                     self.store.record_blocked(run["id"], detail, f"reply:{reply['id']}")
                     self._update_state(run, "idle", detail=detail)
             except Unavailable:
@@ -3410,7 +3427,8 @@ class Worker:
     def _cleanup_accepted(self, work: dict) -> None:
         snapshot = self._workspace_snapshot(work)
         if snapshot and snapshot.active:
-            phase, detail = "cleaning", "Очистка ждёт завершения хода Codex в исходной сессии."
+            run = self.store.find(Path(work["tasks_dir"]), work["task_id"])
+            phase, detail = "cleaning", f"Очистка ждёт завершения хода {agent_name(run)} в исходной сессии."
         else:
             try:
                 dispatch_git.cleanup(work, idle_server=lambda: self._idle_server(work)

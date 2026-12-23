@@ -95,7 +95,7 @@ test('остановка показывает причину и помогает
   const block = await screen.findByRole('region', { name: 'Разбор остановки' })
   expect(within(block).getByText(dispatch.recovery.text)).toBeTruthy()
   expect(within(block).getByText(dispatch.recovery.next_step)).toBeTruthy()
-  fireEvent.click(within(block).getByRole('button', { name: 'Скопировать /resume ведущего' }))
+  fireEvent.click(within(block).getByRole('button', { name: /^Ведущий/ }))
   await waitFor(() => expect(writeText).toHaveBeenCalledWith('/resume lead-session'))
 })
 
@@ -112,8 +112,8 @@ test('поручение показывает открытый вопрос и �
     expect(await screen.findByText('Ответьте в Codex')).toBeTruthy()
     expect(screen.getByText('Какой цвет используем?')).toBeTruthy()
     expect(screen.getByText(dispatch.cwd)).toBeTruthy()
-    expect(screen.getByText('Вставьте команду в Codex, чтобы открыть чат исполнителя')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Скопировать /resume' }))
+    expect(screen.getByTitle('Скопировать /resume исполнителя и вставить в Codex')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /^Исполнитель/ }))
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('/resume session-local'))
   } finally {
     delete navigator.clipboard
@@ -284,7 +284,7 @@ test('на проверке отчёт и диалог сворачиваютс�
   const field = within(dialogue).getByRole('textbox', { name: 'Сообщение исполнителю' })
   expect(within(dialogue).getByText('Консультация · Только чтение')).toBeTruthy()
   expect(within(readyBlock).getByText(dispatch.cwd)).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
   const log = within(dialogue).getByRole('list', { name: 'Диалог с исполнителем' })
   expect(log.closest('.dispatcher-thread').classList.contains('bg-[#0b0b0b]')).toBe(true)
   expect(within(log).getByText('Агент').closest('li').classList.contains('bg-[#191919]')).toBe(true)
@@ -355,7 +355,7 @@ test.each([
   expect(within(readyBlock).getByText(instructions)).toBeTruthy()
   expect(readyBlock.textContent.split(instructions)).toHaveLength(2)
   expect(within(readyBlock).getByText(cwd)).toBeTruthy()
-  expect(within(readyBlock).getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(within(readyBlock).getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
   if (phase === 'confirmed') expect(within(readyBlock).getByText('Проверка подтверждена')).toBeTruthy()
 
   const toggle = within(readyBlock).getByRole('button', { name: 'Готово к проверке' })
@@ -397,7 +397,7 @@ test.each([
   fireEvent.click(toggle)
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
   expect(within(panel).queryByText(content)).toBeNull()
-  expect(within(panel).queryByRole('button', { name: 'Скопировать /resume' })).toBeNull()
+  expect(within(panel).queryByRole('button', { name: /^Исполнитель/ })).toBeNull()
   expect(toggleWork.getAttribute('aria-expanded')).toBe('true')
   expect(within(workPanel).getByText(workspace.detail)).toBeTruthy()
 
@@ -406,7 +406,7 @@ test.each([
   expect(within(workPanel).queryByText(workspace.detail)).toBeNull()
   fireEvent.click(toggle)
   expect(within(panel).getByText(content)).toBeTruthy()
-  expect(within(panel).getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(within(panel).getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
   expect(toggleWork.getAttribute('aria-expanded')).toBe('false')
 
   fireEvent.click(toggleWork)
@@ -494,7 +494,7 @@ test.each([
   open()
   await screen.findByText('обычный комментарий')
   expect(screen.queryByRole('region', { name: 'Фоновое поручение' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Скопировать /resume' })).toBeNull()
+  expect(screen.queryByRole('button', { name: /^Исполнитель/ })).toBeNull()
   expect(screen.queryAllByText(reason)).toHaveLength(pause ? 1 : 0)
 })
 
@@ -530,7 +530,7 @@ test('при сверке с Codex в карточке остаётся сохр
   open()
   await screen.findByText('Ожидание сверки с Codex')
   expect(screen.getByText(dispatch.question)).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
 })
 
 test('переключатель автономности оставляет сохранённый вопрос и переход к исполнителю', async () => {
@@ -546,7 +546,7 @@ test('переключатель автономности оставляет с�
   expect(question.closest('section')?.getAttribute('aria-label')).toBe('Открытый вопрос')
   rerender(modal(false))
   expect(screen.getByText(dispatch.question)).toBeTruthy()
-  expect(screen.getByRole('button', { name: 'Скопировать /resume' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
 })
 
 test('таблица задачи остаётся в общей обёртке горизонтальной прокрутки', async () => {
@@ -611,4 +611,18 @@ test.each([
   const option = screen.getByRole('button', { name: new RegExp(`^${size} — `) })
   expect(option.classList.contains(`text-${color}-300`)).toBe(true)
   expect(option.textContent).toMatch(new RegExp(`^${size} — .+`))
+})
+
+test('у каждой стороны видна своя среда, а команда /resume говорит, куда её вставить', async () => {
+  const dispatch = { state: 'waiting', harness: 'claude', lead_harness: 'codex', session_id: 'executor',
+                     source_session_id: 'lead', question: 'Какой цвет?',
+                     recovery: { reason: 'declined', owner: 'human', text: 'Остановка', next_step: 'Шаг' } }
+  vi.stubGlobal('fetch', vi.fn(async (url) => ({ ok: true, json: async () =>
+    String(url).includes('/dispatch/') ? { dispatch } : { id: 'TASK-042', meta: {}, body: '', dispatch } })))
+  render(<TaskModal taskId="TASK-042" autonomyEnabled onClose={() => {}} />)
+  expect(await screen.findByText('Ответьте в Claude Code')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Исполнитель · Claude Code' }).title)
+    .toBe('Скопировать /resume исполнителя и вставить в Claude Code')
+  expect(screen.getByRole('button', { name: 'Ведущий · Codex' }).title)
+    .toBe('Скопировать /resume ведущего и вставить в Codex')
 })

@@ -14,6 +14,7 @@ import { useListKeys } from '../listKeys'
 import { taskBody, taskCopyText } from '../taskText'
 import AssigneeField from './AssigneeField'
 import CopyButton from './CopyButton'
+import { HARNESS_NAMES, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
@@ -127,16 +128,16 @@ export function splitSections(body, sections) {
 // query — активный поиск: совпадения подсвечиваются прямо в тексте задачи.
 // onOpenTask — переход к другой задаче (номер блокера кликабелен),
 // onChanged — простой поменялся: доске нужно перечитать карточки
-const DISPATCH_LABELS = {
+const dispatchLabel = (state, agent) => ({
   queued: 'Поручение принято',
-  starting: 'Запускается Codex',
-  running: 'Codex выполняет поручение',
-  input: 'Codex ждёт ответа в терминале',
-  idle: 'Ход Codex завершён',
-  reconcile: 'Ожидание сверки с Codex',
+  starting: `Запускается ${agent}`,
+  running: `${agent} выполняет поручение`,
+  input: `${agent} ждёт ответа в терминале`,
+  idle: `Ход ${agent} завершён`,
+  reconcile: `Ожидание сверки с ${agent}`,
   ready: 'Готово к проверке',
   failed: 'Запуск остановлен',
-}
+}[state])
 
 function DispatchSection({ label, heading, status, colors, keepMounted = false, children }) {
   const [expanded, setExpanded] = useState(true)
@@ -177,7 +178,9 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       </DispatchSection>
     )
   }
-  const canResume = run.harness === 'codex' && run.session_id
+  const agent = harnessName(run.harness)
+  const canResume = run.harness in HARNESS_NAMES && run.session_id
+  const hasLead = run.source_session_id && run.source_session_id !== run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
   const recovery = run.recovery
@@ -194,12 +197,13 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
-  const heading = hasQuestion ? (canAnswer && !canReply ? 'Ответьте в Codex' : label)
+  const heading = hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
     : recovery?.reason === 'limit' ? 'Лимит исчерпан'
-    : recovery ? label : DISPATCH_LABELS[run.state] || label
+    : recovery ? label : dispatchLabel(run.state, agent) || label
   const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
+  const reason = run.detail || recovery?.text
   const dialogueLabel = 'Диалог с исполнителем'
   const details = (
     <>
@@ -216,20 +220,25 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
       <ProbeTimes run={run} />
-      {(run.detail || recovery?.text) && (
-        <p className="whitespace-pre-wrap break-words text-zinc-400">{run.detail || recovery?.text}</p>
+      {/* Причину, уже названную заголовком, не повторяем */}
+      {reason && reason.replace(/\.$/, '') !== heading && (
+        <p className="whitespace-pre-wrap break-words text-zinc-400">{reason}</p>
       )}
       {recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
-      {recovery?.owner === 'human' && run.source_session_id && (
-        <CopyButton text={`/resume ${run.source_session_id}`} title="Скопировать /resume ведущего"
-                    label="Скопировать /resume ведущего" className="border border-zinc-600" />
-      )}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
-      {canResume && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <CopyButton text={`/resume ${run.session_id}`} title="Скопировать /resume"
-                      label="Скопировать /resume" className="border border-zinc-600" />
-          <span className="text-xs text-zinc-400">Вставьте команду в Codex, чтобы открыть чат исполнителя</span>
+      {(canResume || hasLead) && (
+        <div role="group" aria-label="Скопировать /resume" className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
+          <span className="font-mono">/resume</span>
+          {hasLead && (
+            <CopyButton text={`/resume ${run.source_session_id}`} label={`Ведущий · ${harnessName(run.lead_harness)}`}
+                        title={`Скопировать /resume ведущего и вставить в ${harnessName(run.lead_harness)}`}
+                        className="border border-zinc-700" />
+          )}
+          {canResume && (
+            <CopyButton text={`/resume ${run.session_id}`} label={`Исполнитель · ${agent}`}
+                        title={`Скопировать /resume исполнителя и вставить в ${agent}`}
+                        className="border border-zinc-700" />
+          )}
         </div>
       )}
     </>
@@ -238,7 +247,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   return (
     <>
       {isReady && (
-        <DispatchSection key="review" label={DISPATCH_LABELS.ready} heading={DISPATCH_LABELS.ready}
+        <DispatchSection key="review" label={dispatchLabel('ready')} heading={dispatchLabel('ready')}
                          colors="border-emerald-400/50 bg-emerald-500/10 text-emerald-200">
           {details}
         </DispatchSection>
@@ -246,7 +255,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {(!isReady || hasDialogue) && (
         <DispatchSection key="dialogue" label={isReady ? dialogueLabel : label}
                          heading={isReady ? dialogueLabel : heading} colors={colors} keepMounted={hasDialogue}
-                         status={hasQuestion && !canAnswer ? DISPATCH_LABELS[run.state] : null}>
+                         status={hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
           {hasDialogue
             ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
             : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
@@ -283,6 +292,7 @@ const WORKSPACE_LABELS = {
 
 function WorkspaceStatus({ workspace, showSession }) {
   const { phase, detail, cwd, session_id: session } = workspace
+  const agent = harnessName(workspace.harness)
   return (
     <DispatchSection label="Рабочая копия задачи" heading={WORKSPACE_LABELS[phase] || 'Рабочая копия задачи'}
                      colors="border-zinc-700">
@@ -295,8 +305,8 @@ function WorkspaceStatus({ workspace, showSession }) {
           <CopyButton text={`/resume ${session}`} title="Скопировать /resume"
                       label="Скопировать /resume" className="border border-zinc-600" />
           <span className="text-xs text-zinc-400">
-            Чтобы открыть историю, вставьте команду в Codex, запущенный из основной папки проекта.
-            Если Codex спросит, выберите текущую папку.
+            Чтобы открыть историю, вставьте команду в {agent}, запущенный из основной папки проекта.
+            Если {agent} спросит, выберите текущую папку.
           </span>
         </div>
       )}
