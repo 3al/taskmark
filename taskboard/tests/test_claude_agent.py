@@ -80,6 +80,12 @@ class ClaudeAgentTest(unittest.TestCase):
         self.assertEqual(process.wait(10), code)
         return process.stderr.read().decode("utf-8")
 
+    def test_suite_ignores_the_turn_of_its_own_session(self):
+        code = "import os, tests; print(os.environ.get('TASKMARK_AGENT_TURN'))"
+        done = subprocess.run([sys.executable, "-c", code], cwd=FAKE.parents[1], capture_output=True,
+                              text=True, env={**os.environ, "TASKMARK_AGENT_TURN": "ход-исполнителя"})
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "None"), done.stderr)
+
     def test_messages_continue_one_session_in_one_folder(self):
         first, sent = self.send('Начни "работу" → сейчас\nвторая строка')
         self.assertEqual(sent.outcome, "accepted")
