@@ -3628,6 +3628,8 @@ def _dispatch_caller() -> dict:
     if address:
         harness, _, session = address.partition(":")
         return {"harness": harness, "session_id": session, "executor": True}
+    if os.environ.get("CLAUDECODE") and os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return {"harness": "claude", "session_id": os.environ["CLAUDE_CODE_SESSION_ID"], "executor": False}
     for harness, name in _SESSION_VARIABLES:
         if os.environ.get(name):
             return {"harness": harness, "session_id": os.environ[name], "executor": False}
@@ -3638,11 +3640,12 @@ def _dispatch_session() -> str:
     return _dispatch_caller()["session_id"]
 
 
-_UNSUPPORTED_START_HARNESSES = {"claude": "Claude Code", "opencode": "OpenCode"}
+_UNSUPPORTED_START_HARNESSES = {"opencode": "OpenCode"}
+_LEAD_HARNESSES = {"codex", "claude"}
 
 
 def _start_harness(requested: str | None) -> str:
-    if requested in _UNSUPPORTED_START_HARNESSES:
+    if requested in {"claude", "opencode"}:
         return requested
     if os.environ.get("TASKMARK_EXECUTOR"):
         return _dispatch_caller()["harness"]
@@ -3659,7 +3662,7 @@ def _start_route(tasks_dir: Path, task_id: str | None = None,
     if _stored_project_config(tasks_dir).get("autonomy_enabled") is not True:
         return {"route": "local", "harness": harness,
                 "guidance": "Начните работу в текущем чате по обычным правилам проекта."}
-    if harness == "codex":
+    if harness in _LEAD_HARNESSES:
         task = task_id or "TASK-NNN"
         return {
             "route": "dispatcher", "harness": harness,
@@ -3670,7 +3673,7 @@ def _start_route(tasks_dir: Path, task_id: str | None = None,
     return {
         "route": "blocked", "harness": harness,
         "guidance": f"Автономный запуск из {name} пока недоступен. "
-                    "Откройте Codex или выключите автономный режим и повторите поручение.",
+                    "Откройте Codex или Claude Code либо выключите автономный режим и повторите поручение.",
     }
 
 
@@ -3803,7 +3806,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         })
     if argv[:1] == ["queue"]:
         return _dispatch_queue(argv[1:])
-    parser = argparse.ArgumentParser(description="Поручение одной задачи локальному Codex")
+    parser = argparse.ArgumentParser(description="Поручение одной задачи локальному исполнителю")
     parser.add_argument("operation", choices=("start", "status", "question", "resolve", "reply", "checked",
                                               "accept", "reconciled", "recheck", "prepare",
                                               "integrate", "delivered", "confirm", "cleanup", "gate",
@@ -3835,7 +3838,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
             print(f"[ERROR] {route['guidance']}", file=sys.stderr)
             return 1
         standalone = route["route"] == "local"
-        if standalone and route["harness"] != "codex":
+        if standalone and route["harness"] not in _LEAD_HARNESSES:
             print(json.dumps({"route": "local"}))
             return 0
     if args.operation == "inbox":
@@ -3855,7 +3858,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
 
 
 def _dispatch_queue(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Ограниченный проход Codex по живой очереди")
+    parser = argparse.ArgumentParser(description="Ограниченный проход по живой очереди")
     parser.add_argument("operation", choices=("start", "status", "approve", "pause", "resume", "stop", "finish"))
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
@@ -3876,7 +3879,7 @@ def _dispatch_queue(argv: list[str]) -> int:
     tasks_dir = payload.pop("tasks_dir").resolve()
     caller = _dispatch_caller()
     if not caller["session_id"]:
-        parser.error("откройте ведущий чат Codex в папке проекта")
+        parser.error("откройте ведущий чат в папке проекта")
     payload.update(caller)
     return _dispatch_http(tasks_dir, "queue/control", payload)
 
@@ -3898,7 +3901,7 @@ def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
         if standalone and exc.code == 404:
             print(json.dumps({"route": "local"}))
             return 0
-        print(f"[ERROR] Диспетчер Codex: {exc.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        print(f"[ERROR] Диспетчер: {exc.read().decode('utf-8', errors='replace')}", file=sys.stderr)
         return 1
     except (OSError, URLError):
         if standalone:

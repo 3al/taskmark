@@ -1106,7 +1106,7 @@ class DispatchTest(unittest.TestCase):
         worktrees = self.git("worktree", "list", "--porcelain", cwd=root)
         self.assertIsNone(self.state())
 
-        for harness, name in (("claude", "Claude Code"), ("opencode", "OpenCode")):
+        for harness, name in (("opencode", "OpenCode"),):
             for options in ((), ("--local",)):
                 with self.subTest(harness=harness, options=options):
                     stderr = StringIO()
@@ -1116,7 +1116,7 @@ class DispatchTest(unittest.TestCase):
                     self.assertEqual(output, "")
                     self.assertIn(name, stderr.getvalue())
                     self.assertIn("Откройте Codex", stderr.getvalue())
-                    self.assertIn("выключите автономный режим и повторите поручение", stderr.getvalue())
+                    self.assertIn("Claude Code либо выключите автономный режим и повторите поручение", stderr.getvalue())
                     self.assertEqual(
                         (card.read_bytes(), board.read_bytes(), self.git("status", "--porcelain", cwd=root)),
                         before,
@@ -1150,7 +1150,6 @@ class DispatchTest(unittest.TestCase):
         worktrees = self.git("worktree", "list", "--porcelain", cwd=root)
         before = (card.read_bytes(), board.read_bytes())
         environments = (
-            ({"CLAUDECODE": "1"}, "Claude Code"),
             ({"OPENCODE_SESSION_ID": "ses-42"}, "OpenCode"),
             ({}, "этой среды"),
         )
@@ -1192,8 +1191,8 @@ class DispatchTest(unittest.TestCase):
         stderr = StringIO()
         with redirect_stderr(stderr):
             self.run_script("TASK-042", "testing", "--via", "start-task",
-                            environment={"CLAUDECODE": "1"}, expected_exit=1)
-        self.assertIn("Claude Code", stderr.getvalue())
+                            environment={"OPENCODE_SESSION_ID": "ses-42"}, expected_exit=1)
+        self.assertIn("OpenCode", stderr.getvalue())
         self.assertEqual(self.task_status("TASK-042"), "todo")
 
     def test_direct_command_preserves_manual_returns_and_disabled_mode(self):
@@ -1302,7 +1301,7 @@ class DispatchTest(unittest.TestCase):
                 ]))
                 rules_text = (root / rules).read_text(encoding="utf-8")
                 self.assertNotIn("dispatch queue", rules_text)
-                if harness != "codex":
+                if harness == "opencode":
                     self.assertIn(f"dispatch start TASK-NNN --harness {harness}", rules_text)
                 self.assertNotIn("выделенной рабочей копии", rules_text)
                 self.assertIn("Состояние обычной задачи", rules_text)
@@ -1331,7 +1330,7 @@ class DispatchTest(unittest.TestCase):
         root = self.tasks.parent
         rules = ("AGENTS.md", "CLAUDE.md")
         skills = tuple(f"{prefix}{skill}" for prefix in ("", "codex/") for skill in DISPATCH_SKILLS)
-        expected = {("rules", "AGENTS.md")} | {("skills", name) for name in skills}
+        expected = {("rules", name) for name in rules} | {("skills", name) for name in skills}
 
         def banner():
             return {(item["part"], item["name"]) for item in api.api_agentic_stale()["items"]
@@ -1345,8 +1344,7 @@ class DispatchTest(unittest.TestCase):
 
         self.assertEqual(banner(), set())
         initial = task_instructions()
-        self.assertTrue(all("<!-- autonomy -->" in text for text in (initial[0], *initial[2:])))
-        self.assertNotIn("<!-- autonomy -->", initial[1])
+        self.assertTrue(all("<!-- autonomy -->" in text for text in initial))
         self.assertFalse(any("<!-- release -->" in text for text in initial))
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
@@ -1360,8 +1358,7 @@ class DispatchTest(unittest.TestCase):
                 for part, name in sorted(expected):
                     api.api_agentic_resolve(api.ResolveIn(part=part, name=name, action="template"))
                 updated = task_instructions()
-                self.assertEqual(updated[1], initial[1])
-                for text in (updated[0], *updated[2:]):
+                for text in updated:
                     self.assertEqual("<!-- autonomy -->" in text, enabled)
                 self.assertEqual(banner(), set())
         self.assertEqual(task_instructions(), initial)
@@ -2229,12 +2226,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
     def test_control_is_not_transferred_to_unsupported_harness(self):
         self.launch()
-        claude = {"CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "claude-chat"}
-        with self.assertRaisesRegex(HTTPException, "Claude Code"):
-            self.run_script("dispatch", "transfer", environment=claude)
-        with self.assertRaisesRegex(HTTPException, "Claude Code"):
+        opencode = {"CODEX_THREAD_ID": "", "OPENCODE_SESSION_ID": "ses-42"}
+        with self.assertRaisesRegex(HTTPException, "OpenCode"):
+            self.run_script("dispatch", "transfer", environment=opencode)
+        with self.assertRaisesRegex(HTTPException, "OpenCode"):
             self.run_script("dispatch", "queue", "start", "Взять", "--mode", "once", "--all",
-                            "--request-id", "one", environment=claude)
+                            "--request-id", "one", environment=opencode)
         self.assertEqual(self.state()["source_session_id"], "sender")
 
     def launch_through(self, body, command=""):

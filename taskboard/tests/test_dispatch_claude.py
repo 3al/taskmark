@@ -1,15 +1,20 @@
 """Поручение исполнителю Claude Code через API. Подставной только сам CLI."""
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import os
 from pathlib import Path
+import shutil
 import sys
+from threading import Thread
 import time
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi import HTTPException
 
-from backend import app as api, dispatch
+from backend import app as api, config, dispatch
 from backend.agents import claude as claude_agent
 from backend.agents.claude import Claude
 from backend.agents.claude_executor import ClaudeExecutor
@@ -210,12 +215,223 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.run_script("dispatch", "start", "TASK-042", "Возьми", "--executor", "claude")
         self.assertEqual((self.state()["harness"], self.state()["lead_harness"]), ("claude", "codex"))
 
-    def test_claude_code_does_not_lead_yet(self):
+    def lead(self):
+        """Открытый чат Claude Code посреди хода, хуки в нём ещё молчали."""
+        self.root = self.data / "agents" / "claude"
+        os.environ["TASKMARK_AGENTS_DIR"] = str(self.root)
+        self.restart()
+        self.chat = str(uuid4())
+        self.address = type("Address", (), {"session": self.chat})
+        (self.fake / f"{self.chat}.json").write_text("[]", encoding="utf-8")
         self.enable()
-        with self.assertRaises(HTTPException):
-            self.request_run(harness="claude")
-        with self.assertRaisesRegex(HTTPException, "Ведущий чат в Claude Code"):
-            self.start_queue(all_tasks=True, harness="claude")
+        return self.chat
+
+    def script(self, *args):
+        return json.loads(self.run_script("dispatch", *args, environment={
+            "CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": self.chat}))
+
+    def lead_turns(self):
+        return json.loads((self.fake / f"{self.chat}.json").read_text("utf-8"))
+
+    def delivery(self):
+        with dispatch.store.connection() as db:
+            return [tuple(row) for row in db.execute("""
+                SELECT event.kind, delivery.state FROM dispatch_lead_delivery delivery
+                JOIN dispatch_events event ON event.id = delivery.event_id ORDER BY event.id""")]
+
+    def show(self, waiter, prompt_id):
+        """Среда будит чат текстом ожидания, чат отвечает."""
+        self.assertEqual(waiter.wait(15), 2)
+        text = waiter.stderr.read().decode("utf-8")
+        self.hook("event", "UserPromptSubmit", prompt=text, prompt_id=prompt_id)
+        self.hook("event", "Stop", prompt_id=prompt_id, last_assistant_message="Сообщил")
+        return text
+
+    def test_claude_code_chat_assigns_task_and_becomes_lead(self):
+        chat = self.lead()
+        self.assertEqual(self.script("start", "TASK-042", "Возьми TASK-042")["route"], "dispatcher")
+        run = self.until(lambda run: run["state"] == "idle")
+        self.assertEqual((run["harness"], run["lead_harness"], run["source_session_id"]), ("claude", "claude", chat))
+        self.assertNotEqual(run["session_id"], chat)
+        self.assertEqual(self.lead_turns(), [])
+        route = json.loads(self.run_script("--list", environment={
+            "CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": chat}))["start_route"]
+        self.assertEqual((route["route"], route["harness"]), ("dispatcher", "claude"))
+
+    def test_claude_code_chat_names_codex_executor(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми", "--executor", "codex")
+        self.worker.tick()
+        self.assertEqual((self.state()["harness"], self.state()["lead_harness"]), ("codex", "claude"))
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_claude_code_chat_takes_task_itself(self):
+        chat = self.lead()
+        result = self.script("start", "TASK-042", "Возьми", "--local")
+        self.assertEqual(result["route"], "local")
+        self.assertTrue(Path(result["cwd"]).is_dir())
+        self.assertEqual(self.until(lambda run: run["turn_id"])["state"], "running")
+        self.assertEqual(self.state()["session_id"], chat)
+        self.assertEqual(self.lead_turns(), [])
+
+    def test_events_wake_open_chat_once_each(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.request_run("blocked", "Нет доступа", session, request_id="b1")
+        self.ask(session)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual({state for _, state in self.delivery()}, {"queued"}, "занятый чат ждёт конца хода")
+        self.hook("event", "Stop", prompt_id="p0", last_assistant_message="Поручил")
+        self.worker.tick()
+        shown = [self.show(self.hook("wait", "Stop", background=True), f"p{number}") for number in (1, 2)]
+        self.assertEqual([("Нет доступа" in text, "Какой цвет?" in text) for text in shown],
+                         [(True, False), (False, True)])
+        self.assertIn("не слова пользователя", shown[0])
+        self.until(lambda run: {state for _, state in self.delivery()} == {"seen"})
+        waiter = self.hook("wait", "Stop", background=True)
+        for _ in range(3):
+            self.worker.tick()
+        time.sleep(.6)
+        self.assertIsNone(waiter.poll())
+        self.assertEqual(self.lead_turns(), [])
+
+    def serve(self):
+        """Доска для скрипта, который хук запускает отдельным процессом."""
+        test = self
+
+        class Board(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                reply = json.dumps(api.api_dispatch_request(
+                    self.path.rsplit("/", 1)[-1], api.DispatchIn(**body), test.request)).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Board)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        config.save_project_config(self.tasks, {"port": server.server_port})
+        hooks = self.tasks.parent / ".claude/hooks"
+        shutil.copytree(test_claude_agent.HOOK.parent, hooks, ignore=shutil.ignore_patterns("__pycache__"))
+        hook = patch.object(test_claude_agent, "HOOK", hooks / test_claude_agent.HOOK.name)
+        hook.start()
+        self.addCleanup(hook.stop)
+
+    def test_events_of_closed_chat_are_shown_when_it_opens(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        self.hook("event", "Stop", prompt_id="p0", last_assistant_message="Поручил")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.request_run("blocked", "Нет доступа", session, request_id="b1")
+        self.worker.tick()  # Событие выдано чату, но показать его он не успел.
+        self.assertEqual(self.delivery()[-1][1], "verifying")
+        self.hook("event", "SessionEnd", reason="other")
+        self.ask(session)
+        self.until(lambda run: {state for _, state in self.delivery()} == {"inbox"})
+        self.assertEqual(self.lead_turns(), [])
+        self.serve()
+        self.hook("event", "SessionStart", source="resume")
+        waiter = self.hook("wait", "SessionStart", background=True)
+        text = self.show(waiter, "p1")
+        self.assertIn("Нет доступа", text)
+        self.assertIn("Какой цвет?", text)
+        event = self.script("inbox")["events"][0]
+        self.script("seen", "TASK-042", "--event-id", str(event["id"]))
+        process = self.hook("event", "UserPromptSubmit", background=True, prompt="Есть новости?", prompt_id="p2")
+        self.assertEqual(process.wait(15), 0)
+        context = json.loads(process.stdout.read())["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("Нет доступа", context)
+        self.assertIn("Какой цвет?", context)
+
+    def test_interrupted_showing_returns_event_to_inbox(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        self.hook("event", "Stop", prompt_id="p0")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.ask(session)
+        self.worker.tick()
+        waiter = self.hook("wait", "Stop", background=True)
+        self.assertEqual(waiter.wait(15), 2)
+        self.hook("event", "UserPromptSubmit", prompt=waiter.stderr.read().decode("utf-8"), prompt_id="p1")
+        self.hook("event", "UserPromptSubmit", prompt="стоп", prompt_id="p2")
+        self.hook("event", "Stop", prompt_id="p2")
+        self.until(lambda run: self.delivery()[-1][1] == "inbox")
+
+    def test_lead_answers_returns_and_accepts(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        self.hook("event", "Stop", prompt_id="p0")
+        run = self.until(lambda run: run["state"] == "idle")
+        session, target = run["session_id"], self.ask(run["session_id"])
+        self.script("reply", "TASK-042", "Берём синий", "--run-id", str(target["run_id"]),
+                    "--executor-session-id", session, "--question-id", target["question_id"],
+                    "--question-version", str(target["question_version"]), "--request-id", "a1")
+        executor = type("Address", (), {"session": session})
+        self.address, chat = executor, self.address
+        self.home = self.fake
+        self.until(lambda run: len(self.transcript()) == 2)
+        append_note(self.task("TASK-042", "development"), "Берём синий", "человек")
+        self.request_run("resolve", "Берём синий", session, question_id=target["question_id"],
+                         question_version=target["question_version"])
+        (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.deliver(session)
+        self.script("return", "TASK-042", "Исправь отступ", "--request-id", "r1")
+        self.until(lambda run: len(self.transcript()) == 3)
+        self.assertIn("Исправь отступ", self.transcript()[2]["text"])
+        self.task("TASK-042", "development")
+        self.deliver(session)
+        with self.assertRaises(HTTPException) as error:
+            self.request_run("confirm", "Проверил", "чужой", harness="claude")
+        self.assertEqual(error.exception.status_code, 403)
+        self.script("confirm", "TASK-042", "Проверил")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+
+    def deliver(self, session):
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""),
+                                ("delivered", "Доска запущена")):
+            self.request_run(operation, text, session)
+        self.task("TASK-042", "testing")
+        self.until(lambda run: run["state"] == "ready")
+
+    def test_queue_from_claude_code_recovers_with_closed_chat(self):
+        self.lead()
+        self.queue_board("TASK-042", "TASK-041")
+        queue = self.script("queue", "start", "Разбери очередь", "--mode", "automatic", "--all",
+                            "--request-id", "q1")["queue"]
+        self.hook("event", "SessionEnd", reason="other")
+        run = self.until(lambda run: run["recovery"])
+        self.assertEqual((run["harness"], run["lead_harness"]), ("claude", "claude"))
+        self.assertIn("без сдачи", run["recovery"]["text"])
+        end = time.monotonic() + 15
+        while not self.lead_turns() and time.monotonic() < end:
+            self.worker.tick()
+            time.sleep(.05)
+        turn, = self.lead_turns()
+        self.assertIn("Разбери остановку как ведущий", turn["text"])
+        self.assertNotIn("TASKMARK_EXECUTOR", turn["env"])
+        self.until(lambda run: ("recovery_unfinished", "seen") in self.delivery())
+        self.assertEqual(len(self.lead_turns()), 1)
+        paused = self.script("queue", "pause", "--queue-id", str(queue["id"]), "--request-id", "q2")["queue"]
+        self.assertEqual(paused["state"], "paused")
+        self.assertIsNone(dispatch.store.find(self.tasks, "TASK-041"))
+
+    def test_deployed_settings_wake_chat_only_when_it_is_free(self):
+        api.api_scaffold(api.ScaffoldIn(harnesses={"claude": True}))
+        path = self.tasks.parent / ".claude/settings.json"
+        hooks = json.loads(path.read_text("utf-8"))["hooks"]
+        waiting = {event for event, entries in hooks.items() for entry in entries for hook in entry["hooks"]
+                   if hook.get("asyncRewake") and hook["command"].endswith("dispatch-chat.py\" wait")}
+        self.assertEqual(waiting, {"SessionStart", "Stop"})
+        before = path.read_bytes()
+        api.api_scaffold(api.ScaffoldIn(harnesses={"claude": True}))
+        self.assertEqual(path.read_bytes(), before)
 
 
 del Base  # Иначе раннер ещё раз соберёт отсюда все тесты диспетчера.
