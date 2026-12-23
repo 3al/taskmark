@@ -98,7 +98,7 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertTrue(dispatch.store.join_integration(work, {"id": other}))
         answer = self.request_run("prepare", source=session)
         self.assertEqual(answer["workspace"]["integration"],
-                         {"state": "waiting", "position": 1, "holder": "TASK-041"})
+                         {"state": "waiting", "position": 1, "holder": "TASK-041", "branch": "dev"})
         self.until(lambda run: run["state"] == "idle")
         self.assertEqual(len(self.transcript()), 1)
 

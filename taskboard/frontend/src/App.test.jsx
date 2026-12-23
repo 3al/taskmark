@@ -960,7 +960,7 @@ test('на открытой доске метка поручения сменя�
   expect(boardArea().getByText('Готово к проверке')).toBeTruthy()
 })
 
-test('превью показывает, кто вносит правки и кто ждёт интеграции', async () => {
+test('превью показывает, у кого идёт интеграция и кто её ждёт', async () => {
   mockNetwork({
     active: project,
     boardResponse: jsonResponse({
@@ -973,22 +973,24 @@ test('превью показывает, кто вносит правки и к�
     }),
   })
   await act(async () => { render(<App />) })
-  const labels = /^(Есть вопрос|Агент работает|Вносит правки|Ждёт интеграции)$/
+  const labels = /^(Есть вопрос|Агент работает|Идёт интеграция|Ждёт интеграции)$/
   expect(boardArea().getAllByText(labels).map(mark => mark.textContent.trim().replace(/^\?/, '')))
-    .toEqual(['Вносит правки', 'Ждёт интеграции', 'Есть вопрос'])
+    .toEqual(['Идёт интеграция', 'Ждёт интеграции', 'Есть вопрос'])
 })
 
-test('панель диспетчера называет место в очереди и задачу, которая вносит правки', async () => {
+test('панель диспетчера называет место в очереди и объясняет, что происходит при интеграции', async () => {
   const { dashboard } = mockDispatcher()
   const [first, second] = dashboard.projects[0].runs
   Object.assign(first, { question: null, dialogue: [], state: 'idle', display_state: 'idle',
                          integration: { state: 'waiting', position: 1, holder: 'TASK-009' } })
   Object.assign(second, { state: 'running', display_state: 'running',
-                          integration: { state: 'active', position: 0, holder: 'TASK-009' } })
+                          integration: { state: 'active', position: 0, holder: 'TASK-009', branch: 'release/next' } })
   const panel = await openDispatcher()
   expect(panel.getAllByText('Ждёт интеграции').length).toBeGreaterThan(0)
-  expect(panel.getAllByText('Вносит правки').length).toBeGreaterThan(0)
-  expect(panel.getByText('Место в очереди на интеграцию: 1. Сейчас правки вносит TASK-009.')).toBeTruthy()
+  expect(panel.getAllByText('Идёт интеграция').length).toBeGreaterThan(0)
+  expect(panel.getByText('Место в очереди на интеграцию: 1. Сейчас идёт интеграция TASK-009.')).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
+  expect(panel.getByText('Идёт интеграция: объединяет правки с release/next и проверяет.')).toBeTruthy()
 })
 
 test('метка остановки поручения исчезает независимо от меток задачи', async () => {
