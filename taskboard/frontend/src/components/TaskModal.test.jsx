@@ -435,6 +435,22 @@ test('карточка показывает рабочую папку и авт�
   expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
 })
 
+test.each([
+  ['idle', { state: 'waiting', position: 2, holder: 'TASK-041' }, 'Ждёт интеграции',
+    'Место в очереди на интеграцию: 2. Сейчас правки вносит TASK-041.'],
+  ['running', { state: 'active', position: 0, holder: 'TASK-042' }, 'Codex выполняет поручение',
+    'Вносит правки в интеграционную ветку.'],
+])('карточка показывает место в очереди на интеграцию (%s)', async (state, integration, heading, text) => {
+  const dispatch = { state, integration, harness: 'codex', session_id: 'session-local' }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  const panel = await screen.findByRole('region', { name: 'Фоновое поручение' })
+  expect(within(panel).getByRole('button', { name: heading })).toBeTruthy()
+  expect(within(panel).getByText(text)).toBeTruthy()
+})
+
 test('при остановке интеграции карточка показывает причину исполнителю', async () => {
   const workspace = { phase: 'publishing', cwd: 'D:\\work\\project\\task-folder',
                       detail: 'В основной папке есть незакоммиченные правки.' }

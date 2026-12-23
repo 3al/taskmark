@@ -84,6 +84,32 @@ class ClaudeDispatchTest(unittest.TestCase):
         run = self.request_run("question", "Какой цвет?", session, request_id=request_id)["dispatch"]
         return {key: run[key] for key in ("run_id", "session_id", "question_id", "question_version")}
 
+    def test_waiting_executor_continues_its_session_when_the_place_is_free(self):
+        session = self.launch()
+        self.until(lambda run: run["state"] == "idle")
+        self.task("TASK-042", "development")
+        work = dispatch.store.workspace(self.tasks, "TASK-042")
+        # Одновременный запуск диспетчер пока не выдаёт, соседняя сдача записана напрямую.
+        with dispatch.store.connection() as db:
+            other = db.execute("""
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, request, state, session_id)
+                VALUES (?, 'TASK-041', 'other', 'another', '', 'running', 'other')
+            """, (str(self.tasks),)).lastrowid
+        self.assertTrue(dispatch.store.join_integration(work, {"id": other}))
+        answer = self.request_run("prepare", source=session)
+        self.assertEqual(answer["workspace"]["integration"],
+                         {"state": "waiting", "position": 1, "holder": "TASK-041"})
+        self.until(lambda run: run["state"] == "idle")
+        self.assertEqual(len(self.transcript()), 1)
+
+        dispatch.store.finish_integration({"id": other})
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "running")
+        self.restart()
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(len(self.transcript()), 2)
+        self.assertIn("Подошла очередь на интеграцию", self.transcript()[1]["text"])
+
     def test_assignment_goes_from_launch_to_return_in_one_session(self):
         session = self.launch()
         run = self.until(lambda run: run["state"] == "idle")

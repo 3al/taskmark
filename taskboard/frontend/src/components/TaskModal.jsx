@@ -20,6 +20,7 @@ import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
 import ReasonPrompt from './ReasonPrompt'
 import TaskPicker from './TaskPicker'
+import { INTEGRATION_LABELS, integrationText } from '../integration'
 
 // Типографика заголовка — одна и та же в просмотре и в правке: любой разнобой
 // в размере, начертании или межстрочном интервале превращается в скачок высоты
@@ -203,7 +204,9 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   const heading = hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
     : recovery?.reason === 'limit' ? 'Лимит исчерпан'
-    : recovery ? label : dispatchLabel(run.state, agent) || label
+    : recovery ? label
+    : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
+    : dispatchLabel(run.state, agent) || label
   const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
     : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
   const reason = run.detail || recovery?.text
@@ -223,6 +226,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
       <ProbeTimes run={run} />
+      {run.integration && <p className="text-zinc-200">{integrationText(run.integration)}</p>}
       {/* Причину, уже названную заголовком, не повторяем */}
       {reason && reason.replace(/\.$/, '') !== heading && (
         <p className="whitespace-pre-wrap break-words text-zinc-400">{reason}</p>
