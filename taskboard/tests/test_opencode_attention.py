@@ -26,7 +26,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -42,10 +41,6 @@ PLUGIN = (Path(__file__).resolve().parent.parent / "templates" / "agentic"
 
 OPENCODE_ONLY = {"claude": False, "opencode": True, "codex": False}
 CLAUDE_ONLY = {"claude": True, "opencode": False, "codex": False}
-
-# Как долго ждём отсоединённый процесс уведомления: плагин его не ждёт, и
-# заглушка пишет файл уже после выхода node
-WAIT = 15
 
 
 class _Project(unittest.TestCase):
@@ -121,7 +116,7 @@ class OpencodeAttentionSourceTest(unittest.TestCase):
 class OpencodeAttentionBehaviourTest(_Project):
     """Плагин зовёт скрипт проекта и молчит на всё остальное."""
 
-    def fake_notify(self) -> Path:
+    def fake_notify(self, tail: str = "") -> Path:
         self.tasks.mkdir(parents=True, exist_ok=True)
         (self.tasks / "notify.py").write_text(
             "import json, os, sys\n"
@@ -129,7 +124,7 @@ class OpencodeAttentionBehaviourTest(_Project):
             "Path(__file__).with_name('called.json').write_text(json.dumps({\n"
             "    'args': sys.argv[1:],\n"
             "    'session': os.environ.get('OPENCODE_SESSION_ID', ''),\n"
-            "}, ensure_ascii=False), encoding='utf-8')\n",
+            "}, ensure_ascii=False), encoding='utf-8')\n" + tail,
             encoding="utf-8")
         return self.tasks / "called.json"
 
@@ -137,26 +132,31 @@ class OpencodeAttentionBehaviourTest(_Project):
         """Загрузить V2-плагин и отдать ему одно событие через подписку."""
         return run_v2_plugin(self.root, PLUGIN, [event])
 
-    def wait_call(self, called: Path) -> dict:
+    def read_call(self, called: Path) -> dict:
         """Чем позвали скрипт: аргументы и метка сессии в его окружении."""
-        deadline = time.monotonic() + WAIT
-        while time.monotonic() < deadline:
-            if called.is_file():
-                try:
-                    return json.loads(called.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
-                    pass
-            time.sleep(0.1)
-        self.fail("уведомление не отправлено")
+        self.assertTrue(called.is_file(), "уведомление не отправлено")
+        return json.loads(called.read_text(encoding="utf-8"))
 
-    def wait_args(self, called: Path) -> list:
-        return self.wait_call(called)["args"]
+    def read_args(self, called: Path) -> list:
+        return self.read_call(called)["args"]
 
     def args_for(self, event: dict) -> list:
         called = self.fake_notify()
         done = self.fire(event)
         self.assertEqual(0, done.returncode, done.stderr)
-        return self.wait_args(called)
+        return self.read_args(called)
+
+    def test_run_waits_for_background_process(self) -> None:
+        """Иначе уборка папки застаёт её занятой ещё живым процессом."""
+        self.fake_notify(
+            "import time\n"
+            "time.sleep(1)\n"
+            "Path(__file__).with_name('finished').touch()\n")
+
+        done = self.fire(self.question())
+
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertTrue((self.tasks / "finished").exists())
 
     def question(self, text: str = "какой вариант берём?") -> dict:
         return {"type": "question.asked", "properties": {
@@ -172,7 +172,6 @@ class OpencodeAttentionBehaviourTest(_Project):
         called = self.fake_notify()
         done = self.fire(event)
         self.assertEqual(0, done.returncode, done.stderr)
-        time.sleep(2)
         self.assertFalse(called.exists(), "звать было не за чем")
 
     def assert_dismisses(self, event: dict, scope: str = "env") -> None:
@@ -180,7 +179,6 @@ class OpencodeAttentionBehaviourTest(_Project):
         called = self.fake_notify()
         done = self.fire(event)
         self.assertEqual(0, done.returncode, done.stderr)
-        time.sleep(2)
         self.assertTrue(called.exists(), "отзыв не ушёл")
         call = json.loads(called.read_text(encoding="utf-8"))
         self.assertEqual(["--dismiss", scope], call["args"])
@@ -212,7 +210,7 @@ return event.env
         called = self.fake_notify()
         self.fire(self.question())
 
-        self.assertEqual("ses_1", self.wait_call(called)["session"])
+        self.assertEqual("ses_1", self.read_call(called)["session"])
 
     def test_notification_uses_the_session_model_name(self) -> None:
         called = self.fake_notify()
@@ -223,7 +221,7 @@ return event.env
         done = run_v2_plugin(self.root, PLUGIN, [selected, self.question()])
 
         self.assertEqual(0, done.returncode, done.stderr)
-        args = self.wait_args(called)
+        args = self.read_args(called)
         self.assertEqual("Kimi K3.1 Pro", args[args.index("--agent") + 1])
 
     def test_existing_session_model_is_resolved(self) -> None:
@@ -234,7 +232,7 @@ return event.env
             session_info={"model": {"providerID": "kimi-code", "id": "k3.1-pro"}})
 
         self.assertEqual(0, done.returncode, done.stderr)
-        args = self.wait_args(called)
+        args = self.read_args(called)
         self.assertEqual("Kimi K3.1 Pro", args[args.index("--agent") + 1])
 
     def test_question_calls_for_an_answer(self) -> None:
@@ -324,7 +322,6 @@ return event.env
             self.root, PLUGIN, [reply, question, reply], delay=900)
 
         self.assertEqual(0, done.returncode, done.stderr)
-        time.sleep(1)
         # Последним звали показ вопроса: повторное обновление реплики молчит
         self.assertNotIn("--dismiss",
                          json.loads(called.read_text(encoding="utf-8"))["args"])
@@ -362,7 +359,6 @@ return event.env
 
         done = self.fire(self.question())
         self.assertEqual(0, done.returncode, done.stderr)
-        time.sleep(2)
         self.assertFalse((foreign / "called.json").exists())
 
 

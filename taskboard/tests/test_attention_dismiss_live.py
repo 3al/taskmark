@@ -27,6 +27,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tests.background import hook_command, wait_background  # noqa: E402
+
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 NOTIFY = TEMPLATES / "tasks" / "notify.py"
 CODEX_HOOK = TEMPLATES / "agentic" / ".codex" / "hooks" / "permission-notify.py"
@@ -105,6 +109,8 @@ class _Live(unittest.TestCase):
         self.home.mkdir()
         self.temp = base / "tmp"
         self.temp.mkdir()
+        self.background = base / "background.log"
+        self.addCleanup(wait_background, self.background)
 
     def env(self, **sessions: str) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in SESSION_VARS}
@@ -127,7 +133,7 @@ class _Live(unittest.TestCase):
         """Среда зовёт свой хук с событием."""
         body = {"hook_event_name": event, "cwd": str(self.root), **payload}
         done = subprocess.run(
-            [sys.executable, str(self.HOOK)], input=json.dumps(body),
+            hook_command(self.HOOK, self.background), input=json.dumps(body),
             capture_output=True, text=True, encoding="utf-8", timeout=15,
             env=self.env(**(sessions or {})))
         self.assertEqual(0, done.returncode, done.stderr)
@@ -185,6 +191,15 @@ class CodexDismissTest(_Live):
                 self.codex("PermissionRequest", tool_name="Bash", turn_id=outcome)
                 self.codex(outcome, tool_name="Bash", tool_use_id="exec-1")
                 self.assertEqual([], self.board.sent_texts())
+
+    def test_permission_watcher_is_awaited(self) -> None:
+        """Наблюдатель работает из папки проекта и держит её до выхода."""
+        self.codex("PermissionRequest", tool_name="Bash", turn_id="ход-1")
+        self.assertTrue(self.background.is_file(), "наблюдатель не запущен")
+
+        wait_background(self.background)
+
+        self.assertEqual([], list((self.temp / "taskboard-codex").glob("*.watch")))
 
     def test_without_session_dismissal_is_per_project(self) -> None:
         self.agent_says("работа готова")

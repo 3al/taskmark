@@ -33,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import DEFAULTS  # noqa: E402
+from tests.background import hook_command, wait_background  # noqa: E402
 from backend.scaffold import (CLAUDE_SETTINGS, hook_registered,  # noqa: E402
                               register_hook, scaffold_project)
 from backend.validator import validate_project  # noqa: E402
@@ -176,6 +177,8 @@ class _HookCall(_Project):
         self.home = Path(self._tmp.name) / "дом"
         self.temp = Path(self._tmp.name) / "tmp"
         self.temp.mkdir(parents=True, exist_ok=True)
+        self.background = Path(self._tmp.name) / "background.log"
+        self.addCleanup(self.finish_background)
         self.set_idle_minutes(self.idle_minutes)
 
     def set_idle_minutes(self, minutes: float) -> None:
@@ -189,13 +192,19 @@ class _HookCall(_Project):
                     TEMP=str(self.temp), TMP=str(self.temp),
                     TMPDIR=str(self.temp))
 
+    def finish_background(self) -> None:
+        """Отменить оставшиеся ожидания и дождаться выхода их процессов."""
+        for state in (self.temp / "taskboard-attention").glob("*.json"):
+            state.write_text("{}", encoding="utf-8")
+        wait_background(self.background)
+
     def call(self, event: dict) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, str(HOOK_TEMPLATE)], input=json.dumps(event),
+            hook_command(HOOK_TEMPLATE, self.background), input=json.dumps(event),
             capture_output=True, text=True, encoding="utf-8", timeout=10,
             env=self.env())
 
-    def fake_notify(self) -> Path:
+    def fake_notify(self, tail: str = "") -> Path:
         """Подставной `tasks/notify.py`: записывает, с чем его позвали.
 
         Последний вызов — в `called.json`, все вызовы по строке — в
@@ -210,7 +219,7 @@ class _HookCall(_Project):
             "args, encoding='utf-8')\n"
             "with open(Path(__file__).with_name('calls.log'), 'a',"
             " encoding='utf-8') as log:\n"
-            "    log.write(args + '\\n')\n",
+            "    log.write(args + '\\n')\n" + tail,
             encoding="utf-8")
         return self.tasks / "called.json"
 
@@ -390,7 +399,19 @@ class IdleDelayTest(_HookCall):
         self.event("Notification", notification_type="idle_prompt", **extra)
 
     def wait_past_delay(self) -> None:
-        time.sleep(self.idle_minutes * 60 + 3)
+        wait_background(self.background)
+
+    def test_background_wait_covers_the_whole_process(self) -> None:
+        """Иначе уборка папки застаёт её занятой ещё живым процессом."""
+        self.fake_notify(
+            "import time\n"
+            "time.sleep(1)\n"
+            "Path(__file__).with_name('finished').touch()\n")
+        self.idle()
+
+        self.wait_past_delay()
+
+        self.assertTrue((self.tasks / "finished").exists())
 
     def test_idle_waits_then_calls_once(self) -> None:
         started = time.monotonic()
@@ -425,7 +446,7 @@ class IdleDelayTest(_HookCall):
         time.sleep(self.idle_minutes * 60 + 0.5)
         self.idle()
 
-        time.sleep(1.5)
+        self.wait_past_delay()
         self.assertEqual(1, len(self.calls()),
                          "задержка уже истекла к моменту события простоя")
 
@@ -435,7 +456,7 @@ class IdleDelayTest(_HookCall):
         time.sleep(self.idle_minutes * 60 / 2)
         self.idle()
 
-        time.sleep(self.idle_minutes * 60 / 2 + 2)
+        self.wait_past_delay()
         self.assertEqual(1, len(self.calls()))
 
     def test_other_session_has_its_own_wait(self) -> None:
