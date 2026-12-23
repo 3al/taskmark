@@ -224,8 +224,7 @@ def _state(run: dict) -> str:
 def _interrupted(run: dict) -> bool:
     reason = (run["recovery"] or {}).get("reason")
     return (reason in dispatch.RECOVERABLE or bool(run["state"] == "failed" and run["turn_id"])
-            or (run["state"] == "idle" and run["detail"] in
-                {"Ход Codex завершился ошибкой.", "Ход Codex прерван."}))
+            or (run["state"] == "idle" and dispatch.turn_stopped(run)))
 
 
 _CHANNELS = {"lead_reply": "Через ведущего", "reply": "С доски", "telegram_reply": "Через Telegram"}
@@ -233,7 +232,7 @@ _ROLES = {"executor": "Исполнитель", "lead": "Ведущий", "servi
           "user": "Пользователь", "unknown": "Источник неизвестен"}
 
 
-def _event_view(event):
+def _event_view(event, run):
     item = {k: v for k, v in event.items() if k not in {"request_id", "origin", "details"}}
     if event.get("details"):
         item["details"] = event["details"]
@@ -264,7 +263,7 @@ def _event_view(event):
         if old and not item.get("details"):
             item.update(text="Лимит исчерпан. " + old[2], details=old[1])
     elif kind.startswith(dispatch.RECOVERY_PREFIX):
-        reason, action = dispatch.RECOVERY.get(kind.removeprefix(dispatch.RECOVERY_PREFIX), ("", ""))
+        reason, action = dispatch.recovery_text(kind.removeprefix(dispatch.RECOVERY_PREFIX), run)
         if action and text.startswith(reason):
             item.update(text=reason, action=action)
             if text[len(reason):].strip() not in ("", action):
@@ -344,7 +343,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             if key in reports:
                 continue
             reports.add(key)
-        events.append(dict(_event_view(event), stage=stages[-1]["id"]))
+        events.append(dict(_event_view(event, run), stage=stages[-1]["id"]))
 
     if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()
@@ -461,7 +460,7 @@ def history(project: str, task_id: str) -> dict:
     with dispatch.store.connection() as db:
         db.execute("BEGIN")
         runs = [dict(row, recovery=None) for row in db.execute("""
-            SELECT id, turn_id, state, detail FROM dispatch_runs
+            SELECT id, harness, turn_id, state, detail FROM dispatch_runs
             WHERE tasks_dir = ? AND task_id = ? ORDER BY id
         """, (record["tasks_dir"], task_id))]
         _load_history(db, runs)

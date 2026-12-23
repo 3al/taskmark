@@ -2298,6 +2298,30 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 self.assertEqual(error.exception.status_code, 400)
         self.assertEqual(api.api_get_config()["launch_commands"], {})
 
+    def test_states_name_harness_of_executor(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET harness = 'claude'")
+        self.worker = dispatch.Worker(dispatch.store, {"claude": CodexAgent(self.codex), "codex": CodexAgent(self.codex)})
+        with patch.dict(dispatch.ADAPTERS, {"claude": CodexAgent}):
+            session = self.state()["session_id"]
+            self.codex.turn(session, "first", "interrupted")
+            self.worker.tick()
+            run = self.request_run("status")["dispatch"]
+            self.assertEqual((run["harness"], run["lead_harness"]), ("claude", "codex"))
+            self.assertIn("Ход Claude Code прерван", run["recovery"]["text"])
+            self.codex.threads[session]["status"] = {"type": "active", "activeFlags": ["waitingOnApproval"]}
+            self.codex.threads[session]["turns"][-1]["status"] = "inProgress"
+            self.worker.tick()
+            recovery = self.request_run("status")["dispatch"]["recovery"]
+            self.assertIn("Claude Code ждёт решения", recovery["text"])
+            self.assertIn("в Claude Code", recovery["next_step"])
+            event = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"][-1]
+            self.assertEqual(event["text"], "Claude Code ждёт решения по разрешению.")
+        self.assertNotIn("Codex", json.dumps([recovery, event], ensure_ascii=False))
+
     def test_submit_rejects_an_http_origin_outside_local_board(self):
         self.enable()
         self.request = Request({**self.request.scope, "headers": [(b"host", b"external.example"),

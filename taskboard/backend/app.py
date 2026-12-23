@@ -604,17 +604,21 @@ def _launch_commands(value) -> dict:
     commands = {}
     for harness, command in value.items():
         name = HARNESS_NAMES[harness]
+        def refuse(reason: str) -> HTTPException:
+            return HTTPException(400, {"message": f"Команда запуска {name}. {reason}",
+                                       "fields": {f"launch_commands.{harness}": reason}})
+
         if not isinstance(command, str) or "\n" in command.strip():
-            raise HTTPException(400, f"Команда запуска {name} указывается одной строкой.")
+            raise refuse("Укажите команду одной строкой.")
         if not command.strip():
             continue
         try:
             program = split_command(command)[0]
         except (ValueError, IndexError) as exc:
-            raise HTTPException(400, f"Команда запуска {name}: проверьте кавычки.") from exc
+            raise refuse("Проверьте кавычки.") from exc
         # Относительный путь зависел бы от папки, из которой запустили доску
         if re.search(r"[\\/]", program) and not Path(program).is_absolute():
-            raise HTTPException(400, f"Команда запуска {name}: укажите имя программы из PATH или полный путь.")
+            raise refuse("Укажите имя программы из PATH или полный путь.")
         commands[harness] = command.strip()
     return commands
 

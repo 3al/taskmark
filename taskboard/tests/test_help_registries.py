@@ -85,7 +85,7 @@ DEPLOY_WORDING = {
     "epics": "`tasks/epics.md`",
     "logs": "`tasks/logs/`",
     "skills": "скиллы",
-    "commands": "команды opencode",
+    "commands": "команды OpenCode",
     "rules": "`CLAUDE.md` / `AGENTS.md`",
     "hooks": "хуки",
     "hook_registration": "их подключение в настройках среды",

@@ -164,7 +164,7 @@ export default function ScaffoldModal({ tasksDir, harnesses, onClose, onDone, on
                     className={`mt-0.5 ${checkbox}`}
                   />
                   <span>
-                    opencode
+                    OpenCode
                     <div className={hint}>.opencode/commands/ — обёртки вызова скиллов · секция правил в AGENTS.md</div>
                   </span>
                 </label>
@@ -184,7 +184,7 @@ export default function ScaffoldModal({ tasksDir, harnesses, onClose, onDone, on
 
                 <div className="text-[11px] text-zinc-400 pl-6">
                   Скиллы разворачиваются одной копией, пока средам хватает общего
-                  каталога: opencode читает и .claude/skills. Codex не читает ни её,
+                  каталога: OpenCode читает и .claude/skills. Codex не читает ни её,
                   ни .opencode/skills — с ним появляется вторая копия в .codex/skills.
                 </div>
 

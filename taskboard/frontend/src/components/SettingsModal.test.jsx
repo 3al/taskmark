@@ -89,6 +89,38 @@ test('команда запуска Codex показана и сохраняет
   expect(JSON.parse(saved[1].body).updates.launch_commands).toEqual({ codex: 'новая команда', claude: 'другая' })
 })
 
+test('отказ команды запуска показан у поля и исчезает при правке', async () => {
+  configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
+  configError = { message: 'Команда запуска Codex: укажите полный путь.',
+                  fields: { 'launch_commands.codex': 'Укажите полный путь.' } }
+  render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
+  const command = await screen.findByLabelText('команда запуска harness')
+  const place = document.getElementById('launch-error-codex')
+  expect(place.textContent).toBe('')
+  expect(place.className).toContain('min-h-4')
+  fireEvent.change(command, { target: { value: 'мои/codex.cmd' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+  const error = await screen.findByText('Укажите полный путь.')
+  // Строка занимает место и без ошибки, поэтому форма не сдвигается
+  expect(error).toBe(place)
+  expect(command.getAttribute('aria-describedby')).toBe(error.id)
+  expect(error.className).toContain('text-[11px]')
+  fireEvent.change(command, { target: { value: 'codex' } })
+  expect(screen.queryByText('Укажите полный путь.')).toBeNull()
+})
+
+test('общая ошибка сохранения видна рядом с кнопками без прокрутки', async () => {
+  configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
+  configError = 'Не удалось сохранить'
+  render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
+  await screen.findByLabelText('команда запуска harness')
+  const button = screen.getByRole('button', { name: 'Сохранить' })
+  fireEvent.click(button)
+  const error = await screen.findByRole('alert')
+  expect(error.textContent).toBe('Не удалось сохранить')
+  expect(error.parentElement).toBe(button.parentElement)
+})
+
 test('после исправления ошибки ветку поручений подтверждают отдельно от выпуска', async () => {
   configValues = { autonomy_enabled: false, integration_branch: '', release_script: 'release.py' }
   checkError = 'Проверьте Git'

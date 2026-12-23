@@ -546,6 +546,22 @@ test('после приёмки папки свёрнуты, счётчик ра
   expect(summary.parentElement.open).toBe(false)
 })
 
+test('участники и команда открытия чата названы по своим средам', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)
+  Object.assign(run, { harness: 'claude', lead_harness: 'codex' })
+  run.participants[0].harness = 'codex'
+  run.participants[1].harness = 'claude'
+  const dialog = await openDispatcher()
+  const people = within(dialog.getByRole('region', { name: 'Участники' })).getAllByRole('listitem')
+  expect(people[0].textContent).toContain('ВедущийCodex')
+  expect(people[1].textContent).toContain('ИсполнительClaude Code')
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  expect(dialog.getByText('Вставьте в Claude Code')).toBeTruthy()
+  fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
+  expect(dialog.getByText('Вставьте в Codex')).toBeTruthy()
+})
+
 test('подтверждение копирования команды видно 1,2 секунды только при успехе', async () => {
   mockDispatcher()
   const writeText = vi.fn().mockRejectedValueOnce(new Error('Нет доступа')).mockResolvedValue(undefined)
