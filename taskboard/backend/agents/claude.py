@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import locale
 import os
 from pathlib import Path
 import shutil
@@ -14,25 +13,12 @@ from uuid import UUID, uuid4
 
 from backend import config
 from backend.agents import Address, Message, MessageState, Sent, Snapshot, own_environment
-from backend.agents.agent_process import alive, identity, kill_tree, locked, read_json, write_json
+from backend.agents.agent_process import alive, identity, kill_tree, last_error, locked, read_json, write_json
 from backend.proc import no_window_flags
 
 START_GRACE = 10
 RUNNING = {"accepted", "running"}
 _holders: list[subprocess.Popen] = []
-
-
-def _last_error(path: Path) -> str:
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return ""
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:  # Команды Windows пишут в кодировке системы.
-        text = data.decode(locale.getpreferredencoding(False), "replace")
-    lines = text.strip().splitlines()
-    return lines[-1][:1000] if lines else ""
 
 
 def _reap() -> None:
@@ -99,7 +85,7 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             pass
     if mentioned:
         return MessageState("unknown", detail="Claude Code не подтвердил запись сообщения."), False
-    return MessageState("not_started", reason="launch", detail=_last_error(folder / "err.txt")), False
+    return MessageState("not_started", reason="launch", detail=last_error(folder / "err.txt")), False
 
 
 class Claude:

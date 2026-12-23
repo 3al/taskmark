@@ -18,7 +18,7 @@ from time import monotonic, time
 from uuid import uuid4
 
 from backend import config, dispatch_git, dispatch_limits, notices, registry
-from backend.agents import HARNESS_NAMES, Busy, NotSent, Rejected, Turn, Unavailable
+from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, Turn, Unavailable
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
@@ -451,7 +451,7 @@ class Store:
             if run_id != latest or run["session_id"] != session_id:
                 raise DispatchError("Адрес поручения или сессии Codex изменился.")
             if not autonomy:
-                raise DispatchError("Автономный режим Codex выключен.", 403)
+                raise DispatchError("Автономный режим выключен.", 403)
             work = self._workspace(db, tasks_dir, task_id)
             controls = _dialogue_controls(run, task, pipeline, autonomy, work["phase"] if work else None)
             if not controls["can_message"]:
@@ -1905,7 +1905,7 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
     if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
         refusal = DispatchError("Поручение закрыто или приостановлено.")
     elif source == "board" and not enabled(tasks_dir):
-        refusal = DispatchError("Автономный режим Codex выключен.", 403)
+        refusal = DispatchError("Автономный режим выключен.", 403)
     reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
                                source, request_id, text.strip(), refusal, lead)
     try:
@@ -2671,6 +2671,9 @@ class Worker:
             self._fail(run, str(exc))
             return
         except (DispatchError, dispatch_git.WorkspaceError) as exc:
+            self._fail(run, str(exc))
+            return
+        except LaunchFailed as exc:
             self._fail(run, str(exc))
             return
         except (Rejected, Unavailable):

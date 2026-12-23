@@ -64,7 +64,7 @@ test('автономность проекта выключена до выбор
   configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
   const onClose = vi.fn()
   render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
-  const mode = await screen.findByRole('checkbox', { name: /Автономный режим Codex/ })
+  const mode = await screen.findByRole('checkbox', { name: /Автономный режим/ })
   expect(mode.checked).toBe(false)
   fireEvent.click(mode)
   const saved = () => fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
@@ -75,11 +75,25 @@ test('автономность проекта выключена до выбор
   expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
 })
 
+test('команда запуска Codex показана и сохраняется вместе с настройками', async () => {
+  configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev',
+                   launch_commands: { codex: 'моя обёртка', claude: 'другая' } }
+  const onClose = vi.fn()
+  render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
+  const command = await screen.findByLabelText('команда запуска harness')
+  expect(command.value).toBe('моя обёртка')
+  fireEvent.change(command, { target: { value: 'новая команда' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  const saved = fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
+  expect(JSON.parse(saved[1].body).updates.launch_commands).toEqual({ codex: 'новая команда', claude: 'другая' })
+})
+
 test('после исправления ошибки ветку поручений подтверждают отдельно от выпуска', async () => {
   configValues = { autonomy_enabled: false, integration_branch: '', release_script: 'release.py' }
   checkError = 'Проверьте Git'
   render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
-  fireEvent.click(await screen.findByRole('checkbox', { name: /Автономный режим Codex/ }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: /Автономный режим/ }))
   await screen.findByText('Проверьте Git')
   const save = screen.getByRole('button', { name: 'Сохранить' })
   expect(save.disabled).toBe(true)
@@ -112,7 +126,7 @@ test('снятие интеграционной ветки предлагает 
   expect(document.activeElement).toBe(choice)
   fireEvent.click(await screen.findByText('Использовать «dev»'))
   await screen.findByText(/Правки попадут в ветку «dev»/)
-  fireEvent.click(screen.getByRole('checkbox', { name: /Автономный режим Codex/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /Автономный режим/ }))
   expect(choice.disabled).toBe(true)
   expect(choice.isConnected).toBe(true)
 })
