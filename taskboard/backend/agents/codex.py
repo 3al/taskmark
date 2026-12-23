@@ -128,6 +128,7 @@ def _snapshot(session: str, thread: dict) -> CodexSnapshot:
 
 class CodexAgent:
     harness = "codex"
+    consultations = True  # Отвечает на вопросы о сданной работе в режиме чтения.
 
     def __init__(self, client=None):
         self.client = client if client is not None else dispatch_codex.Codex()

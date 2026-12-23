@@ -994,11 +994,12 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                           </span>
                         </label>
                         {/* Поле есть у сред, которые Taskmark умеет запускать сам */}
-                        {key === 'codex' && (
+                        {key !== 'opencode' && (
                           <label className="ml-5 mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-400"
                             title="Имя программы из PATH или полный путь. Личная настройка этой машины для всех проектов. Пусто — штатная команда.">
                             команда запуска harness
                             <input value={config.launch_commands?.[key] || ''}
+                              aria-label={`Команда запуска ${title}`}
                               placeholder={`${key} или полный путь`}
                               aria-invalid={!!fieldErrors[`launch_commands.${key}`]}
                               aria-describedby={fieldErrors[`launch_commands.${key}`] ? `launch-error-${key}` : undefined}
@@ -1022,7 +1023,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       <span>
                         Автономный режим
                         <span className="block text-[11px] text-zinc-400">
-                          Чат поручает задачи отдельным агентам: одну или всю очередь. Пока только Codex.
+                          Чат поручает задачи отдельным агентам: одну или всю очередь. Ведущий чат пока только в Codex, исполнитель — Codex или Claude Code.
                         </span>
                       </span>
                     </label>

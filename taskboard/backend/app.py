@@ -1174,6 +1174,7 @@ class DispatchIn(DispatchCaller):
     executor_session_id: str = Field(default="", max_length=128)
     reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
+    executor_harness: Literal["", "codex", "claude", "opencode"] = ""
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
@@ -1243,7 +1244,7 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
     else:
         tasks_dir = _dispatch_project(body.tasks_dir, request)
     _refuse_executor(body)
-    if body.harness not in dispatch.ADAPTERS:
+    if body.harness not in dispatch.LEAD_HARNESSES:
         raise HTTPException(409, {"code": "transfer_target", "message":
                                   f"Ведущий чат в {HARNESS_NAMES[body.harness]} пока недоступен."})
     target = body.session_id.strip()
@@ -1415,7 +1416,8 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
         if body.operation == "start":
             result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
                                      local=body.local, context=body.context, constraints=body.constraints,
-                                     allowed_task_id=body.allowed_task_id, harness=body.harness)
+                                     allowed_task_id=body.allowed_task_id, harness=body.harness,
+                                     executor_harness=body.executor_harness)
             if result["route"] == "local" and result.get("cwd"):
                 watcher.send("changed")
             return result

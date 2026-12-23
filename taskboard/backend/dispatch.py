@@ -18,7 +18,8 @@ from time import monotonic, time
 from uuid import uuid4
 
 from backend import config, dispatch_git, dispatch_limits, notices, registry
-from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, Turn, Unavailable
+from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, SessionBusy, Turn, Unavailable
+from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
@@ -74,7 +75,9 @@ def turn_stopped(run: dict) -> bool:
 RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
 STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped"}}
 # Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
-ADAPTERS = {"codex": CodexAgent}
+ADAPTERS = {"codex": CodexAgent, "claude": ClaudeExecutor}
+# Среды, чей чат может вести поручения. Исполнителем может быть любая из ADAPTERS.
+LEAD_HARNESSES = {"codex"}
 DEFAULT_HARNESS = "codex"
 EXECUTOR_OPERATIONS = {"start", "question", "resolve", "checked", "reconciled", "recheck", "prepare", "integrate",
                        "delivered", "gate", "cleanup_report", "summary", "result", "blocked"}
@@ -725,7 +728,7 @@ class Store:
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                 constraints: str, work: dict, *, local: bool = False,
-                lead_harness: str = DEFAULT_HARNESS) -> dict:
+                lead_harness: str = DEFAULT_HARNESS, harness: str = "") -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._active_in(db, tasks_dir, task_id)
@@ -734,18 +737,18 @@ class Store:
             if self._open_queue(db, tasks_dir):
                 raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
             return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
-                                 lead_harness=lead_harness)
+                                 lead_harness=lead_harness, harness=harness)
 
     @staticmethod
     def _enqueue(db, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                  constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None,
-                 lead_harness: str) -> dict:
+                 lead_harness: str, harness: str = "") -> dict:
         # Исполнитель по умолчанию работает в той же среде, что и ведущий.
         item = db.execute("""
             INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
                                        request, context, constraints, state, session_id, kind, queue_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (str(tasks_dir), task_id, work["cwd"], lead_harness, lead_harness, source, text, context, constraints,
+        """, (str(tasks_dir), task_id, work["cwd"], harness or lead_harness, lead_harness, source, text, context, constraints,
               "running" if local else "queued", source if local else None,
               "local" if local else "development", queue_id))
         Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
@@ -1857,7 +1860,7 @@ def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, autonomy: boo
                    and not stall_of(task["meta"])["paused"])
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
     available_kind = run["kind"] in {"development", "local"}
-    consultation = (allowed and available_kind and review and run["state"] == "ready"
+    consultation = (allowed and ADAPTERS[run["harness"]].consultations and available_kind and review and run["state"] == "ready"
                     and phase in {None, "ready", "delivered"})
     active = allowed and run["state"] not in FINISHED_STATES
     return {"can_message": bool(consultation or (active and available_kind and not review)),
@@ -2033,7 +2036,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
                   proposal_id: int | None = None, run_id: int | None = None, turn_id: str = "",
                   text: str = "", context: str = "", constraints: str = "",
                   harness: str = DEFAULT_HARNESS) -> dict:
-    if harness not in ADAPTERS:
+    if harness not in LEAD_HARNESSES:
         raise DispatchError(f"Ведущий чат в {HARNESS_NAMES[harness]} пока недоступен. Откройте Codex.", 403)
     if not source.strip():
         raise DispatchError("Откройте ведущий чат Codex в папке проекта.", 403)
@@ -2060,11 +2063,17 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
 
 
 def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool = False,
-           harness: str = DEFAULT_HARNESS,
+           harness: str = DEFAULT_HARNESS, executor_harness: str = "",
            context: str = "", constraints: str = "", allowed_task_id: str = "") -> dict:
     if allowed_task_id and task_id != allowed_task_id:
         raise DispatchError(f"Поручение выходит за границы работы. Согласована задача {allowed_task_id}.")
+    if executor_harness and local:
+        raise DispatchError("Среду исполнителя выбирают для отдельной сессии. Уберите --local или --executor.", 400)
+    if executor_harness and executor_harness not in ADAPTERS:
+        raise DispatchError(f"Исполнитель {HARNESS_NAMES[executor_harness]} пока недоступен.", 403)
     run = store.active_in(tasks_dir, task_id)
+    if run and executor_harness and run["harness"] != executor_harness:
+        raise DispatchError(f"Задача уже поручена исполнителю {agent_name(run)}. Среда действующего поручения не меняется.")
     work = store.workspace(tasks_dir, task_id)
     if run is None:
         if store.path.is_file():
@@ -2078,15 +2087,15 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
         # Задача в работе без выделенной копии ведётся в основной папке.
         if work is None and task["meta"].get("status") == pipeline.action("start"):
             return {"route": "local"}
-        if not source or harness not in ADAPTERS or not ADAPTERS[harness].trusted(tasks_dir.parent):
+        if not source or harness not in LEAD_HARNESSES or not ADAPTERS[harness].trusted(tasks_dir.parent):
             raise DispatchError("Для поручения откройте Codex в доверенной папке проекта.")
         try:
             work = store.prepare_workspace(tasks_dir, task_id)
             # У --local нет фонового запуска, который мог бы остановить выдачу.
             if local:
-                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]))
+                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]), harness)
             run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local,
-                                lead_harness=harness)
+                                lead_harness=harness, harness=executor_harness)
         except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
             raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
     if source and run["session_id"] == source:
@@ -2646,7 +2655,7 @@ class Worker:
             cwd = Path(run["cwd"])
             if work and dispatch_git.verify(work) != cwd:
                 return "Рабочая папка поручения изменилась. Сверьте запуск."
-            dispatch_git.check_instructions(tasks, cwd)
+            dispatch_git.check_instructions(tasks, cwd, run["harness"])
         except (dispatch_git.WorkspaceError, OSError, ValueError) as exc:
             return f"Не удалось проверить окружение: {exc}"
         return None
@@ -2921,8 +2930,8 @@ class Worker:
                 self.on_change()
             return
         detail = {"failed": f"Ход {agent_name(run)} завершился ошибкой.", "interrupted": f"Ход {agent_name(run)} прерван."}.get(outcome)
-        if detail and turn.cause:
-            detail += " " + turn.cause
+        if turn.cause and (detail or not run["question_id"]):
+            detail = f"{detail} {turn.cause}" if detail else turn.cause
         if run["in_open_queue"]:
             if run["turn_id"] == turn.id and run["recovery_kind"] == "recovery_busy":
                 return  # Подключившийся человек освобождает сессию или продолжает исходный ход.
@@ -3141,6 +3150,8 @@ class Worker:
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
             turn_id = self._agent(run).send(run["session_id"], message, permissions=permissions)
+        except SessionBusy:
+            self.store.update_lead_action(action, "queued")
         except Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} отклонил запрос. {exc}")
             if run["in_open_queue"] and run["turn_id"] and isinstance(exc, Busy):
@@ -3195,6 +3206,9 @@ class Worker:
                 if not claimed:
                     continue
                 turn_id = self._agent(run).send(run["session_id"], message)
+            except SessionBusy:
+                self.store.set_reply_state(reply, "queued")
+                return True
             except Rejected as exc:
                 if claimed or self.store.claim_reply(reply):
                     self.store.set_reply_state(reply, "failed")

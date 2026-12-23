@@ -3820,6 +3820,8 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
     parser.add_argument("--harness", choices=("codex", "claude", "opencode"),
                         help="среда, из которой запрошен запуск задачи")
+    parser.add_argument("--executor", choices=("codex", "claude"), default="",
+                        help="среда исполнителя, по умолчанию та же, что у ведущего")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
     parser.add_argument("--constraints", default="", help="границы работы исполнителя")
     parser.add_argument("--only-task", default="", help="номер задачи, согласованной для запуска")
@@ -3847,7 +3849,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                "question_id": args.question_id, "question_version": args.question_version,
                "request_id": args.request_id, "run_id": args.run_id, "event_id": args.event_id,
                "executor_session_id": args.executor_session_id,
-               "local": args.local, "context": args.context, "constraints": args.constraints,
+               "local": args.local, "executor_harness": args.executor, "context": args.context, "constraints": args.constraints,
                "allowed_task_id": args.only_task}
     return _dispatch_http(tasks_dir, args.task_id, payload, quiet=quiet, standalone=standalone)
 

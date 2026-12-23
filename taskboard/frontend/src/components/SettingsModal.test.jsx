@@ -75,18 +75,22 @@ test('автономность проекта выключена до выбор
   expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
 })
 
-test('команда запуска Codex показана и сохраняется вместе с настройками', async () => {
+test('команды запуска сред показаны и сохраняются вместе с настройками', async () => {
   configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev',
                    launch_commands: { codex: 'моя обёртка', claude: 'другая' } }
   const onClose = vi.fn()
   render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
-  const command = await screen.findByLabelText('команда запуска harness')
+  const command = await screen.findByLabelText('Команда запуска Codex')
   expect(command.value).toBe('моя обёртка')
+  const claude = screen.getByLabelText('Команда запуска Claude Code')
+  expect(claude.value).toBe('другая')
+  expect(screen.queryByLabelText('Команда запуска OpenCode')).toBeNull()
   fireEvent.change(command, { target: { value: 'новая команда' } })
+  fireEvent.change(claude, { target: { value: 'обёртка' } })
   fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
   const saved = fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
-  expect(JSON.parse(saved[1].body).updates.launch_commands).toEqual({ codex: 'новая команда', claude: 'другая' })
+  expect(JSON.parse(saved[1].body).updates.launch_commands).toEqual({ codex: 'новая команда', claude: 'обёртка' })
 })
 
 test('отказ команды запуска показан у поля и исчезает при правке', async () => {
@@ -94,7 +98,7 @@ test('отказ команды запуска показан у поля и и�
   configError = { message: 'Команда запуска Codex: укажите полный путь.',
                   fields: { 'launch_commands.codex': 'Укажите полный путь.' } }
   render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
-  const command = await screen.findByLabelText('команда запуска harness')
+  const command = await screen.findByLabelText('Команда запуска Codex')
   const place = document.getElementById('launch-error-codex')
   expect(place.textContent).toBe('')
   expect(place.className).toContain('min-h-4')
@@ -113,7 +117,7 @@ test('общая ошибка сохранения видна рядом с кн
   configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
   configError = 'Не удалось сохранить'
   render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
-  await screen.findByLabelText('команда запуска harness')
+  await screen.findByLabelText('Команда запуска Codex')
   const button = screen.getByRole('button', { name: 'Сохранить' })
   fireEvent.click(button)
   const error = await screen.findByRole('alert')

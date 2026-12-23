@@ -11,6 +11,7 @@ import subprocess
 from uuid import uuid4
 
 from backend import config, dispatch_env, scaffold
+from backend.agents import HARNESS_NAMES
 from backend.proc import no_window_flags
 
 
@@ -192,13 +193,13 @@ def provision(work: dict) -> None:
     _environment(cwd, tasks_dir, "provision")
 
 
-def check_instructions(tasks: Path, cwd: Path) -> None:
+def check_instructions(tasks: Path, cwd: Path, harness: str = "codex") -> None:
     """Сверить поставку и видимые исполнителю файлы без обновления проекта."""
     root = tasks.parent
     cfg = config.load_project_config(tasks)
     selected = scaffold.harness_choice(cfg)
-    if selected is not None and not selected["codex"]:
-        raise WorkspaceError("В настройках окружения проекта не выбран Codex.")
+    if selected is not None and not selected[harness]:
+        raise WorkspaceError(f"В настройках окружения проекта не выбран {HARNESS_NAMES[harness]}.")
     groups = {}
     labels = {"skills": "Навыки", "commands": "Команды", "hooks": "Хуки",
               "hook_registration": "Регистрация хуков", "rules": "Правила",

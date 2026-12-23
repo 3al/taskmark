@@ -1085,6 +1085,10 @@ HOOK_REGISTRATIONS = {
          "script": "attention-notify.py", "async": True, "timeout": 5},
         {"event": "PostToolUseFailure", "matcher": "*",
          "script": "attention-notify.py", "async": True, "timeout": 5},
+        # Состояние открытого чата исполнителя. Записи синхронные: ввод в
+        # устаревшем окне нужно отменить до начала хода.
+        *({"event": event, "matcher": "*", "script": "dispatch-chat.py", "timeout": 15}
+          for event in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")),
     ),
     "codex": (
         {"event": "PostToolUse", "matcher": "Bash", "script": "work-hint.py"},
