@@ -304,8 +304,9 @@ def _renumber_rules(rules_text: str, target_text: str) -> str:
 
 
 _START_ROUTE_RULES = {
-    "claude": "- **Claude Code.** Перед правками и переводом карточки выполни "
-              "`py tasks/set_status.py dispatch start TASK-NNN --harness claude`.",
+    "claude": "- **Claude Code.** Перед запуском проверь поле `start_route` в ответе "
+              "`py tasks/set_status.py --list` и следуй его указанию. "
+              "`route: dispatcher` означает запуск через диспетчер.",
     "opencode": "- **OpenCode.** Перед правками и переводом карточки выполни "
                 "`py tasks/set_status.py dispatch start TASK-NNN --harness opencode`.",
     "codex": "- **Codex.** Перед запуском проверь поле `start_route` в ответе "
@@ -338,7 +339,7 @@ def render_rules(cfg: dict, name: str = "AGENTS.md") -> str:
         rule_harnesses = tuple(h for h in ("opencode", "codex")
                                if not isinstance(active, dict) or active.get(h))
     features = _enabled_features(cfg)
-    if "codex" not in rule_harnesses:
+    if not {"codex", "claude"} & set(rule_harnesses):
         features.discard("autonomy_enabled")
     template = (AGENTIC_TEMPLATES / "rules_section.md").read_text(encoding="utf-8")
     template = strip_optional_blocks(template, features)
@@ -1087,7 +1088,10 @@ HOOK_REGISTRATIONS = {
          "script": "attention-notify.py", "async": True, "timeout": 5},
         # Состояние открытого чата исполнителя. Записи синхронные: ввод в
         # устаревшем окне нужно отменить до начала хода.
-        *({"event": event, "matcher": "*", "script": "dispatch-chat.py", "timeout": 15}
+        # На старте и в конце хода рядом запускается ожидание событий, оно
+        # будит свободный чат. Срок равен сроку ожидания в самом обработчике.
+        *({"event": event, "matcher": "*", "script": "dispatch-chat.py", "timeout": 15,
+           **({"wait": 86400} if event in {"SessionStart", "Stop"} else {})}
           for event in ("SessionStart", "UserPromptSubmit", "Stop", "StopFailure", "SessionEnd")),
     ),
     "codex": (
@@ -1137,7 +1141,11 @@ def _hook_entry(harness: str, spec: dict) -> dict:
     for key in ("async", "timeout"):
         if key in spec:
             handler[key] = spec[key]
-    return {"matcher": spec["matcher"], "hooks": [handler]}
+    handlers = [handler]
+    if "wait" in spec:
+        handlers.append({"type": "command", "command": handler["command"] + " wait",
+                         "asyncRewake": True, "timeout": spec["wait"]})
+    return {"matcher": spec["matcher"], "hooks": handlers}
 
 
 def _read_settings(project_root: Path, harness: str = "claude") -> dict | None:

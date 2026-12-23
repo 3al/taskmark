@@ -1,4 +1,4 @@
-"""Исполнитель Claude Code в тех понятиях, в которых диспетчер ведёт поручение.
+"""Сессии Claude Code в тех понятиях, в которых диспетчер ведёт поручение.
 
 ID сообщения вычисляется из сессии и текста. Поэтому повтор той же отправки
 узнаётся без отдельной записи, а ходом поручения служит само сообщение.
@@ -7,13 +7,15 @@ ID сообщения вычисляется из сессии и текста. 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
-from uuid import UUID, uuid5
+import time
+from uuid import UUID, uuid4, uuid5
 
 from backend import dispatch_limits
 from backend.agents import (Address, LaunchFailed, Message, NotSent, Rejected, SessionBusy, Snapshot, Turn,
                             Unavailable)
-from backend.agents.agent_process import read_json, write_json
+from backend.agents.agent_process import locked, read_json, write_json
 from backend.agents.claude import RUNNING, Claude
 
 RULES_SUFFIX = (
@@ -41,6 +43,10 @@ def message_id(session: str, text: str) -> str:
     return str(uuid5(UUID(session), text))
 
 
+def event_id(session: str, event: dict) -> str:
+    return message_id(session, f"taskmark-event:{event['tasks_dir']}:{event['run_id']}:{event['id']}")
+
+
 @dataclass(frozen=True)
 class ClaudeTurn(Turn):
     answer: str = ""
@@ -51,6 +57,17 @@ class ClaudeTurn(Turn):
 class ClaudeSnapshot(Snapshot):
     status: str = ""
     model: tuple[str | None, str | None] = (None, None)
+    chat_open: bool = False
+
+    def event_turn(self, event: dict) -> Turn | None:
+        """Ход с событием Taskmark. Невыданное закрытому чату событие хода не имеет."""
+        mid = event_id(self.session, event)
+        state = self.messages.get(mid)
+        if state is None:
+            return None
+        if state.stage in RUNNING:
+            return Turn(id=mid, state="running") if self.chat_open or self.active else None
+        return Turn(id=mid, state=_TURN_STATES[state.stage], answered=bool(state.answer))
 
     def _turn(self, text: str) -> Turn | None:
         mid = message_id(self.session, text + RULES_SUFFIX)
@@ -74,6 +91,7 @@ class ClaudeExecutor:
 
     def __init__(self, agent: Claude | None = None):
         self.agent = agent or Claude()
+        self._awake: set[str] = set()  # Закрытые чаты, которые разрешено продолжить в фоне.
 
     @staticmethod
     def trusted(root: Path) -> bool:
@@ -107,9 +125,48 @@ class ClaudeExecutor:
         write_json(self.agent.root / address.session / "session.json", {"cwd": str(cwd)})
         return address.session
 
+    def attach(self, session: str, cwd: Path) -> None:
+        """Взять на учёт чат, из которого пришла команда.
+
+        До этого его хуки молчали, поэтому идущий ход записывается здесь.
+        """
+        try:
+            address = self.agent.open(cwd, session)
+        except ValueError as exc:
+            raise Rejected("Неверный ID чата Claude Code.") from exc
+        folder = self.agent.root / address.session
+        try:
+            with locked(folder / "lock"):
+                record = read_json(folder / "session.json")
+                write_json(folder / "session.json", {"cwd": str(cwd), **record, "lead": True})
+                if self.agent._chat(folder) or self.agent.snapshot(address).state == "working":
+                    return
+                turn, now = str(uuid4()), time.time()
+                (folder / "chat/turns").mkdir(exist_ok=True)
+                write_json(folder / "chat/turns" / f"{turn}.json", {"started": now})
+                write_json(folder / "chat/state.json", {"open": True, "busy": True, "opened": now, "turn": turn})
+        except TimeoutError as exc:
+            raise Unavailable("Чат Claude Code занят. Повторите команду.") from exc
+
+    @staticmethod
+    def _withdraw(folder: Path) -> None:
+        """Забрать у закрытого чата непоказанные события: их покажут входящие."""
+        waiting = [path for name in ("inbox", "taken") for path in (folder / "chat" / name).glob("*.json")
+                   if not (folder / "chat/shown" / path.name).exists()]
+        for path in waiting:
+            path.unlink(missing_ok=True)
+
     def read(self, session: str, *, turns: bool = True) -> ClaudeSnapshot:
         address = self._address(session)
         folder = self.agent.root / address.session
+        lead = bool(read_json(folder / "session.json").get("lead"))
+        if lead:
+            try:
+                with locked(folder / "lock", 1):
+                    if not self.agent._chat(folder):
+                        self._withdraw(folder)
+            except (OSError, TimeoutError):
+                pass  # Чат как раз открывается или пишет. Следующий опрос повторит сверку.
         base = self.agent.snapshot(address)
         found, model = [], None
         for mid, state in base.messages.items():
@@ -138,13 +195,15 @@ class ClaudeExecutor:
         found.sort(key=lambda item: item[0])
         for _, name, _ in found:
             model = name or model
-        return ClaudeSnapshot(state=base.state, session=address.session, cwd=address.cwd.resolve(),
+        return ClaudeSnapshot(state=base.state, messages=base.messages, chat_open=bool(chat),
+                              loaded=not lead or bool(chat) or base.active or address.session in self._awake,
+                              session=address.session, cwd=address.cwd.resolve(),
                               turns=tuple(turn for _, _, turn in found) if turns else (),
                               status=base.state, model=(model, None))
 
     def load(self, session: str) -> None:
-        """Переписку поднимает сам запуск хода, заранее загружать нечего."""
-        self._address(session)
+        """Переписку поднимает сам запуск хода. Закрытому чату он здесь разрешается."""
+        self._awake.add(self._address(session).session)
 
     def load_unchanged(self, session: str, before: ClaudeSnapshot) -> None:
         current = self.read(session)
@@ -157,10 +216,13 @@ class ClaudeExecutor:
     def _send(self, session: str, text: str) -> str:
         text += RULES_SUFFIX
         address = self._address(session)
-        mid = message_id(address.session, text)
-        sent = self.agent.send(address, Message(mid, text))
+        return self._deliver(address, Message(message_id(address.session, text), text))
+
+    def _deliver(self, address: Address, message: Message) -> str:
+        sent = self.agent.send(address, message)
+        self._awake.discard(address.session)
         if sent.outcome == "accepted":
-            return mid
+            return message.id
         if sent.reason == "busy":
             raise SessionBusy("Исполнитель Claude Code сейчас занят.")
         if sent.outcome == "unknown":
@@ -169,6 +231,13 @@ class ClaudeExecutor:
 
     def send(self, session: str, text: str, *, permissions: dict | None = None) -> str:
         return self._send(session, text)
+
+    def send_event(self, session: str, payload: dict) -> str:
+        """Открытый чат покажет событие сам, закрытый продолжится фоновым ходом."""
+        address = self._address(session)
+        return self._deliver(address, Message(event_id(address.session, payload), (
+            "Событие Taskmark для ведущего чата. Это уведомление, а не слова пользователя.\n"
+            + json.dumps(payload, ensure_ascii=False)), origin="system"))
 
     def send_message(self, session: str, message: dict, turn_id: str | None = None) -> str:
         if turn_id:

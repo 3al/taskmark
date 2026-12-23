@@ -149,6 +149,9 @@ class CodexAgent:
     def label(model: str | None, effort: str | None) -> str:
         return dispatch_codex.agent_label(model, effort)
 
+    def attach(self, session: str, cwd: Path) -> None:
+        """Чат Codex известен его службе, отдельный учёт не нужен."""
+
     def read(self, session: str, *, turns: bool = True) -> CodexSnapshot:
         # thread/read сохраняет исходную сессию и не подписывается на неё.
         return _snapshot(session, self._call("read", session, include_turns=turns))

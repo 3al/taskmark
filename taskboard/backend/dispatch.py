@@ -77,7 +77,7 @@ STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped
 # Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
 ADAPTERS = {"codex": CodexAgent, "claude": ClaudeExecutor}
 # Среды, чей чат может вести поручения. Исполнителем может быть любая из ADAPTERS.
-LEAD_HARNESSES = {"codex"}
+LEAD_HARNESSES = {"codex", "claude"}
 DEFAULT_HARNESS = "codex"
 EXECUTOR_OPERATIONS = {"start", "question", "resolve", "checked", "reconciled", "recheck", "prepare", "integrate",
                        "delivered", "gate", "cleanup_report", "summary", "result", "blocked"}
@@ -93,6 +93,14 @@ class DispatchError(Exception):
     def __init__(self, message: str, status: int = 409):
         super().__init__(message)
         self.status = status
+
+
+def attach_lead(harness: str, session: str, tasks_dir: Path) -> None:
+    """Подготовить ведущий чат к доставке событий."""
+    try:
+        ADAPTERS[harness]().attach(session, tasks_dir.parent)
+    except (Rejected, Unavailable) as exc:
+        raise DispatchError(str(exc)) from exc
 
 
 def enabled(tasks_dir: Path) -> bool:
@@ -1240,7 +1248,7 @@ class Store:
             if self._open_queue(db, tasks_dir):
                 raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
             if not enabled(tasks_dir) or not ADAPTERS[lead_harness].trusted(tasks_dir.parent):
-                raise DispatchError("Включите автономность и откройте Codex в доверенной папке проекта.")
+                raise DispatchError("Включите автономность и откройте чат в доверенной папке проекта.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
                                              mode, task_ids, max_tasks, request, context, constraints)
@@ -1745,7 +1753,7 @@ def lead_payload(event: dict) -> dict:
 def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                  text: str, request_id: str, event_id: int | None) -> dict:
     if not source:
-        raise DispatchError("Откройте ведущий чат Codex в папке проекта.", 403)
+        raise DispatchError("Откройте ведущий чат в папке проекта.", 403)
     if operation == "inbox":
         return {"events": [lead_payload(event) for event in store.read_inbox(tasks_dir, source)]}
     if operation == "seen":
@@ -2037,9 +2045,9 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
                   text: str = "", context: str = "", constraints: str = "",
                   harness: str = DEFAULT_HARNESS) -> dict:
     if harness not in LEAD_HARNESSES:
-        raise DispatchError(f"Ведущий чат в {HARNESS_NAMES[harness]} пока недоступен. Откройте Codex.", 403)
+        raise DispatchError(f"Ведущий чат в {HARNESS_NAMES[harness]} пока недоступен. Откройте Codex или Claude Code.", 403)
     if not source.strip():
-        raise DispatchError("Откройте ведущий чат Codex в папке проекта.", 403)
+        raise DispatchError("Откройте ведущий чат в папке проекта.", 403)
     if operation != "status" and not request_id.strip():
         raise DispatchError("Укажите идентификатор запроса.", 400)
     if operation == "start":
@@ -2048,6 +2056,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
             raise DispatchError("Разрешите всю To Do или явно укажите допустимые номера задач.", 400)
         if not mode or not text.strip() or (mode == "once" and max_tasks not in {None, 1}):
             raise DispatchError("Укажите режим и текст поручения. Для одной задачи предел равен одному.", 400)
+        attach_lead(harness, source, tasks_dir)
         queue = store.start_queue(tasks_dir, source, request_id, mode, ids, 1 if mode == "once" else max_tasks,
                                   text, context, constraints, harness)
     else:
@@ -2088,7 +2097,8 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
         if work is None and task["meta"].get("status") == pipeline.action("start"):
             return {"route": "local"}
         if not source or harness not in LEAD_HARNESSES or not ADAPTERS[harness].trusted(tasks_dir.parent):
-            raise DispatchError("Для поручения откройте Codex в доверенной папке проекта.")
+            raise DispatchError("Для поручения откройте Codex или Claude Code в доверенной папке проекта.")
+        attach_lead(harness, source, tasks_dir)
         try:
             work = store.prepare_workspace(tasks_dir, task_id)
             # У --local нет фонового запуска, который мог бы остановить выдачу.

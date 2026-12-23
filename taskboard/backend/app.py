@@ -1265,6 +1265,8 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
             raise HTTPException(409, {"code": "transfer_target",
                                       "message": "Укажите ID чата в папке выбранного проекта."})
     try:
+        if body.confirm:
+            dispatch.attach_lead(body.harness, target, tasks_dir)
         with dispatch._delivery_lock:
             result = dispatch_transfer.transfer(tasks_dir, target, body.items, body.confirm,
                                                 outgoing=body.operation == "outgoing", harness=body.harness)

@@ -86,12 +86,12 @@ class EnvironmentPartsTest(unittest.TestCase):
                 self._deploy({**BOTH, "codex": True})
                 claude_rules = (self.root / "CLAUDE.md").read_text(encoding="utf-8")
                 agents_rules = (self.root / "AGENTS.md").read_text(encoding="utf-8")
-                self.assertIn("dispatch start TASK-NNN --harness claude", claude_rules)
+                self.assertIn("проверь поле `start_route`", claude_rules)
                 self.assertNotIn("--harness opencode", claude_rules)
                 self.assertIn("dispatch start TASK-NNN --harness opencode", agents_rules)
                 self.assertNotIn("--harness claude", agents_rules)
-                self.assertNotIn("dispatch queue", claude_rules)
-                self.assertEqual("dispatch queue" in agents_rules, enabled)
+                for rules in (claude_rules, agents_rules):
+                    self.assertEqual("dispatch queue" in rules, enabled)
                 for directory in (".claude", ".codex"):
                     skill = self.root / directory / "skills/start-task/SKILL.md"
                     start = skill.read_text(encoding="utf-8").split("## Шаг 1.", 1)[0]

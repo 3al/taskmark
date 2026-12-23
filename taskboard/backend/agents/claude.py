@@ -234,7 +234,9 @@ class Claude:
             "input": {"type": "user", "uuid": mid, "message": {"role": "user", "content": message.text}},
         })
         env = own_environment()
-        env["TASKMARK_EXECUTOR"] = f"{self.harness}:{address.session}"
+        # Ведущему, продолженному в фоне, нужны все его команды.
+        if not read_json(self._session(address) / "session.json").get("lead"):
+            env["TASKMARK_EXECUTOR"] = f"{self.harness}:{address.session}"
         env["TASKMARK_AGENT_TURN"] = mid
         # Без DETACHED_PROCESS: python из venv запускает второй процесс, и тому,
         # не найдя консоли, Windows открывала бы видимое окно на каждый ход.

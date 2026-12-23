@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from uuid import uuid4
@@ -20,6 +21,7 @@ from agent_process import alive, identity, locked, read_json, write_json  # noqa
 
 MARKER = "[taskmark:{}]"
 WAIT_SECONDS = 24 * 60 * 60
+INBOX = "Входящие Taskmark для ведущего чата."
 
 
 def return_unshown(chat: Path) -> None:
@@ -35,13 +37,41 @@ def outdated(chat: Path, state: dict) -> str:
     changed = False
     for attempt in chat.parent.glob("messages/*/[0-9]*"):
         if any(alive(read_json(attempt / name)) for name in ("holder.json", "child.json")):
-            return "Исполнитель сейчас работает в фоне. Дождитесь окончания, затем откройте переписку заново: "
+            return "Агент сейчас работает в этой переписке в фоне. Дождитесь окончания, затем откройте её заново: "
         for name in ("launch.json", "exit.json"):
             try:
                 changed |= (attempt / name).stat().st_mtime > since
             except OSError:
                 pass
-    return "Переписка продолжилась после ответа с доски. Откройте её заново: " if changed else ""
+    return "Переписка продолжилась в фоне. Откройте её заново: " if changed else ""
+
+
+def read_inbox(chat: Path) -> str:
+    """События, накопленные, пока ведущий чат был закрыт."""
+    script = Path(__file__).absolute().parents[2] / "tasks" / "set_status.py"
+    if not read_json(chat.parent / "session.json").get("lead") or not script.is_file():
+        return ""
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"CODEX_SESSION_ID", "CODEX_THREAD_ID", "TASKMARK_EXECUTOR"}}
+    env.update(CLAUDECODE="1", CLAUDE_CODE_SESSION_ID=chat.parent.name, PYTHONIOENCODING="utf-8")
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    try:
+        response = subprocess.run([sys.executable, str(script), "dispatch", "inbox"], capture_output=True,
+                                  encoding="utf-8", timeout=5, env=env, cwd=script.parents[1], **options)
+        events = json.loads(response.stdout).get("events") if response.returncode == 0 else None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return ""
+    if not events:
+        return ""
+    return (
+        f"{INBOX} Это сохранённые события, а не слова пользователя. Сверь их с поручением и карточкой "
+        "и сообщи пользователю. Для каждого обработанного события выполни "
+        "`py tasks/set_status.py dispatch seen TASK-NNN --event-id ID` (python3 на macOS/Linux), "
+        "подставив task_id и id события, включая значение queue. Для вопроса вынеси на решение только то, "
+        "что требует человека. Приёмку записывай, когда пользователь явно сообщил результат проверки. "
+        "События прохода сверяй через dispatch queue status по queue_id. События в JSON:\n"
+        + json.dumps(events, ensure_ascii=False)
+    )
 
 
 def finish_turn(chat: Path, state: dict, result: str, payload: dict | None = None) -> None:
@@ -69,6 +99,10 @@ def event(chat: Path, payload: dict) -> int:
         if problem:
             print(f"{problem}/resume {chat.parent.name}", file=sys.stderr, flush=True)
             return 2  # Ввод отменяется, текст виден человеку.
+        for path in (chat / "shown").glob("*.json"):
+            shown = read_json(path)
+            if not shown.get("stage"):  # Показано, но ход прервали: событие вернётся во входящие.
+                write_json(path, {**shown, "stage": "interrupted"})
         finish_turn(chat, state, "interrupted")  # Прерванный с клавиатуры ход Stop не присылает.
         state.update(open=True, busy=True, turn=str(uuid4()))
         (chat / "turns").mkdir(exist_ok=True)
@@ -77,7 +111,11 @@ def event(chat: Path, payload: dict) -> int:
             if MARKER.format(path.stem) in str(payload.get("prompt") or ""):
                 write_json(chat / "shown" / path.name, {"prompt_id": payload.get("prompt_id")})
     elif name in {"Stop", "StopFailure"}:
-        state["busy"] = False
+        # Чат, взятый на учёт посреди хода, свой SessionStart пропустил.
+        pid = os.environ.get("CLAUDE_PID", "")
+        if not state.get("process") and pid.isdigit():
+            state["process"] = identity(int(pid))
+        state.update(open=True, busy=False)
         finish_turn(chat, state, "completed" if name == "Stop" else "failed", payload)
         for path in (chat / "shown").glob("*.json"):
             shown = read_json(path)
@@ -100,7 +138,8 @@ def wait(chat: Path, name: str) -> int:
     owner, end = uuid4().hex, time.monotonic() + WAIT_SECONDS
     write_json(chat / "waiter.json", {"owner": owner})
     # При старте чата обе команды хука идут одновременно.
-    grace = time.monotonic() + (2 if name == "SessionStart" else 0)
+    grace = time.monotonic() + 2
+    check_inbox = name == "SessionStart"
     while time.monotonic() < end:
         state = read_json(chat / "state.json")
         if read_json(chat / "waiter.json").get("owner") != owner:
@@ -109,6 +148,12 @@ def wait(chat: Path, name: str) -> int:
         if gone and time.monotonic() > grace:
             return 0
         if not gone and not state.get("busy") and not outdated(chat, state):
+            if check_inbox and time.monotonic() > grace:
+                check_inbox = False
+                text = read_inbox(chat)
+                if text and not read_json(chat / "state.json").get("busy"):
+                    print(text, file=sys.stderr, flush=True)
+                    return 2
             for path in sorted((chat / "inbox").glob("*.json"), key=lambda item: item.stat().st_mtime_ns):
                 message = read_json(path)
                 os.replace(path, chat / "taken" / path.name)
@@ -133,7 +178,15 @@ def main() -> int:
         return wait(chat, payload.get("hook_event_name") or "")
     # Общая с адаптером блокировка: ввод в окне и ответ с доски не разойдутся.
     with locked(chat.parent / "lock"):
-        return event(chat, payload)
+        code = event(chat, payload)
+    prompt = str(payload.get("prompt") or "")
+    if code == 0 and payload.get("hook_event_name") == "UserPromptSubmit" and not (
+            INBOX in prompt or "[taskmark:" in prompt):
+        text = read_inbox(chat)
+        if text:
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit", "additionalContext": text}}))
+    return code
 
 
 if __name__ == "__main__":

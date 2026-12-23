@@ -1023,7 +1023,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       <span>
                         Автономный режим
                         <span className="block text-[11px] text-zinc-400">
-                          Чат поручает задачи отдельным агентам: одну или всю очередь. Ведущий чат пока только в Codex, исполнитель — Codex или Claude Code.
+                          Чат поручает задачи отдельным агентам: одну или всю очередь. Доступен в Codex и Claude Code.
                         </span>
                       </span>
                     </label>
