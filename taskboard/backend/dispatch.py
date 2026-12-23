@@ -38,7 +38,8 @@ FINISHED = f"state IN {FINISHED_STATES}"
 # Пауза карточки. Поручение остаётся тем же: сессия, папка и вопрос сохраняются.
 SUSPENDED = "suspended"
 # Приостановленное человеком или лимитом проект не занимает.
-WAITS_LIMIT = ("(state = 'idle' AND recovery_event IN "
+# Пустой recovery_event проверяем явно: NULL IN (...) даёт NULL, и условие с NOT перестаёт быть истинным.
+WAITS_LIMIT = ("(state = 'idle' AND recovery_event IS NOT NULL AND recovery_event IN "
                "(SELECT id FROM dispatch_events WHERE kind = 'recovery_limit'))")
 OCCUPIES = f"(NOT ({FINISHED}) AND state <> '{SUSPENDED}' AND NOT {WAITS_LIMIT})"
 DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}

@@ -3208,6 +3208,34 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertEqual(self.codex.sent[-1][0], session)
             self.assertEqual(self.state()["state"], "running")
 
+    def test_question_after_past_limit_keeps_project_busy(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.worker.tick()
+            self.open_reply_target(session)
+            self.codex.turn(session, self.state()["turn_id"], "completed")
+            self.worker.tick()
+            self.assertEqual(self.request_run("status")["dispatch"]["state"], "waiting")
+            with self.assertRaises(HTTPException) as refused:
+                self.request_run(task_id="TASK-041")
+            self.assertIn("TASK-042", refused.exception.detail)
+
+    def test_queue_waits_for_answer_after_past_limit(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        first = self.state()
+        with dispatch.store.connection() as db:
+            dispatch.Store._event(db, first["run_id"], "recovery_limit", "Лимит исчерпан.")
+        self.open_reply_target(first["session_id"])
+        self.codex.turn(first["session_id"], first["turn_id"], "completed")
+        self.tick_queue()
+        self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-042")
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+
     def test_pause_at_limit_waits_for_both(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
             session = self.fail_limit()
