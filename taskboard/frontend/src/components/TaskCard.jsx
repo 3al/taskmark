@@ -4,6 +4,7 @@ import { statusStyle } from '../statuses'
 import { taskType } from '../taskTypes'
 import { taskSize } from '../taskSizes'
 import { highlight } from '../highlight'
+import { INTEGRATION_LABELS } from '../integration'
 
 // Карточка задачи: draggable + droppable (дроп на карточку = вставка на её позицию)
 // Полоска простоя у левого края карточки. Работа у неё периферийная — «в этой
@@ -148,6 +149,15 @@ function DispatchBadge({ task }) {
     return (
       <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-xs font-medium text-emerald-200">
         <span aria-hidden="true">✓</span> Готово к проверке
+      </span>
+    )
+  }
+  if (task.dispatch_integration) {
+    return (
+      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
+        <span className={`size-1.5 rounded-full ${task.dispatch_integration === 'active' ? 'bg-current' : 'border border-current'}`}
+              aria-hidden="true" />
+        {INTEGRATION_LABELS[task.dispatch_integration]}
       </span>
     )
   }

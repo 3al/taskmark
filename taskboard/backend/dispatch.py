@@ -33,6 +33,8 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
+# После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
+INTEGRATION_PROBES = 3
 FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
 # Пауза карточки. Поручение остаётся тем же: сессия, папка и вопрос сохраняются.
@@ -222,6 +224,13 @@ class Store:
                     request_id TEXT NOT NULL, command TEXT NOT NULL,
                     PRIMARY KEY (queue_id, request_id)
                 );
+                CREATE TABLE IF NOT EXISTS dispatch_integrations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
+                    run_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_runs(id),
+                    state TEXT NOT NULL DEFAULT 'waiting', action_id TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_integration
+                    ON dispatch_integrations(tasks_dir, target) WHERE state <> 'waiting';
             """)
             if db.execute("PRAGMA user_version").fetchone()[0] < 14:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
@@ -950,6 +959,158 @@ class Store:
             VALUES (?, ?, ?, ?, ?, ?)
         """, (str(tasks_dir), task_id, str(cwd), f"taskmark/{key}", base, target))
         return Store._workspace(db, tasks_dir, task_id)
+
+    @staticmethod
+    def _drop_wakeup(db, entry) -> None:
+        # Отправленное сообщение остаётся: его исход сверяется по истории сессии.
+        db.execute("DELETE FROM dispatch_lead_actions WHERE id = ? AND state = 'queued'", (entry["action_id"],))
+
+    @staticmethod
+    def _leave_integration(db, entry) -> None:
+        """Освободить место. Вернувшийся исполнитель проверяет объединение заново."""
+        Store._drop_wakeup(db, entry)
+        db.execute("DELETE FROM dispatch_integrations WHERE id = ?", (entry["id"],))
+        if entry["state"] == "active":
+            db.execute("UPDATE dispatch_runs SET checks = NULL WHERE id = ? AND state <> 'ready'", (entry["run_id"],))
+
+    @staticmethod
+    def _advance_integrations(db) -> bool:
+        """Снять остановившихся с очереди и передать свободные места следующим.
+
+        waiting — ждёт, called — место отдано и исполнителя будят, active — вносит правки.
+        """
+        before = db.total_changes
+        for entry in db.execute("""
+            SELECT entry.*, run.state AS run_state, run.question_id, run.recovery_event, run.probe_step,
+                   action.state AS wakeup, EXISTS (
+                       SELECT 1 FROM dispatch_integrations other WHERE other.state = 'waiting'
+                       AND other.tasks_dir = entry.tasks_dir AND other.target = entry.target
+                   ) AS wanted
+            FROM dispatch_integrations entry JOIN dispatch_runs run ON run.id = entry.run_id
+            LEFT JOIN dispatch_lead_actions action ON action.id = entry.action_id
+            ORDER BY entry.id
+        """).fetchall():
+            idle = entry["run_state"] == "idle"
+            stopped = (entry["run_state"] in {*FINISHED_STATES, SUSPENDED} or entry["question_id"] is not None
+                       or (idle and entry["recovery_event"] is not None))
+            if entry["state"] == "active":
+                stopped = stopped or idle
+            elif entry["state"] == "called":
+                stopped = stopped or (idle and entry["wakeup"] not in {"queued", "verifying", "started"})
+            # Ответа на запрос разрешения или связи с сессией можно ждать часами.
+            # Место отдаём, только если оно кому-то нужно.
+            stuck = entry["wanted"] and (entry["run_state"] == "input" or (
+                entry["run_state"] == "reconcile" and entry["probe_step"] >= INTEGRATION_PROBES))
+            if stopped or (stuck and entry["state"] == "active"):
+                Store._leave_integration(db, entry)
+            elif stuck and entry["state"] == "called":
+                Store._drop_wakeup(db, entry)
+                db.execute("UPDATE dispatch_integrations SET state = 'waiting', action_id = NULL WHERE id = ?",
+                           (entry["id"],))
+        for entry in db.execute("""
+            SELECT MIN(entry.id) AS id, entry.run_id FROM dispatch_integrations entry
+            JOIN dispatch_runs run ON run.id = entry.run_id
+            WHERE entry.state = 'waiting' AND run.state IN ('idle', 'running') AND NOT EXISTS (
+                SELECT 1 FROM dispatch_integrations other WHERE other.state <> 'waiting'
+                AND other.tasks_dir = entry.tasks_dir AND other.target = entry.target)
+            GROUP BY entry.tasks_dir, entry.target
+        """).fetchall():
+            action = uuid4().hex
+            db.execute("""
+                INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state)
+                VALUES (?, ?, 'integrate', ?, '', 'idle')
+            """, (action, entry["run_id"], action))
+            db.execute("UPDATE dispatch_integrations SET state = 'called', action_id = ? WHERE id = ?",
+                       (action, entry["id"]))
+        return db.total_changes != before
+
+    def advance_integrations(self) -> bool:
+        if not self.path.is_file():
+            return False
+        with self.connection() as db:
+            if not db.execute("SELECT 1 FROM dispatch_integrations LIMIT 1").fetchone():
+                return False
+            db.execute("BEGIN IMMEDIATE")
+            return self._advance_integrations(db)
+
+    def join_integration(self, work: dict, run: dict) -> bool:
+        """Встать в очередь или занять своё место. False: правки вносит другая задача."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Команда пришла из сессии: ход идёт, даже если опрос его ещё не увидел.
+            db.execute(f"UPDATE dispatch_runs SET state = 'running' WHERE id = ? AND state IN ('idle', '{SUSPENDED}')",
+                       (run["id"],))
+            db.execute("""
+                INSERT INTO dispatch_integrations (tasks_dir, target, run_id) VALUES (?, ?, ?)
+                ON CONFLICT(run_id) DO NOTHING
+            """, (work["tasks_dir"], work["target"], run["id"]))
+            self._advance_integrations(db)
+            entry = db.execute("SELECT * FROM dispatch_integrations WHERE run_id = ?", (run["id"],)).fetchone()
+            if entry is None or entry["state"] == "waiting":
+                return False
+            if entry["state"] == "called":
+                self._drop_wakeup(db, entry)
+                db.execute("UPDATE dispatch_integrations SET state = 'active' WHERE id = ?", (entry["id"],))
+                db.execute("UPDATE dispatch_runs SET checks = NULL WHERE id = ?", (run["id"],))
+            return True
+
+    def holds_integration(self, work: dict, run: dict) -> bool:
+        """Есть ли место у задачи. Сдачу, начатую до появления очереди, принимаем на свободное."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            entry = db.execute("""
+                SELECT * FROM dispatch_integrations WHERE tasks_dir = ? AND target = ?
+                ORDER BY run_id = ? DESC, state = 'waiting' LIMIT 1
+            """, (work["tasks_dir"], work["target"], run["id"])).fetchone()
+            if entry:
+                return entry["run_id"] == run["id"] and entry["state"] == "active"
+            if not run["checks"]:
+                return False
+            db.execute("INSERT INTO dispatch_integrations (tasks_dir, target, run_id, state) VALUES (?, ?, ?, 'active')",
+                       (work["tasks_dir"], work["target"], run["id"]))
+            return True
+
+    def finish_integration(self, run: dict) -> None:
+        with self.connection() as db:
+            db.execute("DELETE FROM dispatch_integrations WHERE run_id = ?", (run["id"],))
+
+    def integration_busy(self, work: dict) -> bool:
+        """Вносит ли правки в ветку этой задачи кто-то из исполнителей."""
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM dispatch_integrations WHERE tasks_dir = ? AND target = ? AND state <> 'waiting'
+            """, (work["tasks_dir"], work["target"])).fetchone() is not None
+
+    def awaits_integration(self, run: dict) -> bool:
+        """Закончил ли исполнитель ход в ожидании очереди."""
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM dispatch_integrations entry
+                LEFT JOIN dispatch_lead_actions action ON action.id = entry.action_id
+                WHERE entry.run_id = ? AND (entry.state = 'waiting'
+                    OR (entry.state = 'called' AND action.state = 'queued'))
+            """, (run["id"],)).fetchone() is not None
+
+    def integrations(self, tasks_dir: Path) -> dict[str, dict]:
+        """Кто вносит правки и кто ждёт: состояние, место и номер задачи, занявшей ветку."""
+        if not self.path.is_file():
+            return {}
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT entry.target, entry.state, run.task_id FROM dispatch_integrations entry
+                JOIN dispatch_runs run ON run.id = entry.run_id WHERE entry.tasks_dir = ? ORDER BY entry.id
+            """, (str(tasks_dir),)).fetchall()
+        holders = {row["target"]: row["task_id"] for row in rows if row["state"] != "waiting"}
+        places: dict[str, int] = {}
+        result = {}
+        for row in rows:
+            waiting = row["state"] == "waiting"
+            if waiting:
+                places[row["target"]] = places.get(row["target"], 0) + 1
+            result[row["task_id"]] = {"state": "waiting" if waiting else "active",
+                                      "position": places[row["target"]] if waiting else 0,
+                                      "holder": holders.get(row["target"])}
+        return result
 
     def change_workspace(self, work: dict, *, record_acceptance: bool = False, accepted_in: str = "",
                          ending_review: int | None = None, review_note: Callable[[], None] | None = None,
@@ -1946,6 +2107,9 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
     if work is None:
         return None
     result = {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
+    place = store.integrations(tasks_dir.resolve()).get(task_id)
+    if place:
+        result["integration"] = place
     if work["phase"] in {"cleaning", "integrated", "discarded"}:
         run = store.find(tasks_dir, task_id)
         session = _workspace_session(work, run)
@@ -2040,6 +2204,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                 if len(deliveries) >= 2 and deliveries[-1]["kind"] == "ready" and deliveries[-2]["kind"] == "result":
                     run["result"] = deliveries[-2]["text"]
         active = run["state"] not in FINISHED_STATES
+        run["integration"] = store.integrations(tasks_dir.resolve()).get(task_id)
         if active:
             run["recovery"] = record["recovery"]
             if (record["recovery"] or {}).get("reason") == "limit":
@@ -2102,9 +2267,10 @@ def send_message(tasks_dir: Path, task_id: str, run_id: int, session_id: str,
 def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
     try:
         markers = store.board_markers(tasks_dir.resolve())
+        places = store.integrations(tasks_dir.resolve())
     except (OSError, sqlite3.Error):
         return
-    if not markers:
+    if not markers and not places:
         return
     review = _review_status(pipeline)
     for column in board["columns"]:
@@ -2117,6 +2283,8 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
                     task["dispatch_question"] = True
                 elif has_recovery:
                     task["dispatch_recovery"] = True
+                if task["id"] in places:
+                    task["dispatch_integration"] = places[task["id"]]["state"]
                 if state == "ready" and column["status"] == review:
                     task["dispatch_ready"] = True
 
@@ -2381,6 +2549,7 @@ def _prepare_delivery(work: dict, run: dict) -> None:
     if phase == "delivery_staging":
         tree = dispatch_git.stage_delivery(work)
         store.change_workspace(work, phase="prepared", base=work["merge_tip"], review_tree=tree, detail=None)
+        _prepare_on_new_tip(work, run, tip)
         return
     if phase == "delivery_conflict":
         tree = dispatch_git.finish_conflict(work)
@@ -2391,6 +2560,7 @@ def _prepare_delivery(work: dict, run: dict) -> None:
                      dispatch_git.commit(cwd, tree, merged_from, f"{work['task_id']}: правки к проверке"))
         store.change_workspace(work, phase="prepared", base=merged_from, review_tree=tree,
                                integration_commit=candidate, detail=None)
+        _prepare_on_new_tip(work, run, tip)
         return
     if phase == "published":
         work = {**work, "base": work["integration_commit"]}
@@ -2422,6 +2592,19 @@ def _prepare_delivery(work: dict, run: dict) -> None:
     _prepare_delivery(pending, run)
 
 
+def _prepare_on_new_tip(work: dict, run: dict, tip: str) -> None:
+    """Пока исполнитель стоял, место было у других: объединить правки с их результатом."""
+    if work["merge_tip"] != tip:
+        _prepare_delivery(store.workspace(Path(work["tasks_dir"]), work["task_id"]), run)
+
+
+def _wait_guidance(place: dict | None) -> str:
+    holder = f"Сейчас правки вносит {place['holder']}. " if place and place["holder"] else ""
+    position = f"Место в очереди: {place['position']}. " if place else ""
+    return (f"Задача ждёт интеграции. {holder}{position}Рабочая папка и ветка не изменились. "
+            "Закончите ход без сдачи и смены статуса. Taskmark продолжит эту сессию, когда подойдёт очередь.")
+
+
 def _record_delivery(work: dict) -> None:
     record = dict(work)
     if work["integration_commit"] == work["merge_tip"]:
@@ -2430,11 +2613,20 @@ def _record_delivery(work: dict) -> None:
     store.change_workspace(work, phase="published", detail=None)
 
 
+def _require_place(work: dict, run: dict) -> None:
+    if not store.holds_integration(work, run):
+        raise DispatchError("Место в очереди на интеграцию освобождено. "
+                            "Повторите dispatch prepare и проверки объединённого результата.")
+
+
 def _publish_delivery(work: dict, run: dict) -> None:
     if work["phase"] == "published":
         return
     if work["phase"] not in {"prepared", "publishing"} or not run["checks"]:
+        if work["phase"] in {"prepared", "publishing"}:
+            _require_place(work, run)
         raise DispatchError("Сначала подготовьте и проверьте объединённый результат.")
+    _require_place(work, run)
     if dispatch_git.snapshot(work) != work["review_tree"]:
         raise DispatchError("Правки изменились после подготовки. Повторите подготовку и проверки.")
     if work["phase"] == "prepared":
@@ -2449,6 +2641,7 @@ def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
         return
     if work["phase"] != "published" or not text or not run["checks"]:
         raise DispatchError("Укажите, где и как проверить подготовленную рабочую версию.")
+    _require_place(work, run)
     root = Path(work["tasks_dir"]).parent
     if dispatch_git.head(root, work["target"]) != work["integration_commit"]:
         raise DispatchError("Интеграционная ветка изменилась. Подготовьте версию заново.")
@@ -2457,6 +2650,7 @@ def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
         raise DispatchError("В интеграционной рабочей папке изменились отслеживаемые файлы.")
     store.update(run["id"], checks=f"{run['checks']}\n{text}")
     store.change_workspace(work, phase="delivered", detail=text)
+    store.finish_integration(run)
 
 
 def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str,
@@ -2501,7 +2695,12 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
             raise DispatchError("Сдачу выполняет исполнитель из рабочего этапа без открытых вопросов.")
         try:
             if operation == "prepare":
-                _prepare_delivery(work, run)
+                if work["phase"] not in (DELIVERY_PHASES | STARTABLE_WORKSPACES) - {"delivered", "confirmed"}:
+                    raise DispatchError("Рабочая копия уже передана на проверку.")
+                if not store.join_integration(work, run):
+                    place = store.integrations(tasks_dir).get(task_id)
+                    return {"guidance": _wait_guidance(place), **status(tasks_dir, task_id)}
+                _prepare_delivery(work, store.find(tasks_dir, task_id))
             elif operation == "integrate":
                 _publish_delivery(work, run)
             else:
@@ -2556,6 +2755,9 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
             if work["phase"] in DELIVERY_PHASES:
                 if work["phase"] not in {"prepared", "publishing", "published"} or tree != work["review_tree"]:
                     raise DispatchError("Сначала подготовьте актуальную рабочую версию.")
+                if not store.holds_integration(work, {**run, "checks": None}):
+                    raise DispatchError("Место в очереди на интеграцию освобождено. Повторите dispatch prepare, "
+                                        "затем проверки объединённого результата.")
             else:
                 store.change_workspace(work, review_tree=tree)
         if not store.update(run["id"], checks=text.strip(), checked=True):
@@ -2704,6 +2906,8 @@ class Worker:
 
     def tick(self) -> None:
         for work in self.store.pending_workspaces():
+            if work["phase"] != "cleaning" and self.store.integration_busy(work):
+                continue  # Принятый снимок внесём, когда исполнитель закончит сдачу.
             if not _is_offramp(work):
                 self._integrate(work)
         for run in self.store.waiting_limit():
@@ -2724,6 +2928,8 @@ class Worker:
                 self._start(run)
             else:
                 self._observe(run)
+        if self.store.advance_integrations() and self.on_change:
+            self.on_change()
         for session in self.store.review_message_sessions():
             if session["harness"] in self.agents:
                 self._observe_review_messages(session)
@@ -3027,7 +3233,7 @@ class Worker:
         except Rejected as exc:
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
-            if action and action["state"] == "queued":
+            if action and action["state"] == "queued" and action["kind"] != "integrate":
                 self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} не открыл исходную сессию. {exc}")
             if run["in_open_queue"] and run["turn_id"]:
                 reason = "busy" if isinstance(exc, Busy) else "unavailable"
@@ -3129,6 +3335,10 @@ class Worker:
         if self._finish_stopped(run, task["meta"], pipeline, outcome):
             if self.on_change is not None:
                 self.on_change()
+            return
+        if outcome == "completed" and not run["question_id"] and self.store.awaits_integration(run):
+            # Ход закончен по указанию Taskmark, разбирать ведущему нечего.
+            self._update_state(run, "idle", turn_id=turn.id, detail=None, recovery_event=None)
             return
         detail = {"failed": f"Ход {agent_name(run)} завершился ошибкой.", "interrupted": f"Ход {agent_name(run)} прерван."}.get(outcome)
         if turn.cause and (detail or not run["question_id"]):
@@ -3247,6 +3457,13 @@ class Worker:
         if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
             instruction = (f"Лимит {agent_name(run)} восстановлен. Продолжи в этой сессии с сохранённого шага. "
                            "Сверь карточку, имеющиеся правки и согласованные границы поручения.")
+        elif action["kind"] == "integrate":
+            instruction = (
+                "Подошла очередь на интеграцию. До сдачи ветку проекта больше никто из исполнителей не меняет. "
+                f"Выполни `py tasks/set_status.py dispatch prepare {task_id}`, проверь объединённый результат "
+                "и продолжай сдачу по скиллу handoff-task. Если сдавать рано, закончи ход: очередь перейдёт дальше. "
+                "Используй python3 на macOS/Linux."
+            )
         elif action["kind"] == "refresh":
             instruction = (
                 "Дай короткую сводку о сделанном, текущем шаге и препятствиях. "
@@ -3266,6 +3483,12 @@ class Worker:
             instruction = ("Пользователь просит продолжить прерванную работу в этой сессии. "
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
         return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}"
+
+    @staticmethod
+    def _may_deliver(run: dict) -> bool:
+        tasks_dir = Path(run["tasks_dir"])
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        return _may_continue(parse_task(tasks_dir, run["task_id"]), pipeline)
 
     def _resume_for_delivery(self, run: dict, snapshot: CodexSnapshot) -> None:
         """Сверить результат загрузки до захвата запроса и отправки."""
@@ -3321,6 +3544,8 @@ class Worker:
                                   or latest.id != run["turn_id"]):
             self.store.update_lead_action(action, "failed", detail="Исходный ход изменился. Сверьте состояние поручения.")
             return False
+        if kind == "integrate" and (run["question_id"] or not self._may_deliver(run)):
+            return False  # Пауза или конец маршрута снимут задачу с очереди.
         if snapshot.active:
             if kind in {"resume", "recover"}:
                 self.store.update_lead_action(action, "observing", latest.id)

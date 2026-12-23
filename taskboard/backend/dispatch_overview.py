@@ -399,6 +399,7 @@ def overview() -> dict:
         pipeline = load_pipeline(cfg)
         assignments = []
         titles = {}
+        places = dispatch.store.integrations(tasks_dir)
         queue = queues.get(path)
         if queue:
             lead = _participant("lead", queue["lead_harness"], queue["source_session_id"], observations, cutoff)
@@ -428,7 +429,7 @@ def overview() -> dict:
             assignments.append({
                 **dispatch.snapshot(run), **run_commands(run), "task_id": run["task_id"],
                 "title": task["meta"].get("title") or run["task_id"],
-                "display_state": state, "participants": participants, "recovery": run["recovery"],
+                "display_state": state, "integration": places.get(run["task_id"]), "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
                 **dispatch._dialogue_controls(run, task, pipeline, True, workspace["phase"] if workspace else None),

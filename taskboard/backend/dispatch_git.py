@@ -354,6 +354,8 @@ def stage_delivery(work: dict) -> str:
         raise WorkspaceError("Файлы изменились во время подготовки. Рабочие правки сохранены.")
     git(cwd, "reset", "--soft", work["source_commit"])
     git(cwd, "read-tree", work["review_tree"])
+    # Без сверки с диском Git считает файлы изменёнными и отказывается их обновить.
+    git(cwd, "update-index", "-q", "--refresh", check=False)
     git(cwd, "read-tree", "-m", "-u", work["review_tree"], target_tree)
     return target_tree
 

@@ -5,6 +5,7 @@ import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
 import CopyButton from './CopyButton'
 import { PauseMark } from './TaskCard'
+import { INTEGRATION_LABELS, integrationText } from '../integration'
 import { HARNESS_NAMES, chatOpening, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import './DispatcherPanel.css'
@@ -26,6 +27,14 @@ const STATES = {
   ready: ['Готово к проверке', 'green'],
   working: ['Работает', 'blue'],
   waiting: ['Ждёт ответа', 'amber'],
+  integration_active: [INTEGRATION_LABELS.active, 'blue'],
+  integration_waiting: [INTEGRATION_LABELS.waiting, 'neutral'],
+}
+
+// Место в очереди на интеграцию уточняет обычную работу, но не вопрос и не остановку
+function badgeState(run) {
+  const state = run.display_state || run.state
+  return run.integration && ['running', 'idle'].includes(state) ? `integration_${run.integration.state}` : state
 }
 
 const QUEUE_MODES = {
@@ -200,7 +209,7 @@ function Assignment({ project, run, selected, onSelect, showProject }) {
         {showProject ? `${project} · ` : ''}{run.task_id}
       </span>
       <strong>{run.title}</strong>
-      <StateBadge state={run.display_state || run.state} revision={revision} />
+      <StateBadge state={badgeState(run)} revision={revision} />
       {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
         <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
       )}
@@ -594,6 +603,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
   const viewGroup = useId()
   const state = run.display_state || run.state
   const attention = run.question || (state !== 'ready' && run.detail) || run.recovery?.text
+    || integrationText(run.integration)
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
   function chooseStage(id) {
@@ -613,7 +623,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
       </header>
       {(attention || state === 'ready') && (
         <div className="dispatcher-task-attention">
-          <StateBadge state={state} />
+          <StateBadge state={badgeState(run)} />
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (

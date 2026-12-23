@@ -960,6 +960,37 @@ test('на открытой доске метка поручения сменя�
   expect(boardArea().getByText('Готово к проверке')).toBeTruthy()
 })
 
+test('превью показывает, кто вносит правки и кто ждёт интеграции', async () => {
+  mockNetwork({
+    active: project,
+    boardResponse: jsonResponse({
+      config: { autonomy_enabled: true },
+      columns: [{ title: 'В работе', status: 'development', groups: [{ tasks: [
+        { id: 'TASK-041', title: 'Первая', dispatch_running: true, dispatch_integration: 'active' },
+        { id: 'TASK-042', title: 'Вторая', dispatch_integration: 'waiting' },
+        { id: 'TASK-043', title: 'Третья', dispatch_question: true, dispatch_integration: 'waiting' },
+      ] }] }],
+    }),
+  })
+  await act(async () => { render(<App />) })
+  const labels = /^(Есть вопрос|Агент работает|Вносит правки|Ждёт интеграции)$/
+  expect(boardArea().getAllByText(labels).map(mark => mark.textContent.trim().replace(/^\?/, '')))
+    .toEqual(['Вносит правки', 'Ждёт интеграции', 'Есть вопрос'])
+})
+
+test('панель диспетчера называет место в очереди и задачу, которая вносит правки', async () => {
+  const { dashboard } = mockDispatcher()
+  const [first, second] = dashboard.projects[0].runs
+  Object.assign(first, { question: null, dialogue: [], state: 'idle', display_state: 'idle',
+                         integration: { state: 'waiting', position: 1, holder: 'TASK-009' } })
+  Object.assign(second, { state: 'running', display_state: 'running',
+                          integration: { state: 'active', position: 0, holder: 'TASK-009' } })
+  const panel = await openDispatcher()
+  expect(panel.getAllByText('Ждёт интеграции').length).toBeGreaterThan(0)
+  expect(panel.getAllByText('Вносит правки').length).toBeGreaterThan(0)
+  expect(panel.getByText('Место в очереди на интеграцию: 1. Сейчас правки вносит TASK-009.')).toBeTruthy()
+})
+
 test('метка остановки поручения исчезает независимо от меток задачи', async () => {
   let dispatch = { dispatch_recovery: true }
   const changed = mockNetwork({
