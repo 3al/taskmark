@@ -10,12 +10,13 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from backend.agents import Message
+from backend.agents import LaunchFailed, Message, NotSent, Rejected
 from backend.agents import claude as claude_agent
 from backend.agents.claude import Claude
+from backend.agents.claude_executor import ClaudeExecutor
 
 FAKE = Path(__file__).with_name("fake_claude.py")
-HOOK = Path(__file__).parents[1] / "backend/agents/claude_hook.py"
+HOOK = Path(__file__).parents[1] / "templates/agentic/.claude/hooks/dispatch-chat.py"
 
 
 class ClaudeAgentTest(unittest.TestCase):
@@ -301,6 +302,94 @@ class ClaudeAgentTest(unittest.TestCase):
         self.assertEqual(second.wait(10), 0)
         self.hook("event", "SessionStart", source="startup", session_id=str(uuid4()))
         self.assertEqual(len(list(self.root.iterdir())), 1)
+
+    def executor(self):
+        agent = ClaudeExecutor(self.claude)
+        session = agent.start_session(self.cwd)
+        self.address = self.claude.open(self.cwd, session)
+        (self.root / session / "created").unlink()  # open() считает переданную сессию уже созданной.
+        return agent, session
+
+    def turn(self, agent, session, state):
+        def check():
+            turn = agent.read(session).latest
+            return turn if turn.state == state else None
+        return self.wait(check)
+
+    def test_executor_finds_its_turn_and_repeats_nothing(self):
+        agent, session = self.executor()
+        self.assertEqual(agent.read(session).turns, ())
+        first = agent.send(session, "РАБОТАЙ")
+        self.assertEqual(self.turn(agent, session, "running").id, first)
+        self.assertEqual(agent.send(session, "РАБОТАЙ"), first)
+        with self.assertRaises(NotSent):
+            agent.send(session, "Ответ")
+        (self.home / "release").touch()
+        self.turn(agent, session, "completed")
+        second = agent.send(session, "Ответ")
+        self.turn(agent, session, "completed")
+        restarted = ClaudeExecutor(self.adapter()).read(session)
+        self.assertEqual([turn.id for turn in restarted.turns], [first, second])
+        self.assertEqual(restarted.input_turn("РАБОТАЙ").id, first)
+        self.assertIsNone(restarted.input_turn("Не отправлялось"))
+        self.assertEqual((restarted.state, restarted.cwd, restarted.model[0]), ("idle", self.cwd, "claude-test"))
+        self.assertEqual(len(self.transcript()), 2)
+
+    def test_executor_reports_why_work_stopped(self):
+        agent, session = self.executor()
+        agent.send(session, "ОБРЫВ")
+        self.turn(agent, session, "interrupted")
+        agent.send(session, "ОТКАЗ")
+        turn = self.turn(agent, session, "completed")
+        self.assertTrue(turn.declined)
+        self.assertIn("Bash", turn.cause)
+        agent.send(session, "ЛИМИТ")
+        turn = self.turn(agent, session, "failed")
+        self.assertTrue(turn.limit)
+        reset, scope, detail = agent.limit(turn, time.time())
+        self.assertEqual((reset, scope), (None, None))
+        self.assertIn(time.strftime("%d.%m.%Y %H:%M", time.localtime(1797986400)), detail)
+        agent.send(session, "НЕ_ЗАПУСТИЛСЯ")
+        self.wait(lambda: "Команда запуска недоступна" in agent.read(session).latest.cause)
+        self.assertEqual(agent.read(session).latest.state, "failed")
+
+    def test_executor_message_waits_for_the_turn_and_gets_an_answer(self):
+        agent, session = self.executor()
+        first = agent.send(session, "РАБОТАЙ")
+        message = {"id": "m1", "text": "Как дела?", "consultation": 0}
+        with self.assertRaises(NotSent):
+            agent.send_message(session, message, first)
+        (self.home / "release").touch()
+        self.turn(agent, session, "completed")
+        mid = agent.send_message(session, message)
+        turn = self.turn(agent, session, "completed")
+        snapshot = agent.read(session)
+        self.assertEqual(snapshot.message_turn(message, None), mid)
+        self.assertIsNone(snapshot.message_turn(message, first))
+        self.assertEqual(snapshot.message_output(turn, message, [message]), [("message_answer", mid, "ответ 2")])
+
+    def test_work_finished_in_open_chat_replaces_the_interrupted_turn(self):
+        agent, session = self.executor()
+        agent.send(session, "ОБРЫВ")
+        self.turn(agent, session, "interrupted")
+        self.hook("event", "SessionStart", source="resume")
+        self.hook("event", "UserPromptSubmit", prompt="продолжай", prompt_id="p1")
+        chat = self.turn(agent, session, "running")
+        self.assertEqual(agent.read(session).state, "working")
+        with self.assertRaises(Rejected):
+            agent.interrupt(session, chat.id)
+        self.hook("event", "Stop", prompt_id="p1", last_assistant_message="Готово")
+        self.assertEqual(self.turn(agent, session, "completed").id, chat.id)
+        self.hook("event", "UserPromptSubmit", prompt="ещё", prompt_id="p2")
+        self.hook("event", "SessionEnd", reason="other")
+        self.turn(agent, session, "interrupted")
+
+    def test_executor_uses_personal_launch_command(self):
+        with patch("backend.config.launch_command", return_value=[str(self.dir / "нет-команды")]):
+            with self.assertRaisesRegex(LaunchFailed, "нет-команды"):
+                ClaudeExecutor(Claude(self.root)).start_session(self.cwd)
+        with self.assertRaises(Rejected):
+            ClaudeExecutor(self.claude).read(str(uuid4()))
 
 
 if __name__ == "__main__":

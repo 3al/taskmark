@@ -1,7 +1,7 @@
 """Хук Claude Code: состояние открытого чата и уведомления Taskmark в нём.
 
-`event` записывает начало и конец хода и подтверждает показ уведомления.
-`wait` ждёт уведомление в фоне и будит свободный чат кодом 2 (asyncRewake).
+Без параметров записывает начало и конец хода и подтверждает показ уведомления.
+С параметром `wait` ждёт уведомление в фоне и будит свободный чат кодом 2 (asyncRewake).
 Чужие сессии, которых Taskmark не ведёт, пропускаются.
 """
 
@@ -44,6 +44,16 @@ def outdated(chat: Path, state: dict) -> str:
     return "Переписка продолжилась после ответа с доски. Откройте её заново: " if changed else ""
 
 
+def finish_turn(chat: Path, state: dict, result: str, payload: dict | None = None) -> None:
+    """Записать исход хода, который человек вёл в самом чате."""
+    path = chat / "turns" / f"{state.pop('turn', '')}.json"
+    record = read_json(path)
+    if record:
+        write_json(path, {**record, "state": result,
+                          "answer": (payload or {}).get("last_assistant_message") or "",
+                          "model": (payload or {}).get("model") or ""})
+
+
 def event(chat: Path, payload: dict) -> int:
     name = payload.get("hook_event_name")
     state = read_json(chat / "state.json")
@@ -51,19 +61,24 @@ def event(chat: Path, payload: dict) -> int:
         pid = os.environ.get("CLAUDE_PID", "")
         state = {"open": True, "process": identity(int(pid)) if pid.isdigit() else None,
                  "busy": state.get("busy", False) if payload.get("source") == "compact" else False,
-                 "opened": state.get("opened", 0) if payload.get("source") == "compact" else time.time()}
+                 "opened": state.get("opened", 0) if payload.get("source") == "compact" else time.time(),
+                 **({"turn": state["turn"]} if payload.get("source") == "compact" and state.get("turn") else {})}
         return_unshown(chat)
     elif name == "UserPromptSubmit":
         problem = outdated(chat, state)
         if problem:
             print(f"{problem}/resume {chat.parent.name}", file=sys.stderr, flush=True)
             return 2  # Ввод отменяется, текст виден человеку.
-        state.update(open=True, busy=True)
+        finish_turn(chat, state, "interrupted")  # Прерванный с клавиатуры ход Stop не присылает.
+        state.update(open=True, busy=True, turn=str(uuid4()))
+        (chat / "turns").mkdir(exist_ok=True)
+        write_json(chat / "turns" / f"{state['turn']}.json", {"started": time.time()})
         for path in (chat / "taken").glob("*.json"):
             if MARKER.format(path.stem) in str(payload.get("prompt") or ""):
                 write_json(chat / "shown" / path.name, {"prompt_id": payload.get("prompt_id")})
     elif name in {"Stop", "StopFailure"}:
         state["busy"] = False
+        finish_turn(chat, state, "completed" if name == "Stop" else "failed", payload)
         for path in (chat / "shown").glob("*.json"):
             shown = read_json(path)
             if not shown.get("stage") and shown.get("prompt_id") == payload.get("prompt_id"):
@@ -72,6 +87,7 @@ def event(chat: Path, payload: dict) -> int:
                                   "model": payload.get("model") or ""})
         return_unshown(chat)
     elif name == "SessionEnd":
+        finish_turn(chat, state, "interrupted")
         state.update(open=False, busy=False)
         return_unshown(chat)
     else:
@@ -113,7 +129,7 @@ def main() -> int:
     chat = root / session / "chat"
     if not chat.is_dir():
         return 0
-    if sys.argv[1] == "wait":
+    if sys.argv[1:2] == ["wait"]:
         return wait(chat, payload.get("hook_event_name") or "")
     # Общая с адаптером блокировка: ввод в окне и ответ с доски не разойдутся.
     with locked(chat.parent / "lock"):

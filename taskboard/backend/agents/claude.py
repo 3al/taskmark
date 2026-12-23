@@ -94,18 +94,24 @@ class Claude:
     def __init__(self, root: Path | None = None, command: list[str] | None = None,
                  permission_mode: str = "auto"):
         self.root = root or config.GLOBAL_DIR / "agents" / "claude"
-        self.command = command or ["claude"]
+        self._configured = command
         self.permission_mode = permission_mode
         # Локальная среда одна, сессии различает профиль Claude Code.
         self.connection = os.environ.get("CLAUDE_CONFIG_DIR", "")
+
+    @property
+    def command(self) -> list[str]:
+        """Команда читается перед каждым запуском: её меняют в настройках."""
+        return self._configured or config.launch_command("claude")
 
     def _session(self, address: Address) -> Path:
         return self.root / str(UUID(address.session))
 
     def _command(self) -> list[str] | None:
         """Заданная команда либо отказ. Штатный CLI вместо неё не вызывается."""
-        executable = shutil.which(self.command[0])
-        return [executable, *self.command[1:]] if executable else None
+        command = self.command
+        executable = shutil.which(command[0])
+        return [executable, *command[1:]] if executable else None
 
     def check(self, cwd: Path) -> str | None:
         if self._command() is None:
