@@ -636,3 +636,45 @@ test('у каждой стороны видна своя среда, а кома
   expect(screen.getByRole('button', { name: 'Ведущий · Codex' }).title)
     .toBe('Скопировать /resume ведущего и вставить в Codex')
 })
+
+const terminal = (command) => ({ command, terminal: 'PowerShell' })
+
+test('чат Claude Code открывает готовая команда терминала, чат Codex — /resume', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const dispatch = { state: 'running', harness: 'claude', lead_harness: 'claude', session_id: 'executor',
+                     source_session_id: 'lead', executor_open: terminal('команда исполнителя'),
+                     lead_open: terminal('команда ведущего') }
+  const show = (run) => {
+    vi.stubGlobal('fetch', vi.fn(async (url) => ({ ok: true, json: async () =>
+      String(url).includes('/dispatch/') ? { dispatch: run } : { id: 'TASK-042', meta: {}, body: '', dispatch: run } })))
+    return render(<TaskModal taskId="TASK-042" autonomyEnabled onClose={() => {}} />)
+  }
+  const view = show(dispatch)
+  const executor = await screen.findByRole('button', { name: 'Исполнитель · Claude Code' })
+  expect(executor.title).toBe('Скопировать команду запуска исполнителя и вставить в PowerShell')
+  fireEvent.click(executor)
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('команда исполнителя'))
+  fireEvent.click(screen.getByRole('button', { name: 'Ведущий · Claude Code' }))
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('команда ведущего'))
+  view.unmount()
+
+  show({ ...dispatch, lead_harness: 'codex', lead_open: null })
+  const lead = await screen.findByRole('button', { name: 'Ведущий · Codex' })
+  expect(lead.title).toBe('Скопировать /resume ведущего и вставить в Codex')
+  fireEvent.click(lead)
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('/resume lead'))
+})
+
+test('историю Claude Code после очистки открывает команда терминала', async () => {
+  const workspace = { phase: 'integrated', detail: null, cwd: 'D:\\папка', session_id: 'accepted', harness: 'claude',
+                      executor_open: terminal('команда истории') }
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch: null, workspace }) }))
+  open()
+  const panel = await screen.findByRole('region', { name: 'Рабочая копия задачи' })
+  expect(within(panel).getByText('Чтобы открыть историю, вставьте команду в PowerShell.')).toBeTruthy()
+  fireEvent.click(within(panel).getByRole('button', { name: 'Скопировать команду запуска' }))
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('команда истории'))
+})

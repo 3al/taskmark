@@ -549,7 +549,10 @@ test('после приёмки папки свёрнуты, счётчик ра
 test('участники и команда открытия чата названы по своим средам', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)
-  Object.assign(run, { harness: 'claude', lead_harness: 'codex' })
+  Object.assign(run, { harness: 'claude', lead_harness: 'codex', lead_open: null,
+                       executor_open: { command: 'команда запуска', terminal: 'PowerShell' } })
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
   run.participants[0].harness = 'codex'
   run.participants[1].harness = 'claude'
   const dialog = await openDispatcher()
@@ -557,7 +560,9 @@ test('участники и команда открытия чата назва�
   expect(people[0].textContent).toContain('ВедущийCodex')
   expect(people[1].textContent).toContain('ИсполнительClaude Code')
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
-  expect(dialog.getByText('Вставьте в Claude Code')).toBeTruthy()
+  expect(dialog.getByText('Вставьте в PowerShell')).toBeTruthy()
+  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' })))
+  expect(writeText).toHaveBeenCalledWith('команда запуска')
   fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
   expect(dialog.getByText('Вставьте в Codex')).toBeTruthy()
 })

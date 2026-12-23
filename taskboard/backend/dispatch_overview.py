@@ -10,6 +10,7 @@ from pathlib import Path
 
 from backend import config, dispatch, registry
 from backend.board_parser import parse_board
+from backend.chat_open import run_commands
 from backend.stall import annotate_stall, stall_of
 from backend.statuses import load_pipeline
 from backend.task_parser import parse_task
@@ -425,7 +426,7 @@ def overview() -> dict:
             stages, events = _timeline(run, state, executor["state"] == "working")
             workspace = dispatch.store.workspace(tasks_dir, run["task_id"]) if run["state"] == "ready" else None
             assignments.append({
-                **dispatch.snapshot(run), "task_id": run["task_id"],
+                **dispatch.snapshot(run), **run_commands(run), "task_id": run["task_id"],
                 "title": task["meta"].get("title") or run["task_id"],
                 "display_state": state, "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,

@@ -14,7 +14,7 @@ import { useListKeys } from '../listKeys'
 import { taskBody, taskCopyText } from '../taskText'
 import AssigneeField from './AssigneeField'
 import CopyButton from './CopyButton'
-import { HARNESS_NAMES, harnessName } from '../harness'
+import { HARNESS_NAMES, chatOpening, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
@@ -181,6 +181,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   }
   const agent = harnessName(run.harness)
   const canResume = run.harness in HARNESS_NAMES && run.session_id
+  const lead = chatOpening(run.lead_harness, run.source_session_id, run.lead_open)
+  const executor = chatOpening(run.harness, run.session_id, run.executor_open)
   const hasLead = run.source_session_id && run.source_session_id !== run.session_id
   const canAnswer = run.state === 'waiting' && canResume
   const hasQuestion = Boolean(run.question)
@@ -228,16 +230,16 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {(canResume || hasLead) && (
-        <div role="group" aria-label="Скопировать /resume" className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
-          <span className="font-mono">/resume</span>
+        <div role="group" aria-label="Открыть чат" className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
+          <span>Открыть чат:</span>
           {hasLead && (
-            <CopyButton text={`/resume ${run.source_session_id}`} label={`Ведущий · ${harnessName(run.lead_harness)}`}
-                        title={`Скопировать /resume ведущего и вставить в ${harnessName(run.lead_harness)}`}
+            <CopyButton text={lead.command} label={`Ведущий · ${harnessName(run.lead_harness)}`}
+                        title={`Скопировать ${lead.name} ведущего и вставить в ${lead.place}`}
                         className="border border-zinc-700" />
           )}
           {canResume && (
-            <CopyButton text={`/resume ${run.session_id}`} label={`Исполнитель · ${agent}`}
-                        title={`Скопировать /resume исполнителя и вставить в ${agent}`}
+            <CopyButton text={executor.command} label={`Исполнитель · ${agent}`}
+                        title={`Скопировать ${executor.name} исполнителя и вставить в ${executor.place}`}
                         className="border border-zinc-700" />
           )}
         </div>
@@ -294,6 +296,7 @@ const WORKSPACE_LABELS = {
 function WorkspaceStatus({ workspace, showSession }) {
   const { phase, detail, cwd, session_id: session } = workspace
   const agent = harnessName(workspace.harness)
+  const opening = chatOpening(workspace.harness, session, workspace.executor_open)
   return (
     <DispatchSection label="Рабочая копия задачи" heading={WORKSPACE_LABELS[phase] || 'Рабочая копия задачи'}
                      colors="border-zinc-700">
@@ -303,11 +306,12 @@ function WorkspaceStatus({ workspace, showSession }) {
       )}
       {showSession && session && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <CopyButton text={`/resume ${session}`} title="Скопировать /resume"
-                      label="Скопировать /resume" className="border border-zinc-600" />
+          <CopyButton text={opening.command} title={`Скопировать ${opening.name}`}
+                      label={`Скопировать ${opening.name}`} className="border border-zinc-600" />
           <span className="text-xs text-zinc-400">
-            Чтобы открыть историю, вставьте команду в {agent}, запущенный из основной папки проекта.
-            Если {agent} спросит, выберите текущую папку.
+            {workspace.executor_open
+              ? `Чтобы открыть историю, вставьте команду в ${opening.place}.`
+              : `Чтобы открыть историю, вставьте команду в ${agent}, запущенный из основной папки проекта. Если ${agent} спросит, выберите текущую папку.`}
           </span>
         </div>
       )}
