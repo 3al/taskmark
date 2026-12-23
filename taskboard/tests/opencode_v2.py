@@ -16,6 +16,24 @@ from pathlib import Path
 NODE = shutil.which("node")
 
 _RUNNER = r"""
+import childProcess from "node:child_process"
+import { syncBuiltinESMExports } from "node:module"
+
+// Плагин отсоединяет процессы и не ждёт их, а тест убирает за собой папку,
+// которую они держат: раннер запоминает каждый и выходит после последнего.
+const children = []
+const spawn = childProcess.spawn
+childProcess.spawn = (...args) => {
+  const child = spawn(...args)
+  const exited = new Promise((resolve) => {
+    child.once("exit", resolve)
+    child.once("error", resolve)
+  })
+  children.push({ child, exited })
+  return child
+}
+syncBuiltinESMExports()
+
 const [plugin, dir, eventsJson, delayText, operation, sessionInfo] = process.argv.slice(2)
 const state = { events: JSON.parse(eventsJson), hooks: {} }
 const delay = Number(delayText)
@@ -81,6 +99,11 @@ if (operation) {
 }
 console.log(JSON.stringify({ hooks: Object.keys(state.hooks), result }))
 if (cleanup) await cleanup()
+// Неудачный запуск добавляет в список следующую попытку, поэтому обход по месту
+for (const { child, exited } of children) {
+  child.ref()
+  await exited
+}
 """
 
 
@@ -89,6 +112,8 @@ def run_v2_plugin(root: Path, source: Path, events: list[dict] | None = None,
                   cwd: Path | None = None,
                   session_info: dict | None = None) -> subprocess.CompletedProcess:
     """Загрузить копию плагина и вернуть результат запуска Node.
+
+    Возврат означает, что вышли и процессы, запущенные плагином через ``spawn``.
 
     Копия нужна, чтобы разрешение ``@opencode/plugin`` шло через временный
     ``node_modules``, а не через зависимости разрабатываемого репозитория.
