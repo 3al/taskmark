@@ -437,9 +437,9 @@ test('карточка показывает рабочую папку и авт�
 
 test.each([
   ['idle', { state: 'waiting', position: 2, holder: 'TASK-041' }, 'Ждёт интеграции',
-    'Место в очереди на интеграцию: 2. Сейчас правки вносит TASK-041.'],
-  ['running', { state: 'active', position: 0, holder: 'TASK-042' }, 'Codex выполняет поручение',
-    'Вносит правки в интеграционную ветку.'],
+    'Место в очереди на интеграцию: 2. Сейчас идёт интеграция TASK-041.'],
+  ['running', { state: 'active', position: 0, holder: 'TASK-042', branch: 'release/next' }, 'Codex выполняет поручение',
+    'Идёт интеграция: объединяет правки с release/next и проверяет.'],
 ])('карточка показывает место в очереди на интеграцию (%s)', async (state, integration, heading, text) => {
   const dispatch = { state, integration, harness: 'codex', session_id: 'session-local' }
   fetch.mockImplementation(async (url) => ({

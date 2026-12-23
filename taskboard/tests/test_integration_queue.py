@@ -24,7 +24,7 @@ class IntegrationQueueTest(unittest.TestCase):
     del name
 
     def setUp(self):
-        Base.setUp(self)
+        test_dispatch.DispatchTest.setUp(self)
         self.enable()
         self.sessions, self.folders = {}, {}
 
@@ -245,6 +245,37 @@ class IntegrationQueueTest(unittest.TestCase):
             self.deliver("integrate", FIRST)
         self.complete_delivery(FIRST)
 
+    def test_executor_stopped_after_its_commit_delivers_on_the_fresh_branch(self):
+        self.executors(FIRST, SECOND)
+        self.deliver("prepare", FIRST)
+        self.deliver("checked", FIRST, "Проверено")
+        self.deliver("integrate", FIRST)
+        own = self.git("rev-parse", "dev")
+        self.deliver("prepare", SECOND)
+        self.finish_turn(SECOND)
+        self.finish_turn(FIRST)
+        self.ticks()
+        self.deliver("prepare", SECOND)
+        self.complete_delivery(SECOND)
+        other = self.git("rev-parse", "dev")
+        self.assertNotEqual(other, own)
+
+        with self.assertRaises(HTTPException):
+            self.deliver("delivered", FIRST, "Доска запущена")
+        self.assertEqual(self.deliver("prepare", FIRST)["workspace"]["phase"], "prepared")
+        self.assertEqual(self.place(FIRST), ("active", 0, FIRST))
+        self.assertTrue((self.folders[FIRST] / f"{SECOND}.txt").is_file())
+        with self.assertRaises(HTTPException):
+            self.deliver("integrate", FIRST)
+        self.complete_delivery(FIRST)
+
+        self.assertEqual(self.git("rev-parse", "dev"), other)  # Второго коммита задачи нет.
+        card = (self.tasks / f"{FIRST}-fixture.md").read_text(encoding="utf-8")
+        history = [line for line in card.split("## История коммитов")[1].splitlines() if line.startswith("- `")]
+        self.assertEqual(len(history), 1)
+        self.assertIn(self.git("rev-parse", "--short=7", own), history[0])
+        self.assertEqual(self.request_run("status", task_id=FIRST)["workspace"]["phase"], "delivered")
+
     def test_conflict_interrupted_by_a_question_is_merged_with_the_new_tip(self):
         self.executors(FIRST, SECOND)
         change = self.folders[FIRST] / "message.txt"
@@ -384,7 +415,8 @@ class IntegrationQueueTest(unittest.TestCase):
 
         runs = {run["task_id"]: run for run in api.api_dispatch_overview()["projects"][0]["runs"]}
         for shown in (runs[SECOND], api.api_task(SECOND)["dispatch"], api.api_dispatch_state(SECOND)["dispatch"]):
-            self.assertEqual(shown["integration"], {"state": "waiting", "position": 1, "holder": FIRST})
+            self.assertEqual(shown["integration"], {"state": "waiting", "position": 1, "holder": FIRST,
+                                                    "branch": "dev"})
         self.assertEqual(runs[FIRST]["integration"]["state"], "active")
 
         self.complete_delivery(FIRST)
@@ -433,6 +465,9 @@ class IntegrationQueueTest(unittest.TestCase):
         card.write_text(card.read_text(encoding="utf-8").replace("status: todo", "status: development"),
                         encoding="utf-8")
         self.assertEqual(run("prepare", source=session)["workspace"]["phase"], "prepared")
+
+
+del Base  # Иначе раннер ещё раз соберёт отсюда все тесты диспетчера.
 
 
 if __name__ == "__main__":

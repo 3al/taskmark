@@ -1092,7 +1092,7 @@ class Store:
             """, (run["id"],)).fetchone() is not None
 
     def integrations(self, tasks_dir: Path) -> dict[str, dict]:
-        """Кто вносит правки и кто ждёт: состояние, место и номер задачи, занявшей ветку."""
+        """Кто вносит правки и кто ждёт: состояние, место, номер задачи, занявшей ветку, и имя ветки."""
         if not self.path.is_file():
             return {}
         with self.connection() as db:
@@ -1109,7 +1109,8 @@ class Store:
                 places[row["target"]] = places.get(row["target"], 0) + 1
             result[row["task_id"]] = {"state": "waiting" if waiting else "active",
                                       "position": places[row["target"]] if waiting else 0,
-                                      "holder": holders.get(row["target"])}
+                                      "holder": holders.get(row["target"]),
+                                      "branch": row["target"].removeprefix("refs/heads/")}
         return result
 
     def change_workspace(self, work: dict, *, record_acceptance: bool = False, accepted_in: str = "",
@@ -2599,7 +2600,7 @@ def _prepare_on_new_tip(work: dict, run: dict, tip: str) -> None:
 
 
 def _wait_guidance(place: dict | None) -> str:
-    holder = f"Сейчас правки вносит {place['holder']}. " if place and place["holder"] else ""
+    holder = f"Сейчас идёт интеграция {place['holder']}. " if place and place["holder"] else ""
     position = f"Место в очереди: {place['position']}. " if place else ""
     return (f"Задача ждёт интеграции. {holder}{position}Рабочая папка и ветка не изменились. "
             "Закончите ход без сдачи и смены статуса. Taskmark продолжит эту сессию, когда подойдёт очередь.")
