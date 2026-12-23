@@ -1146,7 +1146,7 @@ def api_task(task_id: str) -> dict:
     task["dispatch_enabled"] = dispatch.enabled(tasks_dir)
     task["dispatch"] = dispatch.visible_state(tasks_dir, task_id, task_status=task["meta"].get("status", ""),
                                                pipeline=pipeline)
-    workspace = dispatch.workspace_status(tasks_dir, task_id)
+    workspace = dispatch.workspace_view(tasks_dir, task_id)
     if task["dispatch_enabled"] or workspace:
         task["workspace"] = workspace
     return task
@@ -1352,7 +1352,7 @@ def api_dispatch_state(task_id: str) -> dict:
     """Текущее состояние поручения и открытый вопрос в карточке."""
     tasks_dir, _ = _ctx()
     return {"dispatch": dispatch.visible_state(tasks_dir, task_id),
-            "workspace": dispatch.workspace_status(tasks_dir, task_id)}
+            "workspace": dispatch.workspace_view(tasks_dir, task_id)}
 
 
 @app.post("/api/dispatch/{task_id}/accept")

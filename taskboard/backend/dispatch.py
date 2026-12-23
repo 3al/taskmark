@@ -22,6 +22,7 @@ from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected,
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
+from backend.chat_open import chat_command, run_commands
 from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
 from backend.proc import no_window_flags
 from backend.requirements import confirm_requirements
@@ -1944,12 +1945,21 @@ def workspace_status(tasks_dir: Path, task_id: str) -> dict | None:
     if work is None:
         return None
     result = {key: work[key] for key in ("cwd", "branch", "phase", "detail", "integration_commit")}
-    if work["phase"] in {"cleaning", "integrated"}:
+    if work["phase"] in {"cleaning", "integrated", "discarded"}:
         run = store.find(tasks_dir, task_id)
         session = _workspace_session(work, run)
         if session:
             result.update(session_id=session, harness=run["harness"])
     return result
+
+
+def workspace_view(tasks_dir: Path, task_id: str) -> dict | None:
+    """Рабочая копия для карточки: вместе с командой, открывающей историю исполнителя."""
+    work = workspace_status(tasks_dir, task_id)
+    if work and work.get("session_id"):
+        work["executor_open"] = chat_command(work["harness"], work["session_id"],
+                                             Path(work["cwd"]), tasks_dir.resolve().parent)
+    return work
 
 
 def _dialogue_entry(kind: str, entry: dict) -> dict:
@@ -2009,6 +2019,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         run = snapshot(record)
         if not run:
             return None
+        run.update(run_commands(record))
         task = parse_task(tasks_dir, task_id)
         pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
         workspace = store.workspace(tasks_dir.resolve(), task_id) if run["state"] == "ready" else None

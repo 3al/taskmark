@@ -4,7 +4,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import subprocess
 import sys
 from threading import Thread
 import time
@@ -19,6 +21,7 @@ from backend.agents import claude as claude_agent
 from backend.agents.claude import Claude
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent
+from backend.chat_open import chat_command
 from backend.notes import append_note
 from tests import test_claude_agent, test_dispatch
 
@@ -29,6 +32,7 @@ class ClaudeDispatchTest(unittest.TestCase):
     project, write_trust, task = Base.project, Base.write_trust, Base.task
     request_run, enable, state, git = Base.request_run, Base.enable, Base.state, Base.git
     send_reply, send_message, run_script = Base.send_reply, Base.send_message, Base.run_script
+    cancel_fixture, task_status = Base.cancel_fixture, Base.task_status
     queue_board, queue_command, start_queue = Base.queue_board, Base.queue_command, Base.start_queue
     hook, transcript = (test_claude_agent.ClaudeAgentTest.hook,
                         test_claude_agent.ClaudeAgentTest.transcript)
@@ -399,6 +403,92 @@ class ClaudeDispatchTest(unittest.TestCase):
             self.request_run(operation, text, session)
         self.task("TASK-042", "testing")
         self.until(lambda run: run["state"] == "ready")
+
+    def run_copied(self, command, home):
+        """Вставить команду в терминал текущей системы из посторонней папки."""
+        shell = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
+                 if os.name == "nt" else ["sh", "-c", command])
+        subprocess.run(shell, cwd=home, check=True, capture_output=True, timeout=60)
+        return json.loads((home / "вызов.json").read_text("utf-8"))
+
+    def cards(self):
+        """Команды из карточки и из панели диспетчера."""
+        card = api.api_dispatch_state("TASK-042")["dispatch"]
+        [panel] = api.api_dispatch_overview()["projects"][0]["runs"]
+        for key in ("lead_open", "executor_open"):
+            self.assertEqual(card[key], panel[key])
+        return card
+
+    def test_copied_command_opens_chat_in_its_folder(self):
+        chat = self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        run = self.until(lambda run: run["session_id"])
+        home = self.data / "папка с пробелом и 'кавычкой'"
+        home.mkdir()
+        program = home / "моя обёртка.py"
+        program.write_text("import json, os, pathlib, sys\n"
+                           "pathlib.Path(__file__).with_name('вызов.json').write_text("
+                           "json.dumps([os.getcwd(), sys.argv[1:]]), 'utf-8')\n", encoding="utf-8")
+        api.api_save_config(api.ConfigIn(updates={"launch_commands": {
+            "claude": f'"{sys.executable}" "{program}" --мой "два слова" -a.b'}}))
+        card = self.cards()
+        self.assertEqual(card["executor_open"]["terminal"], "PowerShell" if os.name == "nt" else "терминал")
+        own = ["--мой", "два слова", "-a.b", "--resume"]
+        cwd, args = self.run_copied(card["executor_open"]["command"], home)
+        self.assertEqual((Path(cwd).resolve(), args), (Path(run["cwd"]).resolve(), [*own, run["session_id"]]))
+        cwd, args = self.run_copied(card["lead_open"]["command"], home)
+        self.assertEqual((Path(cwd).resolve(), args), (self.tasks.parent.resolve(), [*own, chat]))
+        # Личная команда нужна только человеку: агентам и в их журналы она не попадает
+        self.assertNotIn("обёртка", json.dumps(self.request_run("status"), ensure_ascii=False))
+
+    def assert_history_opens_from_project(self, run):
+        cwd = Path(run["cwd"])
+        end = time.monotonic() + 15
+        while cwd.exists() and time.monotonic() < end:
+            self.worker.tick()
+            time.sleep(.05)
+        self.assertFalse(cwd.exists())
+        self.worker.tick()
+        command = api.api_dispatch_state("TASK-042")["workspace"]["executor_open"]["command"]
+        self.assertIn(str(self.tasks.parent), command)
+        self.assertNotIn(cwd.name, command)
+        self.assertTrue(command.endswith(f"claude --resume {run['session_id']}"), command)
+
+    def test_history_of_accepted_task_opens_from_project(self):
+        session = self.launch()
+        run = self.until(lambda run: run["state"] == "idle")
+        (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.task("TASK-042", "development")
+        self.deliver(session)
+        self.request_run("confirm", "Проверил")
+        self.task("TASK-042", "done")
+        self.request_run("cleanup", source="reviewer")
+        self.assert_history_opens_from_project(run)
+
+    def test_history_of_cancelled_task_opens_from_project(self):
+        self.launch()
+        run = self.until(lambda run: run["state"] == "idle")
+        self.cancel_fixture()
+        self.assert_history_opens_from_project(run)
+
+    def test_codex_chat_has_no_terminal_command(self):
+        self.enable()
+        self.request_run(text="Возьми", executor_harness="claude")
+        card = self.cards()
+        self.assertIsNone(card["lead_open"])
+
+    def test_open_command_text_for_each_system(self):
+        folder = self.data / "it's [мой] проект"
+        folder.mkdir()
+        api.api_save_config(api.ConfigIn(updates={"launch_commands": {}}))
+        self.assertEqual(chat_command("claude", "id-1", folder, windows=False)["command"],
+                         f"cd {shlex.quote(str(folder))} && claude --resume id-1")
+        quoted = str(folder).replace("'", "''")
+        self.assertEqual(chat_command("claude", "id-1", folder, windows=True)["command"],
+                         f"cd -LiteralPath '{quoted}'; claude --resume id-1")
+        plain = self.data
+        self.assertEqual(chat_command("claude", "id-1", plain, windows=True),
+                         {"command": f"cd '{plain}'; claude --resume id-1", "terminal": "PowerShell"})
 
     def test_queue_from_claude_code_recovers_with_closed_chat(self):
         self.lead()
