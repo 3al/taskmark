@@ -2237,6 +2237,67 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                             "--request-id", "one", environment=claude)
         self.assertEqual(self.state()["source_session_id"], "sender")
 
+    def launch_through(self, body, command=""):
+        """Поручение через настоящий клиент Codex и команду запуска из личных настроек."""
+        script = self.home / "моя обёртка.py"
+        script.write_text(body, encoding="utf-8")
+        # Штатная команда подставная: настоящий Codex тест не запускает никогда,
+        # а отметка показывает, что вместо сбоя заданной команды её не зовут.
+        standard = self.home / "bin"
+        standard.mkdir(exist_ok=True)
+        name, text = (("codex.cmd", "@echo x> \"%~dp0called\"\n@exit /b 0\n") if os.name == "nt"
+                      else ("codex", '#!/bin/sh\necho x > "$(dirname "$0")/called"\n'))
+        (standard / name).write_text(text, encoding="utf-8")
+        (standard / name).chmod(0o755)
+        self.enable()
+        api.api_save_config(api.ConfigIn(updates={"launch_commands": {
+            "codex": command or f'"{sys.executable}" "{script}" --мой'}}))
+        self.request_run()
+        with patch.dict(os.environ, {"PATH": str(standard) + os.pathsep + os.environ["PATH"]}):
+            dispatch.Worker(dispatch.store, {"codex": CodexAgent()}).tick()
+        self.assertFalse((standard / "called").exists())
+        return self.request_run("status")["dispatch"]
+
+    def test_failed_launch_command_stops_assignment_with_reason(self):
+        run = self.launch_through("import sys\nsys.exit('Прокси недоступен')\n")
+        self.assertEqual((run["state"], run["session_id"], run["turn_id"]), ("failed", None, None))
+        self.assertIn("Команда запуска Codex", run["detail"])
+        self.assertIn("Прокси недоступен", run["detail"])
+
+    def test_launch_command_receives_service_start(self):
+        self.launch_through("import json, pathlib, sys\n"
+                            "pathlib.Path(__file__).with_suffix('.json').write_text(json.dumps(sys.argv[1:]), 'utf-8')\n")
+        self.assertEqual(json.loads((self.home / "моя обёртка.json").read_text("utf-8")),
+                         ["--мой", "app-server", "daemon", "start"])
+
+    def test_missing_launch_command_stops_assignment_with_reason(self):
+        run = self.launch_through("", "нет-такой-команды")
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("Не найдена команда запуска Codex: нет-такой-команды", run["detail"])
+
+    def test_launch_command_is_personal(self):
+        api.api_save_config(api.ConfigIn(updates={"launch_commands": {"codex": "  моя команда ", "claude": ""}}))
+        self.assertEqual(api.api_get_config()["launch_commands"], {"codex": "моя команда"})
+        self.assertNotIn("launch_commands", config.stored_project_config(self.tasks))
+        registry.activate_project("второй")
+        self.assertEqual(api.api_get_config()["launch_commands"], {"codex": "моя команда"})
+        # Проект не может подставить свою команду ни в запуск, ни в окно настроек.
+        config.project_config_path(self.second).write_text(
+            json.dumps({"launch_commands": {"codex": "чужая"}}), encoding="utf-8")
+        self.assertEqual(api.api_get_config()["launch_commands"], {"codex": "моя команда"})
+        self.assertEqual(config.launch_command("codex"), ["моя", "команда"])
+        api.api_save_config(api.ConfigIn(updates={"launch_commands": {}}))
+        self.assertEqual(config.launch_command("codex"), ["codex"])
+
+    def test_launch_command_rejects_invalid_values(self):
+        for value in ({"codex": 'codex "без пары'}, {"codex": 5}, {"codex": "a\nb"}, {"чужая": "x"}, "codex",
+                      {"codex": "мои/codex.cmd --флаг"}, {"codex": "./codex"}):
+            with self.subTest(value=value):
+                with self.assertRaises(HTTPException) as error:
+                    api.api_save_config(api.ConfigIn(updates={"launch_commands": value}))
+                self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(api.api_get_config()["launch_commands"], {})
+
     def test_submit_rejects_an_http_origin_outside_local_board(self):
         self.enable()
         self.request = Request({**self.request.scope, "headers": [(b"host", b"external.example"),

@@ -355,6 +355,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
     ...(config.harnesses ? { harnesses: config.harnesses } : {}),
     ...(typeof config.autonomy_enabled === 'boolean' ? { autonomy_enabled: config.autonomy_enabled } : {}),
     ...(branch !== (original?.autonomy_branch || '') ? { autonomy_branch: branch } : {}),
+    launch_commands: config.launch_commands || {},
     vault: !!config.vault,
     review_sources: !!config.review_sources,
     scenarios: !!config.scenarios,
@@ -972,7 +973,8 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       ['opencode', 'opencode', '.opencode/commands · AGENTS.md'],
                       ['codex', 'Codex', '.codex/skills · .codex/hooks.json · AGENTS.md']].map(
                       ([key, title, where]) => (
-                        <label key={key} className="flex items-start gap-2 text-sm cursor-pointer select-none">
+                        <div key={key}>
+                        <label className="flex items-start gap-2 text-sm cursor-pointer select-none">
                           <input
                             type="checkbox"
                             checked={!!config.harnesses?.[key]}
@@ -986,6 +988,20 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                             <div className="text-[11px] text-zinc-400">{where}</div>
                           </span>
                         </label>
+                        {/* Поле есть у сред, которые Taskmark умеет запускать сам */}
+                        {key === 'codex' && (
+                          <label className="ml-5 mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-400"
+                            title="Имя программы из PATH или полный путь. Личная настройка этой машины для всех проектов. Пусто — штатная команда.">
+                            команда запуска harness
+                            <input value={config.launch_commands?.[key] || ''}
+                              placeholder={`${key} или полный путь`}
+                              onChange={(e) => set('launch_commands', {
+                                ...(config.launch_commands || {}), [key]: e.target.value,
+                              })}
+                              className="min-w-0 flex-1 max-w-xs rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-zinc-200 focus:outline-none focus:border-sky-500" />
+                          </label>
+                        )}
+                        </div>
                       ))}
                   </div>
                   {typeof config.autonomy_enabled === 'boolean' && (
@@ -994,9 +1010,9 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                         onChange={(e) => set('autonomy_enabled', e.target.checked)}
                         className="mt-0.5 accent-sky-500" />
                       <span>
-                        Автономный режим Codex
+                        Автономный режим
                         <span className="block text-[11px] text-zinc-400">
-                          Поручение одной задачи из чата этого проекта запускается в отдельной сессии.
+                          Чат поручает задачи отдельным агентам: одну или всю очередь. Пока только Codex.
                         </span>
                       </span>
                     </label>

@@ -8,10 +8,13 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-from backend.agents import NotSent, Rejected, Unavailable, own_environment
+from backend import config
+from backend.agents import LaunchFailed, NotSent, Rejected, Unavailable, own_environment
+from backend.agents.agent_process import last_error
 from backend.proc import no_window_flags
 
 try:
@@ -171,20 +174,36 @@ class Codex:
             return message["result"]
         raise Unavailable
 
+    @staticmethod
+    def _start_service() -> None:
+        command = config.launch_command("codex")
+        executable = shutil.which(command[0])
+        if not executable:
+            raise LaunchFailed(f"Не найдена команда запуска Codex: {command[0]}")
+        # Служба наследует вывод команды и держит его открытым, поэтому ошибка
+        # читается из файла: ожидание конца канала продолжалось бы вечно.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            errors = Path(folder) / "err.txt"
+            try:
+                with errors.open("wb") as stream:
+                    code = subprocess.run([executable, *command[1:], "app-server", "daemon", "start"],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=stream, timeout=15,
+                                          # Служба передаёт своё окружение командам всех сессий.
+                                          env=own_environment(),
+                                          creationflags=no_window_flags()).returncode
+            except subprocess.TimeoutExpired as exc:
+                raise LaunchFailed("Команда запуска Codex не завершилась за 15 секунд.") from exc
+            except OSError as exc:
+                raise LaunchFailed(f"Команда запуска Codex не выполнена. {exc}") from exc
+            if code:
+                reason = last_error(errors)
+                raise LaunchFailed(f"Команда запуска Codex завершилась с ошибкой (код {code})."
+                                   + (f" {reason}" if reason else ""))
+
     def start_thread(self, cwd: Path) -> str:
         if not _socket_path().exists():
-            executable = shutil.which("codex")
-            if not executable:
-                raise Unavailable
-            try:
-                subprocess.run([executable, "app-server", "daemon", "start"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=15, check=True,
-                               # Служба передаёт своё окружение командам всех сессий.
-                               env=own_environment(),
-                               creationflags=no_window_flags())
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise Unavailable from exc
+            self._start_service()
         # Настройки песочницы и проверяющего наследуются из конфигурации Codex.
         response = self._rpc("thread/start", {"cwd": str(cwd)})
         session = response["thread"]["id"]

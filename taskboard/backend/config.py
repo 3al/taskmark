@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 
 # Директория глобальных данных taskboard (реестр проектов, глобальный конфиг)
 GLOBAL_DIR = Path.home() / ".taskboard"
@@ -41,6 +44,10 @@ DEFAULTS: dict = {
     # поэтому выключена по умолчанию и включается осознанно (TASK-043)
     "delete_tasks": False,
     "autonomy_enabled": False,
+    # Своя команда запуска среды: {среда: строка}. Личная настройка машины,
+    # поэтому читается только из глобального файла: проект не должен решать,
+    # какую программу запустить у человека. Пусто — штатная команда среды
+    "launch_commands": {},
     # Жизненный цикл задачи: порядок статусов и цели действий скиллов.
     # Разбор и дефолты оформления — в backend/statuses.py
     "pipeline": ["backlog", "queued", "development", "review", "testing", "completed"],
@@ -388,6 +395,22 @@ def load_global_config() -> dict:
     cfg = dict(DEFAULTS)
     cfg.update(stored_global_config())
     return cfg
+
+
+def split_command(command: str) -> list[str]:
+    """Разобрать команду на части. Обратная черта в путях Windows — не экранирование."""
+    if os.name != "nt":
+        return shlex.split(command)
+    if command.count('"') % 2:
+        raise ValueError("Не закрыта кавычка.")
+    return [part.replace('"', "") for part in re.findall(r'(?:[^\s"]|"[^"]*")+', command)]
+
+
+def launch_command(harness: str) -> list[str]:
+    """Команда запуска среды на этой машине, по умолчанию штатная."""
+    commands = load_global_config().get("launch_commands")
+    command = commands.get(harness) if isinstance(commands, dict) else None
+    return split_command(command) if command else [harness]
 
 
 def project_config_path(tasks_dir: Path) -> Path:

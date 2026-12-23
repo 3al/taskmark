@@ -34,7 +34,7 @@ from backend.config import (CARD_FLAGS, CARD_LIMITS, DEFAULT_TASK_TYPE, DEFAULTS
                             card_style, criteria_presets,
                             custom_criteria_presets, load_global_config,
                             load_project_config, remove_criteria_preset,
-                            save_global_config, save_project_config,
+                            save_global_config, save_project_config, split_command,
                             validate_card_style)
 from backend.create_task_runner import create_task
 from backend.fs_browse import browse_dir
@@ -572,6 +572,8 @@ def api_get_config() -> dict:
     tasks_dir = Path(proj["tasks_dir"])
     cfg = load_project_config(tasks_dir)
     cfg[dispatch.SETTING] = dispatch.enabled(tasks_dir)
+    # Файл проекта не должен подставить в форму свою команду запуска
+    cfg["launch_commands"] = load_global_config()["launch_commands"]
     cfg["card_limits"] = CARD_LIMITS
     # Список источников уведомлений — из реестра службы, а не из перечня в JS:
     # вид, добавленный в реестр, появляется в настройках сам
@@ -596,6 +598,27 @@ def _validate_branches(updates: dict) -> None:
             raise HTTPException(400, "Укажите имя ветки строкой.")
 
 
+def _launch_commands(value) -> dict:
+    if not isinstance(value, dict) or not set(value) <= set(HARNESS_NAMES):
+        raise HTTPException(400, "Команда запуска задаётся для известной среды.")
+    commands = {}
+    for harness, command in value.items():
+        name = HARNESS_NAMES[harness]
+        if not isinstance(command, str) or "\n" in command.strip():
+            raise HTTPException(400, f"Команда запуска {name} указывается одной строкой.")
+        if not command.strip():
+            continue
+        try:
+            program = split_command(command)[0]
+        except (ValueError, IndexError) as exc:
+            raise HTTPException(400, f"Команда запуска {name}: проверьте кавычки.") from exc
+        # Относительный путь зависел бы от папки, из которой запустили доску
+        if re.search(r"[\\/]", program) and not Path(program).is_absolute():
+            raise HTTPException(400, f"Команда запуска {name}: укажите имя программы из PATH или полный путь.")
+        commands[harness] = command.strip()
+    return commands
+
+
 @app.post("/api/config/autonomy")
 def api_autonomy_check(body: ConfigIn) -> dict:
     """Проверить готовность проекта к автономным поручениям без запуска."""
@@ -616,7 +639,7 @@ def api_save_config(body: ConfigIn) -> dict:
     allowed = {"port", "theme", "tasks_dir", "update_check",
                "release_manifest_url", "hide_empty_columns", "notice_sources",
                "notice_sticky", "notice_sound", "notice_seconds", "notice_volume",
-               "notice_idle_minutes",
+               "notice_idle_minutes", "launch_commands",
                *PROJECT_KEYS, *CARD_LIMITS, *CARD_FLAGS, *TELEGRAM_KEYS}
     updates = {k: v for k, v in body.updates.items() if k in allowed}
 
@@ -641,6 +664,9 @@ def api_save_config(body: ConfigIn) -> dict:
         updates["notice_idle_minutes"] = notices.normalize_idle_minutes(
             updates["notice_idle_minutes"], DEFAULTS["notice_idle_minutes"])
 
+    if "launch_commands" in updates:
+        updates["launch_commands"] = _launch_commands(updates["launch_commands"])
+
     updates, invalid = validate_card_style(updates)
     if invalid:
         fields = {}
@@ -662,7 +688,7 @@ def api_save_config(body: ConfigIn) -> dict:
         if not tasks_dir:
             updates.pop(dispatch.SETTING)
         elif type(updates[dispatch.SETTING]) is not bool:
-            raise HTTPException(400, "Автономный режим Codex включается галочкой.")
+            raise HTTPException(400, "Автономный режим включается галочкой.")
     old_cfg = load_project_config(tasks_dir) if tasks_dir else load_global_config()
     if not tasks_dir:
         updates.pop("autonomy_branch", None)

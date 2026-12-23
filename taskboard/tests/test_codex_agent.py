@@ -108,7 +108,7 @@ class CodexAgentTest(unittest.TestCase):
         codex = dispatch_codex.Codex()
         with (patch.dict(os.environ, foreign), patch.object(dispatch_codex, "_socket_path", return_value=Path("нет")),
               patch.object(dispatch_codex.shutil, "which", return_value="codex"),
-              patch.object(dispatch_codex.subprocess, "run") as run,
+              patch.object(dispatch_codex.subprocess, "run", return_value=Mock(returncode=0)) as run,
               patch.object(codex, "_rpc", return_value={"thread": {"id": "new"}})):
             self.assertEqual(codex.start_thread(Path.cwd()), "new")
         env = run.call_args.kwargs["env"]

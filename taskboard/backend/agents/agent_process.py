@@ -7,11 +7,26 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import locale
 import os
 from pathlib import Path
 import signal
 import subprocess
 import time
+
+
+def last_error(path: Path) -> str:
+    """Последняя строка вывода ошибок."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:  # Команды Windows пишут в кодировке системы.
+        text = data.decode(locale.getpreferredencoding(False), "replace")
+    lines = text.strip().splitlines()
+    return lines[-1][:1000] if lines else ""
 
 
 def write_json(path: Path, data: dict) -> None:
