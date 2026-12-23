@@ -2024,7 +2024,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         path.write_text("локальная правка\n", encoding="utf-8")
         self.codex.turn(run["session_id"], "first", "completed")
         self.worker.tick()
-        self.assertEqual(self.request_run("status")["dispatch"]["state"], "paused")
+        self.assertEqual(self.request_run("status")["dispatch"]["state"], "suspended")
         self.assertEqual(self.command("start", "TASK-041"), {"route": "local"})
         self.assertIsNone(self.request_run("status", task_id="TASK-041")["workspace"])
 
@@ -3113,6 +3113,188 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertEqual(len(self.codex.sent), 1)
             self.assertIsNone(self.request_run("status")["dispatch"]["next_probe"])
 
+    def pause(self, reason="Ждём решение", task_id="TASK-042"):
+        self.task(task_id, "development", f"paused: {reason}\n" if reason else "")
+
+    def test_paused_assignment_continues_in_same_session(self):
+        session = self.launch()
+        before = self.request_run("status")["dispatch"]
+        self.pause()
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "running")  # Начатый ход заканчивается.
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        run = self.state()
+        self.assertEqual((run["state"], run["detail"], run["can_message"]), ("suspended", "Ждём решение", False))
+        other = self.request_run(task_id="TASK-041")
+        self.assertEqual(other["route"], "dispatcher")
+        self.worker.tick()
+        self.pause(None)
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "suspended")
+        self.assertIn("TASK-041", self.state()["detail"])
+        self.assertEqual(len(self.codex.sent), 2)
+        other = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.task("TASK-041", "done")
+        self.codex.turn(other["session_id"], other["turn_id"], "completed")
+        for _ in range(3):
+            self.worker.tick()
+        run = self.request_run("status")["dispatch"]
+        self.assertEqual((run["state"], run["run_id"], run["session_id"], run["cwd"]),
+                         ("running", before["run_id"], session, before["cwd"]))
+        self.assertEqual([target for target, _ in self.codex.sent].count(session), 2)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 3)
+
+    def test_lost_confirmation_after_pause_does_not_repeat(self):
+        session = self.launch()
+        self.pause()
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.codex.lose_response = True
+        self.pause(None)
+        self.worker.tick()
+        self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.state()["state"], "running")
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_answer_during_pause_arrives_after_it(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        self.pause()
+        self.worker.tick()
+        run = self.state()
+        self.assertEqual((run["state"], run["question"], run["can_reply"]), ("suspended", "Какой цвет?", True))
+        self.assertEqual(self.send_reply(target)["state"], "queued")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 1)
+        self.pause(None)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertIn("Берём синий", self.codex.sent[-1][1])
+
+    def test_unanswered_question_survives_pause(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        self.open_reply_target(session)
+        self.pause()
+        self.worker.tick()
+        self.pause(None)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual((self.state()["state"], self.state()["question"]), ("waiting", "Какой цвет?"))
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_limit_frees_project_and_continues_after_other_task(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.request_run(task_id="TASK-041")
+            self.worker.tick()
+            other = self.request_run("status", task_id="TASK-041")["dispatch"]
+            self.assertEqual(other["state"], "running")
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 2)
+            self.task("TASK-041", "done")
+            self.codex.turn(other["session_id"], other["turn_id"], "completed")
+            self.worker.tick()
+            self.worker.tick()
+            self.assertEqual(self.codex.sent[-1][0], session)
+            self.assertEqual(self.state()["state"], "running")
+
+    def test_pause_at_limit_waits_for_both(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.fail_limit()
+            self.pause()
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "suspended")
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 1)
+            self.pause(None)
+            for _ in range(3):
+                self.worker.tick()
+            self.assertEqual([target for target, _ in self.codex.sent], [session, session])
+
+    def test_pause_removed_before_limit_returns(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.fail_limit()
+            self.pause()
+            self.worker.tick()
+            self.pause(None)
+            self.worker.tick()
+            self.assertEqual(self.limit_view()["display_state"], "limit")
+            self.assertEqual(len(self.codex.sent), 1)
+            self.windows["secondary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 2)
+
+    def test_limit_without_reset_can_be_paused_and_cancelled(self):
+        self.fail_limit(None)
+        self.pause()
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "suspended")
+        self.task("TASK-042", "cancelled")
+        config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing", "done",
+                                                            "cancelled"]})
+        self.worker.tick()
+        run = self.request_run("status")["dispatch"]
+        self.assertEqual(run["state"], "closed")
+        self.worker.tick()
+        self.assertEqual(len([s for s in self.codex.sent if "Возьми TASK-042" in s[1]]), 1)
+
+    def test_queue_goes_on_without_paused_task_and_takes_it_back(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.task("TASK-043")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        first = self.state()
+        self.pause()
+        self.codex.turn(first["session_id"], first["turn_id"], "completed")
+        self.tick_queue()
+        second = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.assertEqual(second["state"], "running")
+        self.queue_board("TASK-043")
+        self.pause(None)
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "suspended")
+        self.task("TASK-041", "testing")
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET state = 'ready' WHERE id = ?", (second["run_id"],))
+        self.codex.turn(second["session_id"], second["turn_id"], "completed")
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "running")
+        self.assertIsNone(self.request_run("status", task_id="TASK-043")["dispatch"])
+        self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-042")
+
+    def test_paused_assignment_moves_to_new_lead(self):
+        session = self.launch()
+        self.pause()
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        shown = api.api_dispatch_transfer(api.TransferIn(tasks_dir=str(self.tasks), session_id="new-lead"), self.request)
+        keys = [item["key"] for item in shown["items"]]
+        self.assertEqual([item["task"] for item in shown["items"]], ["TASK-042"])
+        shown = api.api_dispatch_transfer(api.TransferIn(tasks_dir=str(self.tasks), session_id="new-lead", items=keys),
+                                          self.request)
+        api.api_dispatch_transfer(api.TransferIn(tasks_dir=str(self.tasks), session_id="new-lead", items=keys,
+                                                 confirm=shown["token"]), self.request)
+        self.assertEqual(self.state()["source_session_id"], "new-lead")
+
+    def test_other_assignment_does_not_block_ordinary_work(self):
+        self.launch()
+        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+        self.assertEqual(self.command("start", "TASK-041"), {"route": "local"})
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["workspace"])
+
     def test_limit_stale_or_busy(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
             session = self.fail_limit()
@@ -3844,20 +4026,21 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
         run = self.request_run("status")["dispatch"]
-        self.assertEqual(run["state"], "paused")
+        self.assertEqual(run["state"], "suspended")
         self.assertEqual(run["detail"], "Ждём решение")
         self.assertEqual(run["session_id"], session)
-        self.assertIsNone(run["question"])
+        self.assertEqual(run["question"], "Продолжить сейчас?")
         self.assertEqual([event["kind"] for event in run["events"]], ["question", "paused"])
         self.assertTrue(cwd.is_dir())
         self.assertIn(workspace["branch"], self.git("branch", "--list", workspace["branch"]))
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
         self.assertEqual(self.request_run(task_id="TASK-041")["route"], "local")
         self.enable()
+        self.assertEqual(self.request_run(task_id="TASK-041")["route"], "dispatcher")
         self.task("TASK-042", "development")
         self.worker.tick()
-        self.assertEqual(len(self.codex.sent), 1)
-        self.assertEqual(self.request_run(task_id="TASK-041")["route"], "dispatcher")
+        self.assertIn("TASK-041", self.state()["detail"])
+        self.assertEqual([target for target, _ in self.codex.sent].count(session), 1)
 
     def test_terminal_status_frees_checkout_only_after_worker_stops(self):
         config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing",

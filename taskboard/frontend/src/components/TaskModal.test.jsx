@@ -247,6 +247,16 @@ test('карточка отправляет ответ в указанную с�
   expect(screen.getAllByText('Вы')).toHaveLength(3)
 })
 
+test('приостановленное поручение показывает причину', async () => {
+  const dispatch = { state: 'suspended', harness: 'codex', session_id: 'exec', source_session_id: 'lead',
+    lead_harness: 'claude', run_id: 1, detail: 'Продолжится после TASK-002.' }
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  await screen.findByText('Поручение приостановлено')
+  expect(screen.getByText('Продолжится после TASK-002.')).toBeTruthy()
+  expect(screen.getByText('Ведущий · Claude Code')).toBeTruthy()
+})
+
 test('при выключенной автономности вопрос виден без формы ответа', async () => {
   const dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local',
                      question: 'Какой цвет используем?', question_id: 'q1', question_version: 11,

@@ -34,6 +34,12 @@ SETTING = "autonomy_enabled"
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
+# Пауза карточки. Поручение остаётся тем же: сессия, папка и вопрос сохраняются.
+SUSPENDED = "suspended"
+# Приостановленное человеком или лимитом проект не занимает.
+WAITS_LIMIT = ("(state = 'idle' AND recovery_event IN "
+               "(SELECT id FROM dispatch_events WHERE kind = 'recovery_limit'))")
+OCCUPIES = f"(NOT ({FINISHED}) AND state <> '{SUSPENDED}' AND NOT {WAITS_LIMIT})"
 DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
 CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
@@ -645,6 +651,8 @@ class Store:
         # только сверка сообщения по его ID, даже при потере ответа turn/start.
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if self._occupied_by(db, run) or not self._return_to_queue(db, run):
+                return None
             changed = db.execute("""
                 UPDATE dispatch_runs SET state = 'reconcile', next_probe = NULL, limit_scope = NULL,
                     recovery_event = NULL, detail = 'Сверяем продолжение после восстановления лимита.'
@@ -654,7 +662,8 @@ class Store:
                   AND NOT EXISTS (SELECT 1 FROM dispatch_runs WHERE tasks_dir = :tasks_dir
                                   AND task_id = :task_id AND id > :id)
                   AND (queue_id IS NULL OR EXISTS (SELECT 1 FROM dispatch_queues
-                       WHERE id = :queue_id AND current_run = :id AND stop_turn IS NULL AND state = 'active'))
+                       WHERE id = :queue_id AND (state = 'finished' OR
+                             (current_run = :id AND stop_turn IS NULL AND state = 'active'))))
                   AND NOT EXISTS (SELECT 1 FROM dispatch_lead_actions WHERE run_id = :id
                                   AND state IN ('queued', 'verifying', 'started'))
                   AND NOT EXISTS (SELECT 1 FROM dispatch_messages WHERE run_id = :id
@@ -696,10 +705,114 @@ class Store:
                 WHERE NOT (run.{FINISHED}) AND (NOT ? OR
                     (COALESCE(run.next_probe, 0) <= ? AND
                      (event.kind IS NOT 'recovery_limit' OR run.state = 'reconcile' OR run.next_probe IS NOT NULL))
+                    OR run.state = 'suspended'
                     OR EXISTS (SELECT 1 FROM dispatch_lead_actions a WHERE a.run_id = run.id AND a.state = 'queued')
                     OR EXISTS (SELECT 1 FROM dispatch_queues q WHERE q.current_run = run.id AND q.stop_turn IS NOT NULL)
                 ) ORDER BY run.id
             """, (due_only, time()))]
+
+    def waiting_limit(self) -> list[dict]:
+        """Поручения, которые ждут лимита. Их сессию до срока не опрашивают."""
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                f"SELECT * FROM dispatch_runs WHERE {WAITS_LIMIT} AND kind = 'development' ORDER BY id")]
+
+    def suspend(self, run: dict, reason: str) -> bool:
+        """Приостановить поручение после завершённого хода."""
+        with self.connection() as db:
+            again = db.execute(f"""
+                UPDATE dispatch_runs SET detail = ? WHERE id = ? AND state = '{SUSPENDED}' AND detail IS NOT ?
+            """, (reason, run["id"], reason))
+            if again.rowcount:
+                return True
+            item = db.execute(f"""
+                UPDATE dispatch_runs SET state = '{SUSPENDED}', detail = ?
+                WHERE id = ? AND session_id IS ? AND turn_id IS ? AND state <> '{SUSPENDED}' AND NOT ({FINISHED})
+            """, (reason, run["id"], run["session_id"], run["turn_id"]))
+            if item.rowcount:
+                self._event(db, run["id"], "paused", reason)
+            return bool(item.rowcount)
+
+    @staticmethod
+    def _occupied_by(db, run) -> str | None:
+        row = db.execute(f"""
+            SELECT task_id FROM dispatch_runs WHERE tasks_dir = ? AND id <> ? AND {OCCUPIES} AND kind <> 'discard' LIMIT 1
+        """, (run["tasks_dir"], run["id"])).fetchone()
+        return row["task_id"] if row else None
+
+    @staticmethod
+    def _return_to_queue(db, run) -> bool:
+        """Вернуть поручение текущим в его проход. False: выдача прохода на паузе."""
+        queue = db.execute("SELECT * FROM dispatch_queues WHERE id = ? AND state <> 'finished'",
+                           (run["queue_id"],)).fetchone()
+        if queue is None or queue["current_run"] == run["id"]:
+            return True
+        if queue["state"] != "active":
+            return False
+        db.execute("UPDATE dispatch_queues SET current_run = ? WHERE id = ?", (run["id"], queue["id"]))
+        return True
+
+    def take_place(self, run: dict) -> bool:
+        """Занять проект для поручения, которое ждало лимита."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._occupied_by(db, run) or not self._return_to_queue(db, run):
+                return False
+            return bool(db.execute(f"UPDATE dispatch_runs SET state = 'reconcile' WHERE id = ? AND {WAITS_LIMIT}",
+                                   (run["id"],)).rowcount)
+
+    def unsuspend(self, run: dict) -> bool:
+        """Продолжить поручение после снятия паузы или показать, чего оно ждёт."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if run["next_probe"] and run["limit_scope"]:
+                # Пауза снята раньше, чем вернулся лимит. Дальше ждём только его.
+                return bool(db.execute(f"""
+                    UPDATE dispatch_runs SET state = 'idle', detail = ? WHERE id = ? AND state = '{SUSPENDED}'
+                """, (dispatch_limits.description(run["next_probe"]), run["id"])).rowcount)
+            other = self._occupied_by(db, run)
+            if other or not self._return_to_queue(db, run):
+                detail = f"Продолжится после {other}." if other else "Продолжится, когда возобновят выдачу прохода."
+                return bool(db.execute(f"""
+                    UPDATE dispatch_runs SET detail = ? WHERE id = ? AND state = '{SUSPENDED}' AND detail IS NOT ?
+                """, (detail, run["id"], detail)).rowcount)
+            state = "idle" if run["question_id"] else "reconcile"
+            changed = db.execute(f"""
+                UPDATE dispatch_runs SET state = ?, detail = NULL, recovery_event = NULL, limit_scope = NULL,
+                    next_probe = NULL WHERE id = ? AND state = '{SUSPENDED}'
+            """, (state, run["id"]))
+            pending = db.execute("""
+                SELECT 1 FROM dispatch_lead_actions WHERE run_id = ? AND state IN ('queued', 'verifying', 'started')
+            """, (run["id"],)).fetchone()
+            if changed.rowcount and state == "reconcile" and not pending:
+                pause = db.execute("SELECT MAX(id) FROM dispatch_events WHERE run_id = ? AND kind = 'paused'",
+                                   (run["id"],)).fetchone()[0]
+                db.execute("""
+                    INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state)
+                    VALUES (?, ?, 'resume', ?, '', 'idle')
+                """, (uuid4().hex, run["id"], f"pause:{pause}"))
+            return bool(changed.rowcount)
+
+    @staticmethod
+    def _awaits_place(db, tasks_dir: Path) -> bool:
+        """Есть приостановленное поручение, которое пора продолжить раньше новой задачи."""
+        if db.execute(f"""
+            SELECT 1 FROM dispatch_runs run WHERE tasks_dir = ? AND {WAITS_LIMIT} AND (
+                (limit_scope IS NOT NULL AND next_probe <= ?)
+                OR EXISTS (SELECT 1 FROM dispatch_lead_actions a WHERE a.run_id = run.id AND a.state = 'queued')
+                OR EXISTS (SELECT 1 FROM dispatch_replies r WHERE r.run_id = run.id AND r.state = 'queued'))
+        """, (str(tasks_dir), time())).fetchone():
+            return True
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        for run in db.execute(f"""
+            SELECT task_id, next_probe, limit_scope FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
+        """, (str(tasks_dir),)).fetchall():
+            if not (run["next_probe"] and run["limit_scope"]) and _may_continue(
+                    parse_task(tasks_dir, run["task_id"]), pipeline):
+                return True
+        return False
 
     def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool, bool]]:
         if not self.path.is_file():
@@ -708,7 +821,7 @@ class Store:
             return {row["task_id"]: (row["state"], bool(row["has_question"]), bool(row["has_recovery"]))
                     for row in db.execute(f"""
                 SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
-                       recovery_event IS NOT NULL AND NOT ({FINISHED}) AS has_recovery
+                       recovery_event IS NOT NULL AND state <> '{SUSPENDED}' AND NOT ({FINISHED}) AS has_recovery
                 FROM dispatch_runs
                 WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
                   AND (state IN ('ready', 'running') OR
@@ -719,9 +832,9 @@ class Store:
     def _active_in(db, tasks_dir: Path, task_id: str) -> dict | None:
         row = db.execute(f"""
             SELECT * FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND NOT ({FINISHED})
-            AND (kind <> 'discard' OR task_id = ?)
+            AND ((tasks_dir = ? AND task_id = ?) OR (kind <> 'discard' AND {OCCUPIES}))
             ORDER BY (task_id = ?) DESC, id LIMIT 1
-        """, (str(tasks_dir), str(tasks_dir.parent), task_id, task_id)).fetchone()
+        """, (str(tasks_dir), str(tasks_dir.parent), str(tasks_dir), task_id, task_id)).fetchone()
         if row is None:
             return None
         if row["tasks_dir"] != str(tasks_dir) or row["task_id"] != task_id:
@@ -733,6 +846,14 @@ class Store:
             return None
         with self.connection() as db:
             return self._active_in(db, tasks_dir, task_id)
+
+    def is_assigned(self, tasks_dir: Path, task_id: str) -> bool:
+        """Есть ли у самой задачи незавершённое поручение."""
+        if not self.path.is_file():
+            return False
+        with self.connection() as db:
+            return db.execute(f"SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND NOT ({FINISHED})",
+                              (str(tasks_dir), task_id)).fetchone() is not None
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                 constraints: str, work: dict, *, local: bool = False,
@@ -1093,7 +1214,7 @@ class Store:
 
     @staticmethod
     def _recovery_view(db, run) -> dict | None:
-        if not run["recovery_event"] or run["state"] in FINISHED_STATES:
+        if not run["recovery_event"] or run["state"] in {*FINISHED_STATES, SUSPENDED}:
             return None
         event = db.execute("""
             SELECT event.id, event.kind, event.text, delivery.state AS delivery
@@ -1210,7 +1331,7 @@ class Store:
     @staticmethod
     def _queue_view(db, queue) -> dict:
         history = Store._queue_history(db, queue["id"])
-        current = history[-1] if history and history[-1]["id"] == queue["current_run"] else None
+        current = next((run for run in history if run["id"] == queue["current_run"]), None)
         proposal = None
         state = queue["state"]
         if state == "active" and queue["proposal_id"] and not queue["approved"]:
@@ -1345,8 +1466,11 @@ class Store:
                 return
             tasks_dir = Path(queue["tasks_dir"])
             history = self._queue_history(db, queue_id)
-            current = history[-1] if history and history[-1]["id"] == queue["current_run"] else None
-            if current and current["state"] != "ready":
+            current = next((run for run in history if run["id"] == queue["current_run"]), None)
+            # Приостановленное поручение проход не держит и вернётся в него само.
+            held = current and db.execute(f"SELECT 1 FROM dispatch_runs WHERE id = ? AND {OCCUPIES}",
+                                          (current["id"],)).fetchone()
+            if current and (held or current["state"] in {"failed", "paused", "closed"}):
                 if queue["state"] == "active" and current["state"] in {"failed", "paused", "closed"}:
                     detail = f"Выдача приостановлена. {current['task_id']} ждёт решения ведущего."
                     db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?",
@@ -1366,7 +1490,7 @@ class Store:
                            (detail, queue_id))
                 self._queue_event(db, queue_id, "queue_paused", detail)
                 return
-            if self._project_busy(db, tasks_dir):
+            if self._project_busy(db, tasks_dir) or self._awaits_place(db, tasks_dir):
                 return
             candidate = _queue_candidate(db, queue, history)
             if not candidate:
@@ -1405,7 +1529,7 @@ class Store:
     @staticmethod
     def _project_busy(db, tasks_dir: Path) -> bool:
         return db.execute(f"""
-            SELECT 1 FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND NOT ({FINISHED})
+            SELECT 1 FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND {OCCUPIES}
                 AND kind <> 'discard' LIMIT 1
         """, (str(tasks_dir), str(tasks_dir.parent))).fetchone() is not None
 
@@ -1863,16 +1987,18 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
 
 def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, autonomy: bool,
                        phase: str | None = None) -> dict:
-    allowed = bool(autonomy and task and run["harness"] in ADAPTERS and run["session_id"]
-                   and not is_terminal(pipeline, task["meta"].get("status", ""))
-                   and not stall_of(task["meta"])["paused"])
+    # Ответ на вопрос сохраняется и во время паузы, исполнитель получит его после.
+    answers = bool(autonomy and task and run["harness"] in ADAPTERS and run["session_id"]
+                   and not is_terminal(pipeline, task["meta"].get("status", "")))
+    allowed = answers and not stall_of(task["meta"])["paused"] and run["state"] != SUSPENDED
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
     available_kind = run["kind"] in {"development", "local"}
     consultation = (allowed and ADAPTERS[run["harness"]].consultations and available_kind and review and run["state"] == "ready"
                     and phase in {None, "ready", "delivered"})
     active = allowed and run["state"] not in FINISHED_STATES
     return {"can_message": bool(consultation or (active and available_kind and not review)),
-            "can_reply": bool(active and run["question_id"] and run["question_version"]),
+            "can_reply": bool(answers and run["state"] not in FINISHED_STATES
+                              and run["question_id"] and run["question_version"]),
             "consultation": bool(consultation)}
 
 
@@ -1931,8 +2057,8 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
     refusal = None
     task = parse_task(tasks_dir, task_id)
     pipeline = load_pipeline(config.load_project_config(tasks_dir))
-    if not task or is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]:
-        refusal = DispatchError("Поручение закрыто или приостановлено.")
+    if not task or is_terminal(pipeline, task["meta"].get("status", "")):
+        refusal = DispatchError("Поручение закрыто.")
     elif source == "board" and not enabled(tasks_dir):
         refusal = DispatchError("Автономный режим выключен.", 403)
     reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
@@ -1981,6 +2107,11 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
                     task["dispatch_recovery"] = True
                 if state == "ready" and column["status"] == review:
                     task["dispatch_ready"] = True
+
+
+def _may_continue(task: dict | None, pipeline: Pipeline) -> bool:
+    return bool(task and not stall_of(task["meta"])["paused"] and task["meta"].get("status") in {
+        pipeline.action("start"), pipeline.action("pick")})
 
 
 def _task_for_start(tasks_dir: Path, task_id: str, *, returning: bool = False,
@@ -2080,6 +2211,9 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
         raise DispatchError("Среду исполнителя выбирают для отдельной сессии. Уберите --local или --executor.", 400)
     if executor_harness and executor_harness not in ADAPTERS:
         raise DispatchError(f"Исполнитель {HARNESS_NAMES[executor_harness]} пока недоступен.", 403)
+    if (not enabled(tasks_dir) and not store.is_assigned(tasks_dir, task_id)
+            and store.workspace(tasks_dir, task_id) is None):
+        return {"route": "local"}  # Чужое поручение обычной работе в чате не мешает.
     run = store.active_in(tasks_dir, task_id)
     if run and executor_harness and run["harness"] != executor_harness:
         raise DispatchError(f"Задача уже поручена исполнителю {agent_name(run)}. Среда действующего поручения не меняется.")
@@ -2560,9 +2694,14 @@ class Worker:
         for work in self.store.pending_workspaces():
             if not _is_offramp(work):
                 self._integrate(work)
+        for run in self.store.waiting_limit():
+            self._follow_card(run)
         for run in self.store.active(due_only=True):
             if run["harness"] not in self.agents:
                 continue  # Поручение создала более новая версия Taskmark.
+            if run["state"] == SUSPENDED:
+                self._follow_card(run)
+                continue
             if (run["state"] == "idle" and run["recovery_kind"] == "recovery_limit"
                     and run["next_probe"] and run["next_probe"] <= time() and run["limit_scope"]
                     and not self.store.active_lead_action(run["id"])):
@@ -2587,6 +2726,31 @@ class Worker:
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
                 self._discard_cancelled(work)
         self.observe_routes()
+
+    def _follow_card(self, run: dict) -> None:
+        """Учесть паузу, её снятие и конец маршрута у поручения без идущего хода."""
+        tasks_dir = Path(run["tasks_dir"])
+        try:
+            if not registry.find_project(tasks_dir):
+                return
+            task = parse_task(tasks_dir, run["task_id"])
+            pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        except (OSError, UnicodeError):
+            return
+        paused = stall_of(task["meta"])["paused"] if task else None
+        changed = False
+        if not task:
+            self.store.fail(run["id"], "Карточка поручения удалена.")
+            changed = True
+        elif is_terminal(pipeline, task["meta"].get("status", "")):
+            changed = self.store.finish_early(
+                run["id"], "closed", f"Состояние задачи: {pipeline.label_of(task['meta'].get('status', ''))}.")
+        elif paused:
+            changed = self.store.suspend(run, paused)
+        elif run["state"] == SUSPENDED and enabled(tasks_dir) and _may_continue(task, pipeline):
+            changed = self.store.unsuspend(run)
+        if changed and self.on_change is not None:
+            self.on_change()
 
     def observe_routes(self) -> None:
         projects = {p["tasks_dir"] for p in registry.list_projects().get("projects", [])}
@@ -2798,6 +2962,9 @@ class Worker:
         def stop(reason):
             self.store.update_limit(run, f"Остановка по лимиту. {reason}")
 
+        with self.store.connection() as db:
+            if self.store._occupied_by(db, run):
+                return  # Продолжим, когда освободится проект. Проверка срока подождёт.
         if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
             stop("Автопродолжение недоступно.")
             return
@@ -2881,6 +3048,12 @@ class Worker:
             return
         self._observe_participant(self._agent(run), run["session_id"], snapshot)
         message = self._observe_messages(run, snapshot)
+        if run["state"] == "idle" and run["recovery_kind"] == "recovery_limit" and not snapshot.active:
+            # Ответ или команда ведущего продолжат работу, когда проект освободится.
+            action = self.store.active_lead_action(run_id)
+            if ((message or self.store.pending_replies(run_id) or (action and action["state"] == "queued"))
+                    and not self.store.take_place(run)):
+                return
         if run["queue_id"] is not None and self._interrupt_queue_turn(run, snapshot):
             return
         if self._deliver_replies(run, snapshot):
@@ -2918,6 +3091,12 @@ class Worker:
         if snapshot.state != "idle" or outcome not in {
                 "completed", "failed", "interrupted"}:
             self._retry(run, "Исполнитель пока не подтвердил состояние хода.")
+            return
+        if outcome != "completed" and turn.limit and (
+                is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]):
+            # Решение человека по карточке важнее ожидания лимита.
+            if self._finish_stopped(run, task["meta"], pipeline, outcome) and self.on_change is not None:
+                self.on_change()
             return
         if outcome != "completed" and turn.limit and run["manual_stop_turn"] != turn.id:
             reset, scope, detail = self._agent(run).limit(turn, time())
@@ -3411,6 +3590,8 @@ class Worker:
         if paused:
             if work and run["kind"] == "conflict":
                 self.store.change_workspace(work, phase="conflict_blocked", detail=paused)
+            if run["kind"] == "development":
+                return self.store.suspend(run, paused)
             return self.store.finish_early(run_id, "paused", paused)
         return False
 
