@@ -134,6 +134,7 @@ const dispatchLabel = (state, agent) => ({
   running: `${agent} выполняет поручение`,
   input: `${agent} ждёт ответа в терминале`,
   idle: `Ход ${agent} завершён`,
+  suspended: 'Поручение приостановлено',
   reconcile: `Ожидание сверки с ${agent}`,
   ready: 'Готово к проверке',
   failed: 'Запуск остановлен',

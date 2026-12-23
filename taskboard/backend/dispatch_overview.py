@@ -120,7 +120,7 @@ def _composition(tasks_dir, pipeline, current, tasks):
         elif run and run["state"] not in {"closed", "paused"} and task and dispatch.assignment_open(pipeline, status, run["state"]):
             state = "open"
             detail = {"ready": "На проверке", "failed": "Ошибка запуска", "queued": "Запуск в очереди",
-                      "starting": "Запускается", "idle": "Остановлена"}.get(run["state"], "В работе")
+                      "starting": "Запускается", "idle": "Остановлена", "suspended": "Приостановлена"}.get(run["state"], "В работе")
             if run["question_id"]:
                 detail = "Ждёт ответа"
         elif not entry and (not task or status != pipeline.action("pick")):

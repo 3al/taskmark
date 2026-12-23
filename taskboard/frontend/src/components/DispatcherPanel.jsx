@@ -14,6 +14,7 @@ const STATES = {
   starting: ['Запускается', 'blue'],
   running: ['В работе', 'blue'],
   idle: ['Ждёт следующего шага', 'neutral'],
+  suspended: ['Приостановлено', 'neutral'],
   unknown: ['Состояние неизвестно', 'neutral'],
   reconcile: ['Уточняем состояние', 'amber'],
   question: ['Нужен ваш ответ', 'amber'],
