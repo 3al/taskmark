@@ -290,7 +290,7 @@ def _event_view(event, run):
         role = "user"
         item["channel"] = _CHANNELS[kind]
     item.update(role=role, source="Скрипт" if kind == "script_note" else _ROLES[role],
-                important=kind in {"blocked", "failed", "recovery_limit", "recovery_unavailable"}
+                important=kind in {"blocked", "failed", "turn_silent", "recovery_limit", "recovery_unavailable"}
                 or kind in dispatch.STOPPED_EVENTS)
     text = event["text"]
     if origin in {"refresh", "service"} and text.startswith("Не удалось проверить окружение:"):

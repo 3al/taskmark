@@ -101,6 +101,19 @@ class Turn:
 
 
 @dataclass(frozen=True)
+class Activity:
+    """Признаки жизни идущего хода. Чего среда не сообщает, то None."""
+    started: float | None = None
+    acted: float | None = None  # Время последнего действия исполнителя.
+    action: str = ""  # Меняется с каждым действием: время знают не все среды.
+    pulse: str = ""  # Меняется и от промежуточного вывода.
+    command: str = ""  # ID команды, которой занят исполнитель.
+    text: str = ""  # Её описание. Текст команды сюда не попадает.
+    since: float | None = None
+    programs: bool | None = None  # Работали ли программы хода с прошлого опроса.
+
+
+@dataclass(frozen=True)
 class Snapshot:
     state: str  # working · waiting · idle · unavailable · unknown
     messages: dict[str, MessageState] = field(default_factory=dict)

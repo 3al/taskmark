@@ -13,7 +13,7 @@ import time
 from uuid import UUID, uuid4, uuid5
 
 from backend import dispatch_limits
-from backend.agents import (Address, LaunchFailed, Message, NotSent, Rejected, SessionBusy, Snapshot, Turn,
+from backend.agents import (Activity, Address, LaunchFailed, Message, NotSent, Rejected, SessionBusy, Snapshot, Turn,
                             Unavailable)
 from backend.agents.agent_process import locked, read_json, write_json
 from backend.agents.claude import RUNNING, Claude
@@ -209,6 +209,14 @@ class ClaudeExecutor:
                               session=address.session, cwd=address.cwd.resolve(),
                               turns=tuple(turn for _, _, turn in found) if turns else (),
                               status=base.state, model=(model, None))
+
+    def activity(self, session: str, snapshot: ClaudeSnapshot) -> Activity:
+        """Ход открытого чата виден только по началу: остальное показывает само окно."""
+        address, mid = self._address(session), snapshot.latest.id
+        if not mid:
+            return Activity()
+        started = read_json(self.agent.root / address.session / "chat/turns" / f"{mid}.json").get("started")
+        return self.agent.activity(address, mid) or Activity(started=started)
 
     def load(self, session: str) -> None:
         """Переписку поднимает сам запуск хода. Закрытому чату он здесь разрешается."""

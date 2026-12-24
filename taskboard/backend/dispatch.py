@@ -17,7 +17,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from backend import config, dispatch_git, dispatch_limits, notices, registry
+from backend import config, dispatch_activity, dispatch_git, dispatch_limits, notices, registry
 from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, SessionBusy, Turn, Unavailable
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
@@ -44,9 +44,13 @@ SUSPENDED = "suspended"
 WAITS_LIMIT = ("(state = 'idle' AND recovery_event IS NOT NULL AND recovery_event IN "
                "(SELECT id FROM dispatch_events WHERE kind = 'recovery_limit'))")
 OCCUPIES = f"(NOT ({FINISHED}) AND state <> '{SUSPENDED}' AND NOT {WAITS_LIMIT})"
+# Сообщение о долгом ходе верно, пока ход не сдвинулся и не ждёт ответа.
+CURRENT_ACTIVITY = ("(event.id IS run.activity_event AND run.state IN ('running', 'reconcile') "
+                    "AND run.question_id IS NULL)")
 DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
 CHANGE_SIGNAL = b"changed\n"
-LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply")
+LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply",
+               *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
                 "queue_issue_paused", "queue_issue_resumed")
@@ -232,7 +236,7 @@ class Store:
                 CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_integration
                     ON dispatch_integrations(tasks_dir, target) WHERE state <> 'waiting';
             """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 14:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 15:
                 # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
                 db.execute("BEGIN IMMEDIATE")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -353,7 +357,23 @@ class Store:
                                           ("dispatch_transfers", "target_harness")):
                         if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
                             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'codex'")
-                    db.execute("PRAGMA user_version = 14")
+                if version < 15:
+                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+                    if "activity" not in columns:
+                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity TEXT")
+                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity_event INTEGER")
+                    # Сведения относятся к одному идущему ходу. Обрыв связи его не заканчивает.
+                    db.execute("""
+                        CREATE TRIGGER IF NOT EXISTS dispatch_forget_activity
+                        AFTER UPDATE OF state, turn_id, session_id ON dispatch_runs
+                        WHEN NEW.state NOT IN ('running', 'reconcile') OR NEW.turn_id IS NOT OLD.turn_id
+                            OR NEW.session_id IS NOT OLD.session_id
+                        BEGIN
+                            UPDATE dispatch_runs SET activity = NULL, activity_event = NULL
+                            WHERE id = NEW.id AND activity IS NOT NULL;
+                        END
+                    """)
+                    db.execute("PRAGMA user_version = 15")
                 db.commit()
             yield db
 
@@ -1337,6 +1357,7 @@ class Store:
             WHERE ({where}) AND (event.kind NOT IN ('question', 'recovery_question') OR event.id = run.question_version)
                 AND (event.kind NOT GLOB 'recovery_*' OR event.kind = 'recovery_question'
                      OR (event.id = run.recovery_event AND NOT (run.{FINISHED})))
+                AND (event.kind NOT IN {dispatch_activity.EVENTS} OR {CURRENT_ACTIVITY})
                 AND (event.kind <> 'queue_proposal' OR
                      (queue.proposal_id = event.id AND queue.approved = 0 AND queue.state = 'active'))
             ORDER BY event.id
@@ -1372,6 +1393,44 @@ class Store:
             item = db.execute("UPDATE dispatch_lead_delivery SET state = ? WHERE event_id = ? AND state = ?",
                               (after, event_id, before))
             return bool(item.rowcount)
+
+    def save_activity(self, run: dict, activity: dict, kind: str | None = None, text: str = "") -> bool:
+        """Сохранить наблюдение хода. С kind ещё и сообщить ведущему, если ход тот же."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run["id"],)).fetchone()
+            if (not current or current["state"] != "running" or current["session_id"] != run["session_id"]
+                    or current["turn_id"] != activity["turn"] or (kind and current["question_id"])):
+                return False
+            event_id = current["activity_event"] if activity["mark"] else None
+            if kind:
+                event_id = self._event(db, run["id"], kind, text)
+            db.execute("UPDATE dispatch_runs SET activity = ?, activity_event = ? WHERE id = ?",
+                       (json.dumps(activity, ensure_ascii=False), event_id, run["id"]))
+            return True
+
+    def activity_waits(self, event_id: int | None) -> bool:
+        """Сообщение о ходе ведущий ещё не получил."""
+        with self.connection() as db:
+            return bool(db.execute("""
+                SELECT 1 FROM dispatch_lead_delivery WHERE event_id = ? AND state IN ('queued', 'inbox')
+            """, (event_id,)).fetchone())
+
+    def expire_activity(self) -> list[dict]:
+        """Снять сообщения о ходах, которые уже продолжились. Вернуть отданные ведущему чату."""
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            stale = [dict(row) for row in db.execute(f"""
+                SELECT event.id, event.run_id, delivery.state, run.tasks_dir, run.lead_harness, run.source_session_id
+                FROM dispatch_lead_delivery delivery JOIN dispatch_events event ON event.id = delivery.event_id
+                JOIN dispatch_runs run ON run.id = event.run_id
+                WHERE delivery.state IN ('queued', 'inbox', 'verifying')
+                  AND event.kind IN {dispatch_activity.EVENTS} AND NOT {CURRENT_ACTIVITY}
+            """)]
+            db.executemany("UPDATE dispatch_lead_delivery SET state = 'expired' WHERE event_id = ? AND state = ?",
+                           ((event["id"], event["state"]) for event in stale))
+        return [event for event in stale if event["state"] == "verifying"]
 
     @staticmethod
     def _recovery_view(db, run) -> dict | None:
@@ -1462,7 +1521,7 @@ class Store:
         with self.connection() as db:
             item = db.execute("""
                 UPDATE dispatch_lead_delivery SET state = 'seen' WHERE event_id = ?
-                AND state IN ('inbox', 'seen') AND event_id IN (
+                AND state IN ('inbox', 'seen', 'expired') AND event_id IN (
                     SELECT event.id FROM dispatch_events event
                     LEFT JOIN dispatch_runs run ON run.id = event.run_id
                     LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
@@ -2043,7 +2102,7 @@ def snapshot(run: dict | None) -> dict | None:
     return {"state": state, "run_id": run["id"], **{key: run[key] for key in (
         "harness", "lead_harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
         "question", "checks", "detail", "turn_id", "last_probe", "next_probe",
-    )}}
+    )}, "activity": dispatch_activity.view(run)}
 
 
 def status(tasks_dir: Path, task_id: str) -> dict:
@@ -2073,6 +2132,18 @@ def lead_payload(event: dict) -> dict:
     elif event["kind"] == "reply":
         payload.update(source=event["reply_source"], state=event["reply_state"],
                        question_version=event["reply_version"])
+    elif event["kind"] in dispatch_activity.EVENTS:
+        task_id = event["task_id"]
+        payload["instruction"] = (
+            "Диспетчер заметил долгий ход исполнителя. Он его не прерывает: долгая работа не всегда зависание. "
+            f"Сверь dispatch status {task_id}: поле activity показывает последнее действие, текущую команду "
+            "и работу программ. Проверь сам, есть ли движение: правки в рабочей папке cwd, процессы исполнителя. "
+            "Чужие процессы не завершай, ход не прерывай. "
+            f'Запиши причину в события: py tasks/set_status.py {task_id} --note "причина" --agent "твоя модель" '
+            "(python3 на macOS и Linux). Если движение есть, этого достаточно. "
+            "Пользователя зови, только когда нужно его решение: работа встала или продолжать явно невыгодно. "
+            "Тогда назови причину, варианты и свою рекомендацию и вызови tasks/notify.py с уровнем warning."
+        )
     elif event["kind"].startswith(RECOVERY_PREFIX):
         task_id, event_id = event["task_id"], event["id"]
         payload["instruction"] = (
@@ -2873,6 +2944,8 @@ def _prompt(run: dict) -> str:
         "Для каждого вопроса или уточнения используй новый ID, при повторе команды используй тот же ID. "
         "Задай вопрос обычной репликой в этой сессии. "
         "Решения в границах поручения принимай самостоятельно и значимое записывай в карточку. "
+        f'Записывай через `py tasks/set_status.py {task_id} --note "суть" --agent "твоя модель"` завершение '
+        "каждой самостоятельной части и начало долгой проверки: что запущено и сколько примерно займёт. "
         f"Если работа встала, сохрани причину для ведущего через `py {command} blocked {task_id} "
         '"причина" --request-id ID`. '
         f"Открытый вопрос можно прочитать через `py {command} status {task_id}`. "
@@ -3358,6 +3431,8 @@ class Worker:
                 self._record_recovery(run, turn.id, snapshot.waiting, "input")
             else:
                 self._update_state(run, "input" if snapshot.waiting else "running", turn_id=turn.id, detail=None)
+                if not snapshot.waiting:
+                    self._watch(run, snapshot)
             return
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
@@ -3425,6 +3500,31 @@ class Worker:
         else:
             self._update_state(run, "idle", turn_id=turn.id, detail=detail)
 
+    def _watch(self, run: dict, snapshot: CodexSnapshot) -> None:
+        """Заметить долгий или молчащий ход. Сам ход диспетчер не трогает."""
+        turn = snapshot.latest.id
+        try:
+            found = self._agent(run).activity(run["session_id"], snapshot)
+        except (OSError, Rejected, Unavailable):
+            return
+        before = json.loads(run["activity"]) if run["activity"] and run["turn_id"] == turn else None
+        now = time()
+        state = dispatch_activity.observe(before, found, turn, now)
+        held = bool(run["question_id"])
+        if not held and dispatch_activity.due(state, now):
+            # Карточку читаем, только когда есть о чём сообщить.
+            task = parse_task(Path(run["tasks_dir"]), run["task_id"])
+            held = not task or bool(stall_of(task["meta"])["paused"])
+        kind = dispatch_activity.judge(
+            state, now, held, lambda: self.store.activity_waits(run["activity_event"]))
+        same = before and {**before, "checked": 0} == {**state, "checked": 0}
+        if same and now - before["checked"] < dispatch_activity.SAVE_EVERY:
+            return
+        text = dispatch_activity.describe(state, now) if kind else ""
+        if (self.store.save_activity(run, state, kind, text) and self.on_change
+                and state["mark"] != (before or {}).get("mark")):
+            self.on_change()
+
     def _interrupt_queue_turn(self, run: dict, snapshot: CodexSnapshot) -> bool:
         target = self.store.queue_stop_target(run)
         if not target:
@@ -3448,6 +3548,13 @@ class Worker:
         return True
 
     def _deliver_lead_events(self) -> None:
+        for event in self.store.expire_activity():
+            agent = self.agents.get(event["lead_harness"])
+            try:
+                if agent:
+                    agent.withdraw(event["source_session_id"], [event])
+            except (OSError, Rejected, Unavailable):
+                pass  # Чат уже недоступен, показывать событие некому.
         for event in self.store.pending_lead_events():
             agent = self.agents.get(event["lead_harness"])
             if agent is None:

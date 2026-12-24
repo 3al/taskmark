@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from backend import dispatch_codex, dispatch_limits
-from backend.agents import Busy, NotSent, Rejected, Snapshot, Turn, Unavailable
+from backend.agents import Activity, Busy, NotSent, Rejected, Snapshot, Turn, Unavailable
 
 _TURN_STATES = {"inProgress": "running", "completed": "completed", "failed": "failed", "interrupted": "interrupted"}
 # Codex принимает консультацию только в свободную сессию, иначе её можно повторить.
@@ -158,6 +158,22 @@ class CodexAgent:
     def read(self, session: str, *, turns: bool = True) -> CodexSnapshot:
         # thread/read сохраняет исходную сессию и не подписывается на неё.
         return _snapshot(session, self._call("read", session, include_turns=turns))
+
+    def activity(self, session: str, snapshot: CodexSnapshot) -> Activity:
+        """Codex называет начало хода и незавершённые действия, но не их время и процессы."""
+        turn = snapshot.latest
+        items = turn.items
+        running = next((item for item in reversed(items) if item.get("status") == "inProgress"), None)
+        text = ""
+        if running:
+            text = "команда без описания" if running.get("type") == "commandExecution" else "инструмент без описания"
+        output = sum(len(item.get(key) or "") for item in items for key in ("aggregatedOutput", "text")
+                     if isinstance(item.get(key) or "", str))
+        action = json.dumps([[item.get("id"), item.get("status")] for item in items[-20:]] + [len(items)])
+        started = turn.raw.get("startedAt")
+        return Activity(started=float(started) if isinstance(started, (int, float)) else None,
+                        action=action, pulse=f"{action}:{output}",
+                        command=str(running.get("id") or "") if running else "", text=text)
 
     def start_session(self, cwd: Path) -> str:
         return self._call("start_thread", cwd)

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import BrainstormActivity from './BrainstormActivity'
 import ProbeTimes from './ProbeTimes'
+import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { api } from '../api'
@@ -226,6 +227,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
       <ProbeTimes run={run} />
+      {run.activity?.mark && <p className="font-medium text-amber-200">{ACTIVITY_MARKS[run.activity.mark]}</p>}
+      {run.activity && <TurnActivity activity={run.activity} />}
       {run.integration && <p className="text-zinc-200">{integrationText(run.integration)}</p>}
       {/* Причину, уже названную заголовком, не повторяем */}
       {reason && reason.replace(/\.$/, '') !== heading && (

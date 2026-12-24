@@ -288,7 +288,7 @@
   box-shadow: inset 3px 0 #53baf1;
   color: #e3f2ff;
 }
-.dispatcher-assignment strong, .dispatcher-assignment-detail { grid-column: 1 / -1; }
+.dispatcher-assignment strong, .dispatcher-assignment-detail, .dispatcher-assignment-mark { grid-column: 1 / -1; }
 .dispatcher-assignment .dispatcher-badge {
   grid-area: 1 / 2;
   justify-self: end;
@@ -298,6 +298,9 @@
 }
 
 .dispatcher-assignment-detail, .dispatcher-leader-activity { color: var(--quiet); font-size: 11px; }
+
+.dispatcher-assignment-mark { color: var(--amber); font-size: 11px; }
+.dispatcher-activity { display: grid; gap: 4px; font-size: 13px; overflow-wrap: anywhere; }
 
 .dispatcher-badge {
   display: inline-flex;
