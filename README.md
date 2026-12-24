@@ -201,8 +201,9 @@ cd taskboard/frontend
 npm install                    # зависимости фронтенда
 npm run build                  # пересборка (dist коммитится)
 
-# тесты (stdlib unittest, из корня репозитория; запускает и тесты компонентов)
-taskboard/.venv/Scripts/python.exe -m unittest discover -s taskboard/tests -t taskboard -v
+# тесты (из корня репозитория; запускает и тесты компонентов)
+py tools/run_tests.py          # тесты диспетчера идут, только если правки его касаются
+py tools/run_tests.py --all    # полный набор
 cd taskboard/frontend && npm test   # только тесты компонентов (Vitest + jsdom)
 ```
 

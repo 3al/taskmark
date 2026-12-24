@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack, redirect_stderr, redirect_stdout
+from functools import lru_cache
 from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
-import runpy
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 from threading import Barrier
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from backend import app as api, config, dispatch, dispatch_codex, dispatch_git, 
 from backend.agents.codex import CodexAgent
 from backend.notes import append_note
 from backend.statuses import PRESETS
+from tests.git_sample import repository
 
 
 STATUS_SCRIPT = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
@@ -72,6 +74,20 @@ if sys.argv[1] == "timeout":
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertTrue(result.stdout.strip(), result.stderr)
                 self.assertFalse(Path(result.stdout.strip()).exists())
+
+
+@lru_cache(maxsize=None)
+def compiled(script, changed):
+    return compile(Path(script).read_bytes(), script, "exec")
+
+
+def run_main(script):
+    """Выполнить скрипт как программу. Разбор кода дорог, поэтому он один на файл."""
+    code = compiled(str(script), Path(script).stat().st_mtime_ns)
+    module = ModuleType("__main__")
+    module.__file__ = str(script)
+    with patch.dict(sys.modules, {"__main__": module}):
+        exec(code, module.__dict__)
 
 
 class CodexFixture:
@@ -209,14 +225,7 @@ class DispatchTest(unittest.TestCase):
         tasks.mkdir(parents=True)
         (tasks / "set_status.py").write_bytes(STATUS_SCRIPT.read_bytes())
         root = tasks.parent
-        self.git("init", "--initial-branch=dev", cwd=root)
-        self.git("config", "user.name", "Taskmark tests", cwd=root)
-        self.git("config", "user.email", "taskmark@example.invalid", cwd=root)
-        self.git("config", "core.autocrlf", "false", cwd=root)
-        (root / ".gitignore").write_text("/tasks/\n", encoding="utf-8")
-        (root / "message.txt").write_text("исходный файл\n", encoding="utf-8")
-        self.git("add", ".", cwd=root)
-        self.git("commit", "-m", "Основа", cwd=root)
+        repository(root)
         config.save_project_config(tasks, {"pipeline": ["backlog", "todo", "development", "testing", "done"],
                                            "actions": {"create": "backlog", "pick": "todo", "start": "development"}})
         registry.register_project(tasks, name, activate)
@@ -1091,7 +1100,7 @@ class DispatchTest(unittest.TestCase):
             }))
             context.enter_context(patch("urllib.request.urlopen", send))
             try:
-                runpy.run_path(str(script), run_name="__main__")
+                run_main(script)
             except SystemExit as result:
                 self.assertEqual(result.code, expected_exit)
         return stdout.getvalue()

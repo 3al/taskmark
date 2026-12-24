@@ -103,7 +103,8 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertEqual(len(self.transcript()), 1)
 
         dispatch.store.finish_integration({"id": other})
-        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "running")
+        # Быстрый ход мог уже закончиться к моменту, когда тест на него посмотрел.
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] in ("running", "idle"))
         self.restart()
         for _ in range(3):
             self.worker.tick()

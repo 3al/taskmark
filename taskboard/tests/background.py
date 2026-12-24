@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import runpy
+import signal
 import subprocess
 import sys
 import time
@@ -33,6 +34,18 @@ def wait_background(log: Path, timeout: float = WAIT) -> None:
     for pid in log.read_text(encoding="utf-8").split():
         if not _wait_exit(int(pid), deadline):
             raise AssertionError(f"фоновый процесс {pid} не завершился")
+
+
+def stop_background(log: Path) -> None:
+    """Прервать процессы из журнала, результат которых тесту уже не нужен."""
+    if not log.is_file():
+        return
+    for pid in log.read_text(encoding="utf-8").split():
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass  # процесс уже вышел
+    wait_background(log)
 
 
 def _wait_exit(pid: int, deadline: float) -> bool:

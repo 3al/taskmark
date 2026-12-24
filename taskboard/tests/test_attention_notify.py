@@ -33,7 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.config import DEFAULTS  # noqa: E402
-from tests.background import hook_command, wait_background  # noqa: E402
+from tests.background import hook_command, stop_background, wait_background  # noqa: E402
 from backend.scaffold import (CLAUDE_SETTINGS, hook_registered,  # noqa: E402
                               register_hook, scaffold_project)
 from backend.validator import validate_project  # noqa: E402
@@ -193,10 +193,8 @@ class _HookCall(_Project):
                     TMPDIR=str(self.temp))
 
     def finish_background(self) -> None:
-        """Отменить оставшиеся ожидания и дождаться выхода их процессов."""
-        for state in (self.temp / "taskboard-attention").glob("*.json"):
-            state.write_text("{}", encoding="utf-8")
-        wait_background(self.background)
+        """Прервать оставшиеся ожидания: сам процесс замечает отмену раз в 5 секунд."""
+        stop_background(self.background)
 
     def call(self, event: dict) -> subprocess.CompletedProcess:
         return subprocess.run(
