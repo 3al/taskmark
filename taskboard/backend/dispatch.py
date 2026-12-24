@@ -475,7 +475,7 @@ class Store:
         """, (run_id,))
 
     def accept_message(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
-                       request_id: str, text: str, task: dict | None, pipeline: Pipeline, autonomy: bool) -> dict:
+                       request_id: str, text: str, task: dict | None, pipeline: Pipeline) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("""
@@ -495,10 +495,8 @@ class Store:
             """, (str(tasks_dir), task_id)).fetchone()[0]
             if run_id != latest or run["session_id"] != session_id:
                 raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
-            if not autonomy:
-                raise DispatchError("Автономный режим выключен.", 403)
             work = self._workspace(db, tasks_dir, task_id)
-            controls = _dialogue_controls(run, task, pipeline, autonomy, work["phase"] if work else None)
+            controls = _dialogue_controls(run, task, pipeline, work["phase"] if work else None)
             if not controls["can_message"]:
                 raise DispatchError("Поручение закрыто или приостановлено.")
             message = {"id": uuid4().hex, "run_id": run_id, "session_id": session_id,
@@ -627,15 +625,6 @@ class Store:
             if turn.state in {"completed", "failed", "interrupted"}:
                 db.execute("UPDATE dispatch_messages SET captured = 1 WHERE id = ?", (message["id"],))
             return changed
-
-    def cancel_project_limits(self, tasks_dir: Path) -> None:
-        if self.path.is_file():
-            with self.connection() as db:
-                db.execute("""
-                    UPDATE dispatch_runs SET next_probe = NULL, limit_scope = NULL,
-                        detail = detail || ' Автопродолжение отменено при отключении автономного режима.'
-                    WHERE tasks_dir = ? AND state = 'idle' AND limit_scope IS NOT NULL AND next_probe IS NOT NULL
-                """, (str(tasks_dir.resolve()),))
 
     def cancel_limit(self, tasks_dir: Path, task_id: str, run_id: int, event_id: int) -> None:
         with self.connection() as db:
@@ -865,6 +854,14 @@ class Store:
         with self.connection() as db:
             return db.execute(f"SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND NOT ({FINISHED})",
                               (str(tasks_dir), task_id)).fetchone() is not None
+
+    def work_started(self, run: dict) -> bool:
+        """Получал ли исполнитель хотя бы один ход в этой рабочей папке."""
+        with self.connection() as db:
+            return db.execute("""
+                SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND cwd = ?
+                AND turn_id IS NOT NULL LIMIT 1
+            """, (run["tasks_dir"], run["task_id"], run["cwd"])).fetchone() is not None
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                 constraints: str, work: dict, *, local: bool = False,
@@ -1444,8 +1441,7 @@ class Store:
                         AND r.question_version = dispatch_runs.question_version AND r.state = 'delivered')
                 """, (run["id"],))
                 unanswered = not answered.rowcount
-            if reason == "limit" and (event or unanswered or current["kind"] != "development"
-                                      or not enabled(Path(current["tasks_dir"]))):
+            if reason == "limit" and (event or unanswered or current["kind"] != "development"):
                 # Повторное наблюдение того же хода не переоткрывает отменённое ожидание.
                 if current["recovery_event"] == event_id:
                     return False
@@ -2124,8 +2120,8 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
     if operation in {"recover", "recover-question"}:
         if not event_id:
             raise DispatchError("Укажите идентификатор остановки.", 400)
-        if not enabled(tasks_dir) or not ADAPTERS[run["harness"]].trusted(tasks_dir.parent):
-            raise DispatchError("Для восстановления нужны автономность и доверие среды исполнителя к папке проекта.", 403)
+        if not ADAPTERS[run["harness"]].trusted(tasks_dir.parent):
+            raise DispatchError("Для восстановления среда исполнителя должна доверять папке проекта.", 403)
     task = parse_task(tasks_dir, task_id)
     if not task or stall_of(task["meta"])["paused"]:
         raise DispatchError("Карточка отсутствует или задача на паузе.")
@@ -2226,10 +2222,9 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
     return [entry for _, entry in sorted(dialogue, key=lambda pair: pair[0])]
 
 
-def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, autonomy: bool,
-                       phase: str | None = None) -> dict:
+def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, phase: str | None = None) -> dict:
     # Ответ на вопрос сохраняется и во время паузы, исполнитель получит его после.
-    answers = bool(autonomy and task and run["harness"] in ADAPTERS and run["session_id"]
+    answers = bool(task and run["harness"] in ADAPTERS and run["session_id"]
                    and not is_terminal(pipeline, task["meta"].get("status", "")))
     allowed = answers and not stall_of(task["meta"])["paused"] and run["state"] != SUSPENDED
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
@@ -2254,8 +2249,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         task = parse_task(tasks_dir, task_id)
         pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
         workspace = store.workspace(tasks_dir.resolve(), task_id) if run["state"] == "ready" else None
-        controls = _dialogue_controls(record, task, pipeline, enabled(tasks_dir),
-                                      workspace["phase"] if workspace else None)
+        controls = _dialogue_controls(record, task, pipeline, workspace["phase"] if workspace else None)
         if run["state"] == "ready":
             if task_status is None:
                 task_status = task["meta"].get("status", "") if task else ""
@@ -2302,8 +2296,6 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
     pipeline = load_pipeline(config.load_project_config(tasks_dir))
     if not task or is_terminal(pipeline, task["meta"].get("status", "")):
         refusal = DispatchError("Поручение закрыто.")
-    elif source == "board" and not enabled(tasks_dir):
-        refusal = DispatchError("Автономный режим выключен.", 403)
     reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
                                source, request_id, text.strip(), refusal, lead)
     try:
@@ -2322,7 +2314,7 @@ def send_message(tasks_dir: Path, task_id: str, run_id: int, session_id: str,
         raise DispatchError("Укажите текст сообщения и идентификатор запроса.", 400)
     pipeline = load_pipeline(config.load_project_config(tasks_dir))
     message = store.accept_message(tasks_dir.resolve(), task_id, run_id, session_id, request_id, text,
-                                   parse_task(tasks_dir, task_id), pipeline, enabled(tasks_dir))
+                                   parse_task(tasks_dir, task_id), pipeline)
     try:
         process.ensure()
     except OSError:
@@ -3031,7 +3023,7 @@ class Worker:
                 run["id"], "closed", f"Состояние задачи: {pipeline.label_of(task['meta'].get('status', ''))}.")
         elif paused:
             changed = self.store.suspend(run, paused)
-        elif run["state"] == SUSPENDED and enabled(tasks_dir) and _may_continue(task, pipeline):
+        elif run["state"] == SUSPENDED and _may_continue(task, pipeline):
             changed = self.store.unsuspend(run)
         if changed and self.on_change is not None:
             self.on_change()
@@ -3105,7 +3097,9 @@ class Worker:
     def _environment_problem(self, run: dict) -> str | None:
         tasks = Path(run["tasks_dir"])
         try:
-            if run["kind"] != "discard" and not enabled(tasks):
+            # Переключатель управляет новыми поручениями, начатую работу доводим до конца.
+            started = run["kind"] in {"conflict", "discard"} or self.store.work_started(run)
+            if not started and not enabled(tasks):
                 return "Автономный режим выключен. Сверьте маршрут через --list перед повтором."
             if not registry.find_project(tasks) or not self._agent(run).trusted(tasks.parent):
                 return f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}."
@@ -3113,7 +3107,7 @@ class Worker:
             cwd = Path(run["cwd"])
             if work and dispatch_git.verify(work) != cwd:
                 return "Рабочая папка поручения изменилась. Сверьте запуск."
-            dispatch_git.check_instructions(tasks, cwd, run["harness"])
+            dispatch_git.check_instructions(tasks, cwd, run["harness"], any_mode=started)
         except (dispatch_git.WorkspaceError, OSError, ValueError) as exc:
             return f"Не удалось проверить окружение: {exc}"
         return None
@@ -3249,7 +3243,7 @@ class Worker:
         with self.store.connection() as db:
             if self.store._occupied_by(db, run):
                 return  # Продолжим, когда освободится проект. Проверка срока подождёт.
-        if not enabled(tasks) or run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
+        if run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
             stop("Автопродолжение недоступно.")
             return
         available, reset, scope = self._agent(run).check_limit(run["limit_scope"], time())
@@ -3273,7 +3267,7 @@ class Worker:
         pipeline = load_pipeline(config.load_project_config(tasks))
         if (not task or task["meta"].get("status") not in {pipeline.action("start"), pipeline.action("pick")}
                 or stall_of(task["meta"])["paused"] or self._environment_problem(run)):
-            stop("Сверьте этап задачи и доступность автономного режима.")
+            stop("Сверьте этап задачи и окружение проекта.")
             return
         action = self.store.claim_limit_resume(run)
         if not action:
@@ -3626,7 +3620,7 @@ class Worker:
             tasks_dir = Path(run["tasks_dir"])
             task = parse_task(tasks_dir, run["task_id"])
             if (not task or stall_of(task["meta"])["paused"] or not run["in_open_queue"]
-                    or not enabled(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent)):
+                    or not self._agent(run).trusted(tasks_dir.parent)):
                 self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
                 return False
         problem = self._environment_problem(run)
@@ -3765,7 +3759,7 @@ class Worker:
         task = parse_task(tasks_dir, run["task_id"])
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         available = (current and current["id"] == run["id"] and current["session_id"] == run["session_id"]
-                     and _dialogue_controls(current, task, pipeline, enabled(tasks_dir),
+                     and _dialogue_controls(current, task, pipeline,
                                             workspace["phase"] if workspace else None)["consultation"])
         if not available:
             self.store.expire_consultations(run["id"])
@@ -3814,7 +3808,7 @@ class Worker:
         tasks_dir = Path(run["tasks_dir"])
         task = parse_task(tasks_dir, run["task_id"])
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
-        if message["consultation"] or not _dialogue_controls(run, task, pipeline, enabled(tasks_dir))["can_message"]:
+        if message["consultation"] or not _dialogue_controls(run, task, pipeline)["can_message"]:
             return False
         turn = snapshot.latest
         active = snapshot.active

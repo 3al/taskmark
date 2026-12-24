@@ -200,8 +200,12 @@ def provision(work: dict) -> None:
     _environment(cwd, tasks_dir, "provision")
 
 
-def check_instructions(tasks: Path, cwd: Path, harness: str = "codex") -> None:
-    """Сверить поставку и видимые исполнителю файлы без обновления проекта."""
+def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False) -> None:
+    """Сверить поставку и видимые исполнителю файлы без обновления проекта.
+
+    any_mode — работа уже начата: расхождения, которые целиком объясняет
+    переключатель автономности, её не останавливают.
+    """
     root = tasks.parent
     cfg = config.load_project_config(tasks)
     selected = scaffold.harness_choice(cfg)
@@ -211,7 +215,15 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex") -> None:
     labels = {"skills": "Навыки", "commands": "Команды", "hooks": "Хуки",
               "hook_registration": "Регистрация хуков", "rules": "Правила",
               "template": "Шаблон задачи", "vault": "Волт"}
-    for issue in scaffold.environment_issues(tasks, cfg):
+    issues = scaffold.environment_issues(tasks, cfg)
+    if any_mode and issues:
+        other = {(issue["part"], name) for issue in scaffold.environment_issues(tasks, scaffold.other_mode(cfg))
+                 if issue["state"] == "outdated" for name in issue["names"]}
+        issues = [issue if issue["state"] != "outdated" else
+                  {**issue, "names": [name for name in issue["names"] if (issue["part"], name) in other]}
+                  for issue in issues]
+        issues = [issue for issue in issues if issue["names"]]
+    for issue in issues:
         if selected is None and issue["part"] != "status_script" and issue["state"] != "outdated":
             continue
         if issue["state"] == "extra" or (issue["state"] != "outdated"
@@ -236,7 +248,8 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex") -> None:
         if not path.is_file() and not copy.is_file() and selected:
             continue  # Отсутствие в поставке уже перечислено выше.
         if (not path.is_file() or not copy.is_file()
-                or path.read_bytes().replace(b"\r\n", b"\n") != copy.read_bytes().replace(b"\r\n", b"\n")):
+                or (path.read_bytes().replace(b"\r\n", b"\n") != copy.read_bytes().replace(b"\r\n", b"\n")
+                    and not (any_mode and scaffold.differ_by_mode(root, path, copy, cfg)))):
             groups.setdefault("Расхождения в рабочей копии", []).append(str(relative))
     if groups:
         details = "\n".join(f"{label}: {', '.join(dict.fromkeys(names))}."

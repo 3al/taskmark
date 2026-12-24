@@ -2200,6 +2200,38 @@ def _targets_state(project_root: Path, part: str, targets: list[tuple[str, Path,
     return [], absent, modified
 
 
+def other_mode(cfg: dict) -> dict:
+    """Те же настройки с противоположным значением автономного режима."""
+    return {**cfg, "autonomy_enabled": cfg.get("autonomy_enabled") is not True}
+
+
+def differ_by_mode(project_root: Path, path: Path, copy: Path, cfg: dict) -> bool:
+    """Отличаются ли два файла поставки только частью про автономный режим.
+
+    Обе стороны сверяются с шаблоном, собранным для одного из двух режимов:
+    любая другая правка с ними не совпадёт.
+    """
+    variants = (cfg, other_mode(cfg))
+    texts = [_read(path), _read(copy)]
+    if None in texts:
+        return False
+    if path.parent == project_root:
+        around, sections = [], []
+        for text in texts:
+            span = _rules_span(text)
+            if span is None:
+                return False
+            around.append((text[:span[0]], text[span[1]:]))
+            sections.append(text[span[2]:span[3]].strip("\n"))
+        expected = {_renumber_rules(render_rules(variant, path.name), around[0][0]).strip("\n")
+                    for variant in variants}
+        return around[0] == around[1] and all(
+            any(_same_content(section, text) for text in expected) for section in sections)
+    expected = {text for variant in variants for part in ("skills", "commands", "hooks")
+                for _name, target, text in part_targets(project_root, part, variant) if target == path}
+    return all(any(_same_content(text, item) for item in expected) for text in texts)
+
+
 def environment_issues(tasks_dir: Path, cfg: dict) -> list[dict]:
     """Пробелы поставки: [{part, code, state, names}] — запись на вид проблемы.
 

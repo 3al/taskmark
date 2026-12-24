@@ -433,8 +433,7 @@ def _resolve_tasks_dir(path: Path) -> Path:
 def api_projects() -> dict:
     """Зарегистрированные проекты и активный из них."""
     result = registry.list_projects()
-    result["dispatcher_available"] = any(dispatch.enabled(Path(project["tasks_dir"]))
-                                         for project in result["projects"])
+    result["dispatcher_available"] = dispatch_overview.available()
     return result
 
 
@@ -729,8 +728,6 @@ def api_save_config(body: ConfigIn) -> dict:
     if updates.keys() & TELEGRAM_KEYS:
         restart_telegram_poller()
     if dispatch.SETTING in updates:
-        if tasks_dir and not updates[dispatch.SETTING]:
-            dispatch.store.cancel_project_limits(tasks_dir)
         _sync_dispatcher()
         watcher.send("changed")
 
