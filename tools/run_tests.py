@@ -54,7 +54,7 @@ CONFIRM = 10    # столько подтверждённых долгих те�
 GRACE = 2.0     # сколько ждать стек после срока зависания
 
 DISPATCH_TESTS = ("tests.test_dispatch", "tests.test_dispatch_claude", "tests.test_dispatch_activity",
-                  "tests.test_integration_queue")
+                  "tests.test_dispatch_returns", "tests.test_integration_queue")
 # Файлы, любая правка которых запускает тесты диспетчера: он сам, его среда и эти тесты
 DISPATCH_FILES = re.compile(
     r"taskboard/backend/(dispatch\w*|chat_open|proc)\.py|taskboard/backend/agents/.*"
