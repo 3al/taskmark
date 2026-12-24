@@ -287,7 +287,7 @@ def template_fields() -> list[str]:
 
 
 # Поля, которых нет в шаблоне: их дописывают скрипт и доска по ходу работы
-WRITTEN_FIELDS = (requirements.ASSIGNEE_FIELD, "cancel_reason",
+WRITTEN_FIELDS = (requirements.ASSIGNEE_FIELD, "cancel_reason", "full_run",
                   requirements.CONFIRMED_FIELD, requirements.WAIVED_FIELD)
 
 

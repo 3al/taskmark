@@ -1732,6 +1732,37 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         return cwd, workspace["branch"]
 
     @unittest.skipUnless(os.name == "nt", "Штатная приёмка с Git for Windows")
+    def test_full_run_survives_preparation_until_foreign_changes_arrive(self):
+        session = self.launch()
+        cwd = Path(self.command("status", "TASK-042")["workspace"]["cwd"])
+        self.task("TASK-042", "development")
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        trace = self.home / "trace"
+
+        def full_run():
+            result = subprocess.run(
+                [sys.executable, str(STATUS_SCRIPT), "run-check", "--task", "TASK-042",
+                 "--tasks-dir", str(self.tasks), "--",
+                 sys.executable, "-c", f"open({str(trace)!r}, 'a').write('x')"],
+                cwd=cwd, capture_output=True, encoding="utf-8", timeout=30,
+                env={**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return len(trace.read_text())
+
+        self.assertEqual(full_run(), 1)
+        self.command("prepare", "TASK-042", source=session)
+        self.assertEqual(full_run(), 1)
+        self.command("checked", "TASK-042", "Проверено", source=session)
+
+        (self.tasks.parent / "other.txt").write_text("чужая правка\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-m", "Соседняя задача")
+        self.command("prepare", "TASK-042", source=session)
+        self.assertTrue((cwd / "other.txt").exists())
+        self.run_script("dispatch", "checked", "TASK-042", "Проверено", source=session, expected_exit=1)
+        self.assertEqual(full_run(), 2)
+        self.command("checked", "TASK-042", "Проверено", source=session)
+
     def test_project_checks_leave_workspace_ready_for_confirmed_cleanup(self):
         self.tasks = self.second
         registry.activate_project("второй")

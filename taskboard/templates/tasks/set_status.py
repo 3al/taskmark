@@ -22,6 +22,11 @@ Python из Microsoft Store), `python3` (macOS/Linux).
   py tasks/set_status.py TASK-004 --debt    # чем задача должна этапам (JSON)
   py tasks/set_status.py run-check -- КОМАНДА АРГУМЕНТЫ
 
+Полный прогон перед сдачей. Скрипт помнит, на каком коде он прошёл, и на том же
+коде тесты повторно не запускает:
+
+  py tasks/set_status.py run-check --task TASK-004 -- КОМАНДА АРГУМЕНТЫ
+
 Номер задачи в справочных режимах можно давать и значением флага
 (`--targets TASK-004`) — обе формы работают.
 
@@ -3852,6 +3857,9 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     elif (args.operation, args.task_id) != ("seen", "queue") and (
             not args.task_id or not re.fullmatch(r"TASK-[0-9]{3,}", args.task_id)):
         parser.error("укажите номер задачи TASK-NNN")
+    if args.operation == "checked" and (refusal := _stale_full_run(tasks_dir, args.task_id)):
+        print(f"[ERROR] {refusal}", file=sys.stderr)
+        return 1
     payload = {"operation": args.operation, **_dispatch_caller(), "text": args.text,
                "question_id": args.question_id, "question_version": args.question_version,
                "request_id": args.request_id, "run_id": args.run_id, "event_id": args.event_id,
@@ -4000,40 +4008,150 @@ def _run_windows_check(command: list[str], env: dict[str, str], timeout: int | N
             kernel.CloseHandle(job)
 
 
-def _run_check(argv: list[str]) -> int:
-    import signal
+# Последний успешный полный прогон: отпечаток кода · время · команда
+FULL_RUN_FIELD = "full_run"
+
+
+def _project_root(cwd: Path) -> Path:
+    return next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
+
+
+def _code_fingerprint(root: Path, tasks_dir: Path) -> str | None:
+    """Отпечаток всех файлов проекта, которые видит Git, вместе с незакоммиченными.
+
+    Коммит и записи в карточках его не меняют, а любая правка, новый или
+    удалённый файл меняют. None — определить код нельзя.
+    """
+    import shutil
     import subprocess
     import tempfile
-    import time
 
+    try:
+        with tempfile.TemporaryDirectory(prefix="taskmark-index-") as folder:
+            index = Path(folder) / "index"
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", *args], cwd=root, check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                    env={**os.environ, "GIT_INDEX_FILE": str(index)},
+                    encoding="utf-8", errors="replace").stdout
+
+            source = Path(git("rev-parse", "--absolute-git-dir").strip()) / "index"
+            if source.is_file():
+                # Копия индекса избавляет Git от чтения неизменённых файлов
+                shutil.copy2(source, index)
+            git("add", "-A")
+            shared = Path(os.path.abspath(tasks_dir))
+            name = shared.relative_to(root).as_posix() if shared.is_relative_to(root) else shared.name
+            git("rm", "-r", "-f", "-q", "--cached", "--ignore-unmatch", "--", name)
+            if any(line.startswith("160000 ") for line in git("ls-files", "-s").splitlines()):
+                return None  # правки внутри вложенного репозитория Git здесь не видит
+            return git("write-tree").strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _full_run(path: Path) -> tuple[str, str, str] | None:
+    parts = _one_line(_read_meta(path).get(FULL_RUN_FIELD)).split(" · ", 2)
+    return tuple(parts) if len(parts) == 3 else None
+
+
+def _stale_full_run(tasks_dir: Path, task_id: str) -> str | None:
+    """Почему записанный прогон не подходит для сдачи. Записи нет — не мешаем."""
+    import sqlite3
+
+    path = find_task_file(tasks_dir, task_id)
+    known = _full_run(path) if path else None
+    if not known:
+        return None
+    try:
+        workspace = _read_workspace(tasks_dir, task_id)
+    except sqlite3.Error:
+        workspace = None
+    cwd = Path(workspace["cwd"]) if workspace else Path.cwd()
+    code = _code_fingerprint(_project_root(cwd), tasks_dir)
+    if code is None or code == known[0]:
+        return None
+    return (f"Полный прогон от {known[1]} прошёл на другом коде: {known[0][:10]}, сейчас {code[:10]}. "
+            f"Повторите его: run-check --task {task_id} -- {known[2]}")
+
+
+def _run_check(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="set_status.py run-check",
                                      description="Выполнить команду проверок проекта.")
     parser.add_argument("--timeout", type=int, help="Ограничение времени прогона в секундах")
+    parser.add_argument("--task", metavar="TASK-NNN",
+                        help="Полный прогон перед сдачей задачи: успех запоминается вместе с кодом, "
+                             "на том же коде команда не повторяется")
+    parser.add_argument("--again", action="store_true",
+                        help="Повторить прогон на том же коде, например после смены зависимостей")
+    parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent, help="Папка задач")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Команда проекта после --")
     args = parser.parse_args(argv)
     if args.command[:1] != ["--"] or len(args.command) < 2:
         parser.error("укажите команду проекта после --")
     if args.timeout is not None and args.timeout < 1:
         parser.error("--timeout должен быть положительным")
+    command = args.command[1:]
+    if not args.task:
+        return _execute_check(parser, command, args.timeout)
 
-    cwd = Path.cwd()
-    root = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
+    import subprocess
+
+    tasks_dir, task_id = Path(os.path.abspath(args.tasks_dir)), args.task.upper()
+    path = find_task_file(tasks_dir, task_id)
+    if path is None:
+        parser.error(f"файл задачи не найден: {task_id}")
+    root = _project_root(Path.cwd())
+    code, line = _code_fingerprint(root, tasks_dir), _one_line(subprocess.list2cmdline(command))
+    known = _full_run(path)
+    if known and code == known[0] and line == known[2] and not args.again:
+        print(f"[OK] Повтор не нужен: эта команда уже прошла {known[1]} на том же коде ({code[:10]}). "
+              "Запустить всё равно: --again")
+        return 0
+
+    result = _execute_check(parser, command, args.timeout)
+    path = find_task_file(tasks_dir, task_id)
+    if path is None:
+        print("[!] Карточка задачи пропала, прогон не записан.", file=sys.stderr)
+    elif result:
+        known = _full_run(path)
+        if known and known[0] == code:
+            _set_fields(path, {FULL_RUN_FIELD: EMPTY})
+    elif code is None:
+        print("[!] Прогон не записан: не удалось определить код через Git.", file=sys.stderr)
+    elif _code_fingerprint(root, tasks_dir) != code:
+        print("[!] Прогон не записан: код изменился, пока шли проверки. Запустите команду снова.", file=sys.stderr)
+    else:
+        when = datetime.now().strftime("%Y-%m-%d %H:%M")
+        _set_fields(path, {FULL_RUN_FIELD: f"{code} · {when} · {line}"})
+        note_event(tasks_dir, task_id, f"Полный прогон прошёл на коде `{code[:10]}`: `{line}`")
+        print(f"[OK] Полный прогон записан в {task_id}: код {code[:10]}.")
+    return result
+
+
+def _execute_check(parser: argparse.ArgumentParser, command: list[str], timeout: int | None) -> int:
+    import signal
+    import subprocess
+    import tempfile
+    import time
+
+    root = _project_root(Path.cwd())
     temp_parent = Path(tempfile.gettempdir()).resolve()
     if temp_parent.is_relative_to(root):
         parser.error("укажите системный временный каталог вне рабочей папки проекта")
 
-    command = args.command[1:]
     try:
         scratch = tempfile.TemporaryDirectory(prefix="taskmark-check-", dir=temp_parent)
         try:
             env = {**os.environ, "TASKMARK_CHECK_DIR": scratch.name, "TMPDIR": scratch.name,
                    "TEMP": scratch.name, "TMP": scratch.name}
             if os.name == "nt":
-                return _run_windows_check(command, env, args.timeout)
+                return _run_windows_check(command, env, timeout)
             with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                   start_new_session=True) as process:
                 try:
-                    return process.wait(timeout=args.timeout)
+                    return process.wait(timeout=timeout)
                 finally:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)

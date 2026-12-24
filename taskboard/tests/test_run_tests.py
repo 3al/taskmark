@@ -39,6 +39,10 @@ class RunTestsTest(unittest.TestCase):
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout
 
+    def ending(self, output: str) -> str:
+        """Последние строки: их видно, даже если вывод обрезан."""
+        return "\n".join(output.rstrip().splitlines()[-6:])
+
     def test_all_parts_run_and_failures_are_shown(self) -> None:
         self.module("good", """
             class Good(unittest.TestCase):
@@ -64,6 +68,8 @@ class RunTestsTest(unittest.TestCase):
         for text in ("tests.test_bad.Bad.test_sub", "единица не подходит", "класс не подготовлен",
                      "missing_module_name", "УПАЛ", "ПРОГОН ПРОВАЛЕН"):
             self.assertIn(text, output)
+        for text in ("упал", "test_sub", "missing_module_name"):
+            self.assertIn(text, self.ending(output))
         self.assertIn("тестов 1,", self.run_tests("test_good.Good.test_pass", code=0))
 
     def test_slow_test_fails_the_run_unless_the_reason_is_written(self) -> None:
@@ -79,6 +85,8 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("ДОЛГИЕ ТЕСТЫ: 1, порог 0.4 с", output)
         self.assertIn('@slow("почему он дорог")', output)
         self.assertIn("[ждёт настоящий таймер]", output)
+        self.assertRegex(self.ending(self.run_tests("test_long", "--slow", "0.4", code=1)),
+                         r"дольше 0\.4 с.*test_long")
         self.run_tests("Marked", "--slow", "0.4", code=0)
 
         self.module("time", """
@@ -120,6 +128,7 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("in wait_forever", output)
         self.assertIn("Процесс с тестом неожиданно завершился", output)
         self.assertIn("тестов 2, упало 2", output)
+        self.assertRegex(self.ending(output), r"test_a_hang.*завис")
 
     def test_budget_covers_the_whole_run(self) -> None:
         self.module("sum", """
@@ -129,6 +138,7 @@ class RunTestsTest(unittest.TestCase):
             """)
         output = self.run_tests("--slow", "5", "--budget", "0.5", code=1)
         self.assertIn("БЮДЖЕТ ПРЕВЫШЕН", output)
+        self.assertRegex(self.ending(output), r"бюджет 0\.5 с.*\n.*test_(one|two)")
         self.assertIn("долгих 0", output)
         self.assertNotIn("БЮДЖЕТ", self.run_tests("test_sum", "--budget", "0.5", code=0))
 
@@ -189,7 +199,10 @@ class RunTestsTest(unittest.TestCase):
                 def test_it(self): pass
             """)
         self.module("second", "from tests.test_first import First")
-        self.assertIn("СОБРАНЫ ДВАЖДЫ: 1", self.run_tests(code=1))
+        output = self.run_tests(code=1)
+        self.assertIn("СОБРАНЫ ДВАЖДЫ: 1", output)
+        self.assertNotIn("Тестов: ", output, "прогон остановлен до запуска тестов")
+        self.assertIn("test_first.First.test_it", self.ending(output))
 
 
 if __name__ == "__main__":
