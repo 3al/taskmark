@@ -702,13 +702,21 @@ test.each([
     'Работает 24 мин, последнее действие 9 мин назад', 'Нет признаков жизни', null],
   ['долгая команда', { command: 'полный прогон тестов', programs: true, mark: 'long' },
     'Работает 24 мин, последнее действие 9 мин назад: полный прогон тестов', 'Долгая команда', 'Программы команды работают.'],
+  ['начался только что', { started: 59, acted: 59 },
+    'Работает меньше минуты, последнее действие только что', null, null],
+  ['действует', { started: 12 * 60 + 5, acted: 30, command: 'полный прогон тестов' },
+    'Работает 12 мин, последнее действие только что: полный прогон тестов', null, null],
+  ['ровно минута', { started: 61, acted: 61 },
+    'Работает 1 мин, последнее действие 1 мин назад', null, null],
   ['среда не сообщила', { acted: null, command: 'команда без описания', programs: null, mark: 'long' },
     'Работает 24 мин, время последнего действия неизвестно: команда без описания', 'Долгая команда',
     'Работают ли программы команды, неизвестно.'],
 ])('карточка показывает ход исполнителя: %s', async (name, fields, line, mark, programs) => {
   const now = Date.now() / 1000
   const dispatch = { state: 'running', harness: 'claude', run_id: 7, session_id: 'executor',
-    activity: { started: now - 24 * 60 - 5, acted: now - 9 * 60 - 5, checked: now, ...fields } }
+    activity: { command: null, programs: null, mark: null, checked: now, ...fields,
+      started: now - (fields.started ?? 24 * 60 + 5),
+      acted: fields.acted === null ? null : now - (fields.acted ?? 9 * 60 + 5) } }
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
   const panel = within(await screen.findByRole('region', { name: 'Фоновое поручение' }))

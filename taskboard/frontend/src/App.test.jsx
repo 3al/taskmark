@@ -1241,3 +1241,12 @@ test('панель показывает ход исполнителя и пом�
   expect(panel.getAllByText('Долгая команда')).toHaveLength(2)
   expect(panel.getByText('Программы команды работают.')).toBeTruthy()
 })
+
+test('панель пишет о свежем действии «только что»', async () => {
+  const { dashboard } = mockDispatcher()
+  const now = Date.now() / 1000
+  Object.assign(dashboard.projects[0].runs[0], { state: 'running', display_state: 'running', question: null,
+    activity: { started: now - 20, acted: now - 5, checked: now, command: null, programs: null, mark: null } })
+  const panel = await openDispatcher()
+  expect(panel.getByText('Работает меньше минуты, последнее действие только что')).toBeTruthy()
+})
