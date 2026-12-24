@@ -1952,14 +1952,37 @@ class Store:
             """, (run_id,))
             if not item.rowcount:
                 return False
-            checks = db.execute("SELECT checks FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()["checks"]
-            summary = db.execute("""
-                SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'result'
-                AND id > COALESCE((SELECT MAX(id) FROM dispatch_events WHERE run_id = ? AND kind = 'ready'), 0)
-                ORDER BY id DESC LIMIT 1
-            """, (run_id, run_id)).fetchone()
-            self._event(db, run_id, "ready", f"{summary['text']}\n\n{checks}" if summary else checks)
+            self._ready_event(db, run_id)
             return True
+
+    @staticmethod
+    def _ready_event(db, run_id: int) -> int:
+        checks = db.execute("SELECT checks FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()["checks"]
+        summary = db.execute("""
+            SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'result'
+            AND id > COALESCE((SELECT MAX(id) FROM dispatch_events WHERE run_id = ? AND kind = 'ready'), 0)
+            ORDER BY id DESC LIMIT 1
+        """, (run_id, run_id)).fetchone()
+        return Store._event(db, run_id, "ready", f"{summary['text']}\n\n{checks}" if summary else checks)
+
+    @staticmethod
+    def _transfer_own_work(db, run_id: int) -> None:
+        """Передать сданную работу чата, который вёл задачу сам.
+
+        Исход его хода больше не важен: чат мог исчерпать лимит сразу после сдачи.
+        Новый ведущий получает сдачу событием, прежнему она событием не приходила.
+        """
+        run = db.execute("SELECT state FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()
+        ready = db.execute("SELECT MAX(id) FROM dispatch_events WHERE run_id = ? AND kind = 'ready'",
+                           (run_id,)).fetchone()[0]
+        if run["state"] != "ready":
+            db.execute("""
+                UPDATE dispatch_runs SET state = 'ready', detail = NULL, recovery_event = NULL,
+                    limit_scope = NULL, next_probe = NULL, probe_step = 0 WHERE id = ?
+            """, (run_id,))
+            ready = Store._ready_event(db, run_id)
+        if ready:
+            db.execute("INSERT OR IGNORE INTO dispatch_lead_delivery (event_id) VALUES (?)", (ready,))
 
     def record_result(self, run_id: int, text: str) -> None:
         with self.connection() as db:
@@ -2087,6 +2110,11 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         store.seen_lead_event(tasks_dir, task_id, source, event_id)
         return {"ok": True}
     run = store.find(tasks_dir, task_id)
+    if run and run["source_session_id"] == source and run["kind"] == "local":
+        raise DispatchError(
+            "Эту работу чат выполнял сам, без отдельного исполнителя, вернуть её ему нельзя. Доработайте её "
+            f"в этом чате: `py tasks/set_status.py dispatch start {task_id} --local` (python3 на macOS/Linux). "
+            "Папка и правки останутся прежними.")
     if not run or run["source_session_id"] != source or run["kind"] != "development":
         raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
     if not run["session_id"]:
@@ -3253,6 +3281,8 @@ class Worker:
             return
         try:
             turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action))
+        except SessionBusy:
+            self.store.update_lead_action(action, "queued")  # Отправим, когда чат закончит свой ход.
         except Unavailable:
             return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
         except Rejected as exc:

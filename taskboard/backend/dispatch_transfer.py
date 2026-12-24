@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from backend import config, dispatch
+from backend.agents import Rejected, Unavailable
 from backend.statuses import load_pipeline
 from backend.task_parser import parse_task
 
@@ -26,9 +27,12 @@ def _items(db, path):
         groups[key] = dict(key=key, queue=queue["id"], source=queue["source_session_id"],
                            current=queue["current_run"], runs=[])
     for run in db.execute("""
-        SELECT id, task_id, source_session_id, queue_id, state FROM dispatch_runs r
-        WHERE tasks_dir = ? AND kind = 'development' AND source_session_id IS NOT NULL
-          AND state NOT IN ('closed', 'paused') AND source_session_id IS NOT session_id
+        SELECT id, task_id, source_session_id, queue_id, state, kind FROM dispatch_runs r
+        WHERE tasks_dir = ? AND source_session_id IS NOT NULL AND state NOT IN ('closed', 'paused')
+          -- Чат, который вёл задачу сам, передаёт только сданную работу.
+          AND ((kind = 'development' AND source_session_id IS NOT session_id)
+               OR (kind = 'local' AND EXISTS (SELECT 1 FROM dispatch_workspaces w
+                   WHERE w.tasks_dir = r.tasks_dir AND w.task_id = r.task_id AND w.phase = 'delivered')))
           AND id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ?
                      AND kind <> 'discard' AND resolution IS NOT 'queue_invalidated' GROUP BY task_id)
           AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = r.id AND kind IN ('accepted', 'completed'))
@@ -37,7 +41,8 @@ def _items(db, path):
         ORDER BY id
     """, (path, path)):
         card = parse_task(tasks_dir, run["task_id"])
-        if not card or not dispatch.assignment_open(pipeline, card["meta"].get("status", ""), run["state"]):
+        state = "ready" if run["kind"] == "local" else run["state"]
+        if not card or not dispatch.assignment_open(pipeline, card["meta"].get("status", ""), state):
             continue
         key = f"q{run['queue_id']}"
         if key not in groups:
@@ -47,7 +52,30 @@ def _items(db, path):
     return list(groups.values())
 
 
+def _withdraw(db, path, items):
+    """Прежний чат мог получить событие, но ещё не показать его."""
+    for item in items:
+        runs = [run["id"] for run in item["runs"]]
+        events = [dict(row) for row in db.execute(f"""
+            SELECT event.id, event.run_id, ? AS tasks_dir FROM dispatch_events event
+            JOIN dispatch_lead_delivery delivery ON delivery.event_id = event.id
+            WHERE delivery.state = 'verifying' AND (event.run_id IN ({', '.join('?' * len(runs))})
+                                                    OR (event.run_id IS NULL AND event.queue_id = ?))
+        """, (path, *runs, item.get("queue")))]
+        if not events:
+            continue
+        table, key = ("dispatch_queues", item["queue"]) if "queue" in item else ("dispatch_runs", runs[0])
+        lead = db.execute(f"SELECT lead_harness FROM {table} WHERE id = ?", (key,)).fetchone()[0]
+        if lead not in dispatch.ADAPTERS:
+            continue
+        try:
+            dispatch.ADAPTERS[lead]().withdraw(item["source"], events)
+        except (Rejected, Unavailable, OSError):
+            pass  # Прежний чат увидит лишнее уведомление, но управлять уже не сможет.
+
+
 def _apply(db, path, items, target, harness):
+    _withdraw(db, path, items)
     for item in items:
         if "queue" in item:
             db.execute("UPDATE dispatch_queues SET source_session_id = ?, lead_harness = ? WHERE id = ?",
@@ -60,6 +88,8 @@ def _apply(db, path, items, target, harness):
         for run in item["runs"]:
             db.execute("UPDATE dispatch_runs SET source_session_id = ?, lead_harness = ? WHERE id = ?",
                        (target, harness, run["id"]))
+            if db.execute("SELECT kind FROM dispatch_runs WHERE id = ?", (run["id"],)).fetchone()[0] == "local":
+                dispatch.Store._transfer_own_work(db, run["id"])
             db.execute("""
                 UPDATE dispatch_lead_delivery SET state = 'queued'
                 WHERE event_id IN (SELECT id FROM dispatch_events WHERE run_id = ?)

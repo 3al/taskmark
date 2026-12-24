@@ -183,10 +183,6 @@ class ClaudeDispatchTest(unittest.TestCase):
                     self.worker.tick()
                 folder = self.root / run["session_id"] / "messages"
                 self.assertEqual(len(list(folder.glob("*/[0-9]*"))), 1)
-                if text == "ЛИМИТ":
-                    record = dispatch.store.find(self.tasks, "TASK-042")
-                    self.assertIn(time.strftime("%d.%m.%Y", time.localtime(1797986400)), record["detail"])
-                    self.assertIsNone(record["next_probe"])
                 with dispatch.store.connection() as db:
                     db.execute("UPDATE dispatch_runs SET state = 'closed'")
 
@@ -423,6 +419,303 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 403)
         self.script("confirm", "TASK-042", "Проверил")
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+
+    def limit(self, **info):
+        """Пока файл на месте, каждый ход подставного Claude Code упирается в лимит."""
+        (self.fake / "limit").write_text(json.dumps(info), encoding="utf-8")
+
+    def panel(self):
+        return api.api_dispatch_overview()["projects"][0]["runs"][0]
+
+    def at(self, moment):
+        clock = patch.object(dispatch, "time", return_value=moment)
+        clock.start()
+        self.addCleanup(clock.stop)
+        return clock
+
+    def limited(self, reset):
+        self.limit(resetsAt=reset)
+        session = self.launch()
+        self.until(lambda run: run["recovery"])
+        self.task("TASK-042", "development")
+        return session
+
+    def ticks(self):
+        for _ in range(5):
+            self.worker.tick()
+            time.sleep(.05)
+
+    def test_limit_continues_once_in_same_session(self):
+        reset = int(time.time()) + 3600
+        session = self.limited(reset)
+        shown = self.panel()
+        self.assertIn(time.strftime("%d.%m.%Y %H:%M", time.localtime(reset)), shown["detail"])
+        self.assertGreaterEqual(shown["next_probe"], reset)
+        self.ticks()
+        self.assertEqual(len(self.transcript()), 1)
+        # Лимит ещё действует: среда назвала новый срок.
+        self.limit(resetsAt=reset + 3600)
+        clock = self.at(shown["next_probe"])
+        self.until(lambda run: len(self.transcript()) == 2 and run["recovery"])
+        self.ticks()
+        self.assertEqual(len(self.transcript()), 2)
+        later = self.panel()["next_probe"]
+        self.assertGreaterEqual(later, reset + 3600)
+        clock.stop()
+        (self.fake / "limit").unlink()
+        self.restart()
+        self.at(later)
+        self.until(lambda run: len(self.transcript()) == 3 and run["state"] == "idle")
+        self.restart()
+        self.ticks()
+        history = self.transcript()
+        self.assertEqual(len(history), 3)
+        self.assertIn("Лимит Claude Code восстановлен", history[2]["text"])
+        self.assertEqual(self.state()["session_id"], session)
+
+    def test_limit_restored_while_board_was_off(self):
+        reset = int(time.time()) + 3600
+        self.limit(resetsAt=reset)
+        self.launch()
+        for holder in claude_agent._holders:
+            holder.wait(10)
+        self.task("TASK-042", "development")
+        (self.fake / "limit").unlink()
+        self.restart()
+        self.at(reset + 7200)
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+
+    def test_limit_waits_for_the_longest_window(self):
+        reset = int(time.time()) + 3600
+        self.limit(resetsAt=reset, unifiedWindows={
+            "five_hour": {"status": "rejected", "resetsAt": reset},
+            "seven_day": {"status": "rejected", "resetsAt": reset + 9000}})
+        self.launch()
+        self.until(lambda run: run["recovery"])
+        self.assertGreaterEqual(self.panel()["next_probe"], reset + 9000)
+
+    def test_limit_does_not_continue_against_user(self):
+        for name in ("отмена", "пауза", "вопрос"):
+            with self.subTest(name):
+                reset = int(time.time()) + 3600
+                session = self.limited(reset)
+                due = self.panel()["next_probe"]
+                if name == "отмена":
+                    dispatch.store.cancel_limit(self.tasks, "TASK-042", self.state()["run_id"],
+                                                self.state()["recovery"]["id"])
+                elif name == "пауза":
+                    self.task("TASK-042", "development", extra="paused: Ждём решение\n")
+                else:
+                    self.ask(session)
+                (self.fake / "limit").unlink()
+                clock = self.at(due)
+                self.ticks()
+                clock.stop()
+                self.assertEqual(len(self.transcript()), 1)
+                with dispatch.store.connection() as db:
+                    db.execute("UPDATE dispatch_runs SET state = 'closed'")
+                self.task("TASK-042")
+
+    def test_limit_without_reset_waits_for_user(self):
+        for info in ({}, {"resetsAt": int(time.time()) - 60}):
+            with self.subTest(info):
+                self.limit(**info)
+                self.launch()
+                self.until(lambda run: run["recovery"])
+                self.task("TASK-042", "development")
+                self.assertIn("Срок неизвестен", self.panel()["detail"])
+                self.assertIsNone(self.panel()["next_probe"])
+                clock = self.at(time.time() + 9000)
+                self.ticks()
+                clock.stop()
+                self.assertEqual(len(self.transcript()), 1)
+                with dispatch.store.connection() as db:
+                    db.execute("UPDATE dispatch_runs SET state = 'closed'")
+                self.task("TASK-042")
+
+    def test_limit_waits_for_a_chat_that_became_busy(self):
+        reset = int(time.time()) + 3600
+        self.limited(reset)
+        (self.fake / "limit").unlink()
+        self.at(self.panel()["next_probe"])
+        with patch.object(ClaudeExecutor, "send", side_effect=claude_busy):
+            self.worker.tick()
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+
+    def test_queue_goes_in_order_and_stops_on_command(self):
+        chat = self.lead()
+        self.queue_board("TASK-041", "TASK-042")
+        queue = self.script("queue", "start", "РАБОТАЙ", "--mode", "automatic", "--all", "--request-id", "q1")["queue"]
+        end = time.monotonic() + 15
+        view = queue
+        while not (view["current"] and view["current"].get("turn_id")) and time.monotonic() < end:
+            self.worker.tick()
+            view = self.script("queue", "status")["queue"]
+        current = view["current"]
+        run = dispatch.store.find(self.tasks, "TASK-041")
+        self.assertEqual((run["state"], run["id"], self.state()), ("running", current["run_id"], None))
+        (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.script("queue", "stop", "--queue-id", str(queue["id"]), "--run-id", str(current["run_id"]),
+                    "--turn-id", current["turn_id"], "--request-id", "q2")
+        while not (run["detail"] or "").startswith("Ход остановлен") and time.monotonic() < end + 15:
+            self.worker.tick()
+            time.sleep(.05)
+            run = dispatch.store.find(self.tasks, "TASK-041")
+        self.assertIn("Ход остановлен", run["detail"])
+        self.release()
+        self.ticks()
+        self.assertEqual((Path(run["cwd"]) / "message.txt").read_text("utf-8"), "правка\n")
+        history = json.loads((self.fake / f"{run['session_id']}.json").read_text("utf-8"))
+        self.assertEqual(len(history), 1)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.script("queue", "status")["queue"]["state"], "paused")
+        # Продолжение, сдача и следующая задача по порядку.
+        self.task("TASK-041", "development")
+        self.script("resume", "TASK-041", "--request-id", "r1")
+        while dispatch.store.find(self.tasks, "TASK-041")["turn_id"] == run["turn_id"] and time.monotonic() < end + 30:
+            self.worker.tick()
+            time.sleep(.05)
+        self.script("queue", "resume", "--queue-id", str(queue["id"]), "--request-id", "q3")
+        self.ticks()
+        self.assertIsNone(self.state(), "следующая задача ждёт сдачи предыдущей")
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""),
+                                ("delivered", "Доска запущена")):
+            self.request_run(operation, text, run["session_id"], task_id="TASK-041")
+        self.task("TASK-041", "testing")
+        self.queue_board("TASK-042")
+        self.until(lambda run: run["session_id"])
+        self.assertEqual(self.state()["source_session_id"], chat)
+
+    def test_lead_continues_interrupted_queue_task_once(self):
+        self.lead()
+        self.queue_board("TASK-042")
+        self.script("queue", "start", "ОБРЫВ", "--mode", "automatic", "--all", "--request-id", "q1")
+        run = self.until(lambda run: run["recovery"])
+        self.restart()
+        self.task("TASK-042", "development")
+        self.address = type("Address", (), {"session": run["session_id"]})
+        self.home = self.fake
+        for _ in range(2):
+            self.script("resume", "TASK-042", "Доделай", "--event-id", str(run["recovery"]["id"]),
+                        "--request-id", "r1")
+            self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+        self.ticks()
+        history = self.transcript()
+        self.assertEqual(len(history), 2)
+        self.assertIn("Доделай", history[1]["text"])
+        self.assertNotIn("Возьми", history[1]["text"])
+        self.assertEqual({item["cwd"] for item in history}, {run["cwd"]})
+
+    def codex_script(self, *args, source="sender"):
+        return json.loads(self.run_script("dispatch", *args, source=source))
+
+    def take_over(self, call):
+        """Показать состав и принять его после согласия человека."""
+        preview = call("transfer")
+        keys = ",".join(item["key"] for item in preview["items"])
+        self.assertTrue(keys, "передавать нечего")
+        preview = call("transfer", "--items", keys)
+        self.assertTrue(call("transfer", "--items", keys, "--confirm", preview["token"])["transferred"])
+
+    def test_control_moves_between_harnesses_and_back(self):
+        chat = self.lead()
+        self.request_run(text="Возьми", executor_harness="claude")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.ask(session)
+        self.assertEqual(self.script("transfer")["items"][0]["task"], "TASK-042")
+        self.assertEqual(self.state()["source_session_id"], "sender", "просмотр ведущего не меняет")
+        self.take_over(self.script)
+        run = self.state()
+        self.assertEqual((run["source_session_id"], run["lead_harness"], run["session_id"]),
+                         (chat, "claude", session))
+        self.assertEqual(self.codex_script("inbox")["events"], [])
+        with self.assertRaises(HTTPException):
+            self.codex_script("refresh", "TASK-042", "--request-id", "old")
+        self.hook("event", "Stop", prompt_id="p0")
+        self.worker.tick()  # Событие выдано чату, но показать его он не успел.
+        self.assertEqual(self.delivery()[-1][1], "verifying")
+        self.take_over(self.codex_script)
+        run = self.state()
+        self.assertEqual((run["source_session_id"], run["lead_harness"], run["session_id"]),
+                         ("sender", "codex", session))
+        waiter = self.hook("wait", "Stop", background=True)
+        time.sleep(1)
+        self.assertIsNone(waiter.poll(), "прежний ведущий события больше не получает")
+        self.assertEqual([event["kind"] for event in self.codex_script("inbox")["events"]], ["question"])
+        with self.assertRaises(HTTPException):
+            self.script("refresh", "TASK-042", "--request-id", "old")
+
+    def deliver_itself(self, call, session):
+        """Чат берёт задачу себе и сдаёт её на проверку."""
+        cwd = Path(call("start", "TASK-042", "Возьми", "--local")["cwd"])
+        self.worker.tick()
+        self.task("TASK-042", "development")
+        (cwd / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.request_run("result", "Готов парсер", session)
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""),
+                                ("delivered", "Доска запущена")):
+            self.request_run(operation, text, session)
+        self.task("TASK-042", "testing")
+        return cwd
+
+    def test_finished_work_of_unavailable_codex_chat_is_accepted_in_claude_code(self):
+        chat = self.lead()
+        self.codex.threads["sender"] = {"id": "sender", "cwd": str(self.tasks.parent), "status": {"type": "idle"},
+                                        "turns": [{"id": "own", "status": "completed", "items": []}]}
+        cwd = self.deliver_itself(self.codex_script, "sender")
+        self.until(lambda run: run["state"] == "ready")
+        project = api.api_dispatch_overview()["projects"][0]
+        self.assertEqual([item["source"] for item in project["transfer"]["items"]], ["sender"])
+        self.assertEqual(project["runs"][0]["participants"][0]["session_id"], "sender")
+        self.codex.threads.clear()
+        with self.assertRaises(HTTPException):
+            self.script("confirm", "TASK-042", "Проверил")
+        self.take_over(self.script)
+        event, = self.script("inbox")["events"]
+        self.assertEqual(event["kind"], "ready")
+        self.assertIn("Готов парсер", event["text"])
+        with self.assertRaisesRegex(HTTPException, "действующий ведущий"):
+            self.codex_script("confirm", "TASK-042", "Проверил")
+        self.script("confirm", "TASK-042", "Проверил")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+        self.task("TASK-042", "done")
+        self.script("cleanup", "TASK-042")
+        end = time.monotonic() + 15
+        while cwd.exists() and time.monotonic() < end:
+            self.worker.tick()
+        self.assertFalse(cwd.exists())
+        self.assertEqual(dispatch.store.find(self.tasks, "TASK-042")["source_session_id"], chat)
+
+    def test_work_of_chat_broken_right_after_delivery_is_accepted_in_codex(self):
+        chat = self.lead()
+        self.deliver_itself(self.script, chat)
+        self.hook("event", "StopFailure", prompt_id="p0")  # Лимит сразу после сдачи.
+        self.until(lambda run: run["state"] == "failed")
+        self.take_over(self.codex_script)
+        self.assertEqual(self.state()["state"], "ready")
+        self.assertIn("Проверено", self.codex_script("inbox")["events"][0]["text"])
+        with self.assertRaisesRegex(HTTPException, "действующий ведущий"):
+            self.script("confirm", "TASK-042", "Проверил")
+        self.codex_script("confirm", "TASK-042", "Проверил")
+        self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+
+    def test_new_lead_reworks_finished_work_itself(self):
+        chat = self.lead()
+        cwd = self.deliver_itself(self.script, chat)
+        self.hook("event", "Stop", prompt_id="p0", last_assistant_message="Сдал")
+        self.until(lambda run: run["state"] == "ready")
+        self.take_over(self.codex_script)
+        with self.assertRaisesRegex(HTTPException, "dispatch start TASK-042 --local"):
+            self.codex_script("return", "TASK-042", "Исправь отступ", "--request-id", "r1")
+        answer = self.codex_script("start", "TASK-042", "Исправь отступ", "--local")
+        self.assertEqual((answer["route"], Path(answer["cwd"])), ("local", cwd))
+        self.assertEqual((cwd / "message.txt").read_text("utf-8"), "правка\n")
+        self.assertEqual(self.state()["session_id"], "sender")
+
+    def test_unfinished_work_of_chat_is_not_transferred(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми", "--local")
+        self.assertEqual(self.codex_script("transfer")["items"], [])
 
     def deliver(self, session):
         for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""),

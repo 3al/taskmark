@@ -445,7 +445,7 @@ def overview() -> dict:
                 if task_id not in titles:
                     card = parse_task(tasks_dir, task_id)
                     titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
-        available.update(harness="codex", titles=titles, leaders=leaders)
+        available.update(titles=titles, leaders=leaders)
         projects.append({"name": name, "tasks_dir": path, "transfer": available,
                          "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces

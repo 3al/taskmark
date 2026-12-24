@@ -24,6 +24,8 @@ RULES_SUFFIX = (
     "Не правь развёрнутые скрипты, навыки, команды, хуки и управляемые секции. "
     "При проблеме окружения остановись и сообщи ведущему."
 )
+# Часы машины и среды расходятся. Чуть раньше срока лимит отказал бы снова.
+LIMIT_MARGIN = 60
 _TURN_STATES = {"done": "completed", "failed": "failed", "interrupted": "interrupted",
                 # Процесса уже нет, а приём не подтверждён: работа не идёт и не закончена.
                 "unknown": "interrupted", "not_started": "failed"}
@@ -156,6 +158,13 @@ class ClaudeExecutor:
         for path in waiting:
             path.unlink(missing_ok=True)
 
+    def withdraw(self, session: str, events: list[dict]) -> None:
+        """Забрать непоказанные события поручений, которые ведёт уже другой чат."""
+        address = self._address(session)
+        inbox = self.agent.root / address.session / "chat/inbox"
+        for event in events:
+            (inbox / f"{event_id(address.session, event)}.json").unlink(missing_ok=True)
+
     def read(self, session: str, *, turns: bool = True) -> ClaudeSnapshot:
         address = self._address(session)
         folder = self.agent.root / address.session
@@ -261,11 +270,20 @@ class ClaudeExecutor:
             raise Rejected("Этот ход идёт в открытом чате или уже завершился.")
 
     def limit(self, turn: ClaudeTurn, now: float) -> tuple[float | None, str | None, str]:
-        """Срок только показывается: автоматического продолжения пока нет."""
-        return None, None, dispatch_limits.description(turn.resets_at)
+        """Срок следующей попытки, её область и описание исчерпанного лимита.
+
+        Срок мог пройти, пока доска была выключена: тогда попытка нужна сразу.
+        """
+        reset = turn.resets_at
+        return (reset + LIMIT_MARGIN if reset else None, json.dumps(["claude", []]) if reset else None,
+                dispatch_limits.description(reset))
 
     def check_limit(self, scope: str, now: float) -> tuple[bool, float | None, str | None]:
-        return False, None, None
+        """Остаток лимита без хода не узнать. Проверкой служит само продолжение.
+
+        Если лимит ещё действует, новый ход вернёт новый срок.
+        """
+        return True, None, scope
 
     def idle_server(self, session: str, cwd: Path) -> int | None:
         return None  # Между ходами процессов нет, папку никто не держит.

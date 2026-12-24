@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api } from '../api'
+import CopyButton from './CopyButton'
 import QueueComposition from './QueueComposition'
 
 export function shortId(id) {
@@ -48,11 +49,17 @@ function Chat({ label, name, id }) {
   </div>
 }
 
-function TargetHint({ harness }) {
-  if (harness === 'codex') return <p id="transfer-hint">
-    В новом чате Codex попросите «Покажи значение <code>CODEX_THREAD_ID</code> этой сессии».
-  </p>
-  return <p id="transfer-hint">Укажите ID чата, открытого в папке проекта.</p>
+// Незнакомый чат Claude Code по одному ID не проверить, поэтому управление он принимает сам
+function TakeOver({ items }) {
+  if (!items.length) return <p>Отметьте поручения и проходы, чтобы получить фразу для нового чата.</p>
+  const phrase = 'Прими управление: ' + items.map(item => item.queue ? 'проход №' + item.queue : item.task).join(', ')
+  return <>
+    <p>Откройте новый чат Claude Code в папке проекта и вставьте фразу. Он покажет состав и дождётся вашего согласия.</p>
+    <p className="transfer-phrase">
+      <code>{phrase}</code>
+      <CopyButton key={phrase} text={phrase} label="Скопировать фразу" title="Скопировать фразу для нового чата" />
+    </p>
+  </>
 }
 
 function taskLabel(task, titles) {
@@ -92,6 +99,7 @@ export default function LeadTransfer({ group, onClose }) {
   const body = useRef(null)
   const [index, setIndex] = useState(0)
   const [target, setTarget] = useState('')
+  const [harness, setHarness] = useState('codex')
   const [keys, setKeys] = useState([])
   const [preview, setPreview] = useState(null)
   const list = useRef(null)
@@ -101,7 +109,7 @@ export default function LeadTransfer({ group, onClose }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const project = group.projects[index]
-  const { titles, harness } = project.transfer
+  const { titles } = project.transfer
   const items = project.transfer.items.filter(item => item.source === group.id)
 
   function matchesSelection(item) {
@@ -200,6 +208,13 @@ export default function LeadTransfer({ group, onClose }) {
       </div>
       {preview ? <Chat label="Новый ведущий" name={preview.target_name} id={preview.target} />
         : <fieldset disabled={busy}>
+          <label htmlFor="transfer-harness">Где открыт новый чат</label>
+          <select id="transfer-harness" value={harness}
+                  onChange={e => { setHarness(e.target.value); clearErrors() }}>
+            <option value="codex">Codex</option>
+            <option value="claude">Claude Code</option>
+          </select>
+          {harness === 'claude' ? <TakeOver items={items.filter(item => keys.includes(item.key))} /> : <>
           <label htmlFor="transfer-target">ID нового чата</label>
           <input id="transfer-target" type="text" aria-invalid={!!targetError}
                  aria-describedby={targetError ? 'transfer-target-error' : 'transfer-hint'} value={target}
@@ -207,8 +222,11 @@ export default function LeadTransfer({ group, onClose }) {
           <div className="transfer-feedback">
             {targetError
               ? <p id="transfer-target-error" role="alert">{targetError}</p>
-              : <TargetHint harness={harness} />}
+              : <p id="transfer-hint">
+                В новом чате Codex попросите «Покажи значение <code>CODEX_THREAD_ID</code> этой сессии».
+              </p>}
           </div>
+          </>}
         </fieldset>}
       <div className="transfer-list" ref={list}>
         {preview ? <>
@@ -234,15 +252,16 @@ export default function LeadTransfer({ group, onClose }) {
             document.getElementById('transfer-target').focus()
           }}>Исправьте ID нового чата</a>}
           <span className="transfer-reminder">
-            {preview ? 'Проверьте выбор перед сменой ведущего' : 'Смена ведущего потребует подтверждения'}
+            {preview ? 'Проверьте выбор перед сменой ведущего'
+              : harness === 'claude' ? 'Передачу подтвердите в новом чате' : 'Смена ведущего потребует подтверждения'}
           </span>
         </p>}
       <button type="button" disabled={busy} onClick={() => { clearErrors(); if (preview) setPreview(null); else onClose(false) }}>
-        {preview ? 'Назад' : 'Отмена'}
+        {preview ? 'Назад' : harness === 'claude' ? 'Закрыть' : 'Отмена'}
       </button>
-      <button type="button" disabled={busy || !target.trim() || !keys.length} onClick={submit}>
+      {harness === 'codex' && <button type="button" disabled={busy || !target.trim() || !keys.length} onClick={submit}>
         {preview ? 'Сменить ведущего' : 'Предпросмотр'}
-      </button>
+      </button>}
     </footer>
   </dialog>
 }

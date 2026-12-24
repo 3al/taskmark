@@ -65,9 +65,10 @@ def main():
         emit(type="system", subtype="permission_denied", tool_name="Bash",
              message="Permission to use Bash has been denied.")
         denied = [{"tool_name": "Bash", "tool_input": {}}]
-    if "ЛИМИТ" in text:
+    if "ЛИМИТ" in text or (home / "limit").exists():
         emit(type="rate_limit_event", rate_limit_info={
-            "status": "rejected", "resetsAt": 1797986400, "rateLimitType": "five_hour"})
+            "status": "rejected", "rateLimitType": "five_hour", **json.loads(
+                (home / "limit").read_text("utf-8") if (home / "limit").exists() else '{"resetsAt": 4102444800}')})
         error, answer = True, "You've hit your limit"
     else:
         emit(type="assistant", message={"role": "assistant", "model": "claude-test",
