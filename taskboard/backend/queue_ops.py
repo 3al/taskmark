@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from backend.board_parser import retail_entry
-from backend.notes import append_note, append_transition
+from backend.notes import BOARD_AUTHOR, append_note, append_transition
 from backend.requirements import requirement_names, reset_confirmations
 from backend.stall import clear_stall, is_terminal, note_dependency_status_change
 from backend.statuses import Pipeline, load_pipeline
@@ -194,6 +194,7 @@ def move_task(
     group: str | None = None,
     touch_status: bool = True,
     reason: str | None = None,
+    author: str = BOARD_AUTHOR,
 ) -> dict:
     """
     Переместить задачу в другой раздел доски (и обновить frontmatter).
@@ -208,6 +209,7 @@ def move_task(
     touch_status — править ли status: во frontmatter под новый раздел.
                DnD и скрипты правят оба конца связки, а починка доски
                (board_repair) переносит строку ПОД файл — его не трогает.
+    author — подпись строки перевода в комментариях.
     """
     board_path = tasks_dir / cfg.get("board_file", "board.md")
     pipeline = load_pipeline(cfg)
@@ -321,7 +323,7 @@ def move_task(
         # его заново на каждую запись незачем
         if was_path is not None:
             append_transition(was_path, pipeline.label_of(was_status),
-                              pipeline.label_of(status))
+                              pipeline.label_of(status), author)
         if reason and pipeline.is_offramp(status) and was_path is not None:
             set_meta_fields(was_path, {"cancel_reason": reason})
         # Задача доехала до конца маршрута — «ждёт» про неё больше не правда.

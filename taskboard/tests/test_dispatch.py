@@ -4386,7 +4386,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.worker.tick()
             self.assertEqual(self.state()["state"], "ready")
             self.command("return", "TASK-042", "Замечание", "--request-id", "return-unloaded")
-            self.assertEqual(self.state()["state"], "reconcile")
+            self.assertEqual(self.state()["state"], "returning")
         else:
             target = self.open_reply_target(session)
             self.send_reply(target)

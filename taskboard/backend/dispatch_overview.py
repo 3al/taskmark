@@ -108,6 +108,8 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         runs = [dict(row) for row in db.execute(_CURRENT_RUNS)]
         for run in runs:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
+            returned = dispatch.Store._last_return(db, run["id"])
+            run["return_state"] = returned and returned["state"]
         _load_history(db, runs, dialogue=True)
         workspaces = [dict(row) for row in db.execute(f"""
             SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
@@ -162,7 +164,8 @@ def _composition(tasks_dir, pipeline, current, tasks):
         elif run and run["state"] not in {"closed", "paused"} and task and dispatch.assignment_open(pipeline, status, run["state"]):
             state = "open"
             detail = {"ready": "На проверке", "failed": "Ошибка запуска", "queued": "Запуск в очереди",
-                      "starting": "Запускается", "idle": "Остановлена", "suspended": "Приостановлена"}.get(run["state"], "В работе")
+                      "starting": "Запускается", "idle": "Остановлена", "suspended": "Приостановлена",
+                      "returning": "Ожидает доработки"}.get(run["state"], "В работе")
             if run["question_id"]:
                 detail = "Ждёт ответа"
         elif not entry and (not task or status != pipeline.action("pick")):
@@ -260,6 +263,8 @@ def _state(run: dict) -> str:
         return "limit"
     if reason in {"approval", "input"}:
         return "input"
+    if run["state"] == "ready" and run["return_state"] == "failed":
+        return "return_failed"
     return run["state"]
 
 
@@ -284,7 +289,7 @@ def _event_view(event, run):
         role = {"executor": "executor", "service": "service", "refresh": "service"}.get(origin, "unknown")
     elif kind in {"executor_note", "question", "summary", "result", "checked"}:
         role = "executor"
-    elif kind in {"lead_note", "returned", "recovery_question"}:
+    elif kind in {"lead_note", "returned", "recovery_question", "return_queued", "return_added", "return_withdrawn"}:
         role = "lead"
     elif kind in _CHANNELS:
         role = "user"
@@ -350,8 +355,11 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
 
     reports = set()
     result = checks = None
+    started = max((event["id"] for event in run["events"] if event["kind"] == "returned"), default=0)
     for event in _history_entries(run):
         kind = event["kind"]
+        if kind in {"return_queued", "return_added"} and event["id"] < started:
+            continue  # Начатая доработка показывает те же замечания целиком.
         when = event["occurred_at"]
         if kind == "launch":
             stages[0]["occurred_at"] = when

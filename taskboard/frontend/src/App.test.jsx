@@ -259,6 +259,24 @@ test('ожидание лимита можно отменить в поруче�
   expect(sent).toEqual({ run_id: 7, event_id: 33 })
 })
 
+test('панель показывает ожидание доработки и причину неудавшегося возврата', async () => {
+  const { dashboard } = mockDispatcher()
+  const [first, second] = dashboard.projects[0].runs
+  Object.assign(first, { state: 'returning', display_state: 'returning', question: null,
+    detail: 'Доработка начнётся после TASK-009.',
+    events: [{ id: 5, stage: 'review-1', kind: 'return_withdrawn', role: 'lead', source: 'Ведущий',
+      text: 'Возврат отозван до начала доработки.' }] })
+  first.stages = first.stages.slice(0, 3)
+  Object.assign(second, { state: 'ready', display_state: 'return_failed', detail: 'Codex недоступен.' })
+  const panel = await openDispatcher()
+  expect(panel.getAllByText('Ожидает доработки').length).toBeGreaterThan(0)
+  expect(panel.getByText('Доработка начнётся после TASK-009.')).toBeTruthy()
+  expect(panel.getByText('Возврат отозван до начала доработки.')).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
+  expect(panel.getAllByText('Доработка не началась').length).toBeGreaterThan(0)
+  expect(panel.getByText('Codex недоступен.')).toBeTruthy()
+})
+
 async function openDispatcher() {
   await act(async () => { render(<App />) })
   fireEvent.click(screen.getByRole('button', { name: 'Диспетчер' }))

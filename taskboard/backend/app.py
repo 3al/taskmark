@@ -1160,7 +1160,7 @@ class DispatchIn(DispatchCaller):
     session_id: str = Field(default="", max_length=128)
     operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
                        "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
-                       "cleanup_report", "inbox", "seen", "refresh", "resume", "return",
+                       "cleanup_report", "inbox", "seen", "refresh", "resume", "return", "withdraw",
                        "summary", "result", "blocked"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
@@ -1172,6 +1172,8 @@ class DispatchIn(DispatchCaller):
     reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
     executor_harness: Literal["", "codex", "claude", "opencode"] = ""
+    new_executor: bool = False
+    no_other_chat: bool = False
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
@@ -1422,6 +1424,13 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return result
         if body.operation == "status":
             return dispatch.status(tasks_dir, task_id)
+        if operation in {"return", "withdraw"}:
+            result = dispatch.return_command(tasks_dir, task_id, body.session_id, operation, body.text,
+                                             body.request_id, harness=body.harness,
+                                             executor_harness=body.executor_harness,
+                                             new_executor=body.new_executor, no_other_chat=body.no_other_chat)
+            watcher.send("changed")
+            return result
         if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:
             result = dispatch.lead_command(tasks_dir, task_id, body.session_id, operation,
                                            body.text, body.request_id, body.event_id)

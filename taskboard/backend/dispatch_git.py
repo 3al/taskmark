@@ -92,6 +92,13 @@ def check_repository(tasks_dir: Path) -> None:
         raise WorkspaceError("Исключите общую папку задач из отслеживания Git в проекте.")
 
 
+def uncommitted(tasks_dir: Path) -> list[str]:
+    """Правки и новые файлы основной папки, которых не будет в копии от закоммиченной ветки."""
+    status = git(tasks_dir.parent, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal").stdout
+    own = (tasks_dir.name + "/", WORKTREES + "/")
+    return [entry[3:] for entry in status.split("\0") if entry and not entry[3:].startswith(own)]
+
+
 def check_branch(tasks_dir: Path, branch: str) -> tuple[str, str]:
     root = tasks_dir.parent
     ref = "refs/heads/" + branch

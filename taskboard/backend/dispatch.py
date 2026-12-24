@@ -23,9 +23,10 @@ from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
 from backend.chat_open import chat_command, run_commands
-from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, append_note
+from backend.notes import LEGACY_NOTES_SECTION, NOTES_SECTION, SCRIPT_SOURCE, append_note
 from backend.proc import no_window_flags
 from backend.requirements import confirm_requirements
+from backend.queue_ops import move_task
 from backend.stall import stall_details, stall_of
 from backend.statuses import Pipeline, is_terminal, load_pipeline
 from backend.task_parser import find_task_file, parse_task, replace_section, section_body
@@ -39,11 +40,13 @@ FINISHED_STATES = ("ready", "failed", "paused", "closed")
 FINISHED = f"state IN {FINISHED_STATES}"
 # Пауза карточки. Поручение остаётся тем же: сессия, папка и вопрос сохраняются.
 SUSPENDED = "suspended"
-# Приостановленное человеком или лимитом проект не занимает.
+# Возврат принят и ждёт исполнителя. Замечания лежат в запросе ведущего.
+RETURNING = "returning"
+# Приостановленное человеком или лимитом и ждущее доработки проект не занимает.
 # Пустой recovery_event проверяем явно: NULL IN (...) даёт NULL, и условие с NOT перестаёт быть истинным.
 WAITS_LIMIT = ("(state = 'idle' AND recovery_event IS NOT NULL AND recovery_event IN "
                "(SELECT id FROM dispatch_events WHERE kind = 'recovery_limit'))")
-OCCUPIES = f"(NOT ({FINISHED}) AND state <> '{SUSPENDED}' AND NOT {WAITS_LIMIT})"
+OCCUPIES = f"(NOT ({FINISHED}) AND state NOT IN ('{SUSPENDED}', '{RETURNING}') AND NOT {WAITS_LIMIT})"
 # Сообщение о долгом ходе верно, пока ход не сдвинулся и не ждёт ответа.
 CURRENT_ACTIVITY = ("(event.id IS run.activity_event AND run.state IN ('running', 'reconcile') "
                     "AND run.question_id IS NULL)")
@@ -52,9 +55,9 @@ CHANGE_SIGNAL = b"changed\n"
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply",
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
-                "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
+                "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
                 "queue_issue_paused", "queue_issue_resumed")
-LEAD_ACTIONS = {"refresh", "resume", "return", "recover", "recover-question"}
+LEAD_ACTIONS = {"refresh", "resume", "return", "withdraw", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
 RECOVERY = {
     "approval": ("{agent} ждёт решения по разрешению.", "Откройте сессию исполнителя и ответьте на запрос разрешения в {agent}."),
@@ -210,6 +213,12 @@ class Store:
                     state TEXT NOT NULL DEFAULT 'queued', detail TEXT, prior_state TEXT NOT NULL,
                     turn_id TEXT,
                     UNIQUE(run_id, kind, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS dispatch_returns (
+                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id), request_id TEXT NOT NULL,
+                    action_id TEXT NOT NULL REFERENCES dispatch_lead_actions(id), text TEXT NOT NULL,
+                    stage TEXT NOT NULL, executor TEXT,
+                    PRIMARY KEY (run_id, request_id)
                 );
                 CREATE TABLE IF NOT EXISTS dispatch_queues (
                     id INTEGER PRIMARY KEY,
@@ -841,7 +850,7 @@ class Store:
             return {row["task_id"]: (row["state"], bool(row["has_question"]), bool(row["has_recovery"]))
                     for row in db.execute(f"""
                 SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
-                       recovery_event IS NOT NULL AND state <> '{SUSPENDED}' AND NOT ({FINISHED}) AS has_recovery
+                       recovery_event IS NOT NULL AND state NOT IN ('{SUSPENDED}', '{RETURNING}') AND NOT ({FINISHED}) AS has_recovery
                 FROM dispatch_runs
                 WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
                   AND (state IN ('ready', 'running') OR
@@ -1434,7 +1443,7 @@ class Store:
 
     @staticmethod
     def _recovery_view(db, run) -> dict | None:
-        if not run["recovery_event"] or run["state"] in {*FINISHED_STATES, SUSPENDED}:
+        if not run["recovery_event"] or run["state"] in {*FINISHED_STATES, SUSPENDED, RETURNING}:
             return None
         event = db.execute("""
             SELECT event.id, event.kind, event.text, delivery.state AS delivery
@@ -1871,13 +1880,9 @@ class Store:
                 ORDER BY rowid DESC LIMIT 1
             """, (run["id"],)).fetchone()
             if pending:
-                if pending["kind"] == kind and (kind != "return" or pending["text"] == text):
+                if pending["kind"] == kind:
                     return dict(pending)
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
-            if kind == "return" and (run["state"] != "ready" or stage != _review_status(pipeline)):
-                raise DispatchError("Замечания можно передать после сдачи задачи на проверку.")
-            if kind == "return":
-                self._end_consultation(db, run["id"])
             if kind in {"resume", "recover"} and (run["state"] in {"ready", "closed", "paused"}
                                      or stage not in {pipeline.action("start"), pipeline.action("pick")}):
                 raise DispatchError("Возобновить можно прерванное или действующее поручение на рабочем этапе.")
@@ -1894,6 +1899,180 @@ class Store:
             return dict(db.execute(f"SELECT {fields} FROM dispatch_lead_actions WHERE id = ?",
                                    (action_id,)).fetchone())
 
+    _RETURN_FIELDS = "id, kind, text, state, detail, turn_id"
+
+    def saved_return(self, run_id: int, request_id: str, text: str) -> dict | None:
+        """Возврат, в который этот запрос уже вошёл."""
+        with self.connection() as db:
+            row = db.execute("SELECT action_id, text FROM dispatch_returns WHERE run_id = ? AND request_id = ?",
+                             (run_id, request_id)).fetchone()
+            if row is None:
+                return None
+            if text and row["text"] != text:
+                raise DispatchError("Этот идентификатор уже использован для другого запроса.")
+            return dict(db.execute(f"SELECT {self._RETURN_FIELDS} FROM dispatch_lead_actions WHERE id = ?",
+                                   (row["action_id"],)).fetchone())
+
+    @staticmethod
+    def _last_return(db, run_id: int):
+        return db.execute("""
+            SELECT * FROM dispatch_lead_actions WHERE run_id = ? AND kind = 'return' ORDER BY rowid DESC LIMIT 1
+        """, (run_id,)).fetchone()
+
+    def last_return(self, run_id: int) -> dict | None:
+        with self.connection() as db:
+            row = self._last_return(db, run_id)
+            return dict(row) if row else None
+
+    @staticmethod
+    def _add_return(db, run_id: int, request_id: str, text: str, stage: str, prior_state: str,
+                    executor: str | None = None) -> str:
+        """Поставить возврат в ожидание. Порядок возвратов задаёт порядок этих записей."""
+        action_id = uuid4().hex
+        db.execute("""
+            INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state)
+            VALUES (?, ?, 'return', ?, ?, ?)
+        """, (action_id, run_id, request_id, text, prior_state))
+        db.execute("INSERT INTO dispatch_returns VALUES (?, ?, ?, ?, ?, ?)",
+                   (run_id, request_id, action_id, text, stage, executor))
+        db.execute(f"UPDATE dispatch_runs SET state = '{RETURNING}', detail = NULL WHERE id = ?", (run_id,))
+        Store._fact(db, run_id, "return_queued", f"Возврат ждёт исполнителя.\n{text}", action_id)
+        return action_id
+
+    def queue_return(self, run: dict, text: str, request_id: str, stage: str, pipeline: Pipeline,
+                     executor: str | None = None) -> dict:
+        """Принять замечания к сданной работе или дополнить возврат, который ещё ждёт."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+            """, (run["tasks_dir"], run["task_id"])).fetchone()
+            if latest["id"] != run["id"] or latest["source_session_id"] != run["source_session_id"]:
+                raise DispatchError("Поручение изменилось. Сверьте его состояние.")
+            last = self._last_return(db, run["id"])
+            failed = last and last["state"] == "failed" and latest["state"] == "ready"
+            if executor and not failed:
+                raise DispatchError("Нового исполнителя назначают, когда исходная сессия не открывается "
+                                    "и возврат не удался.")
+            if last and last["state"] == "queued" and latest["state"] in {RETURNING, "queued", "reconcile"}:
+                if not text:
+                    raise DispatchError("Укажите текст замечаний.", 400)
+                action_id = last["id"]
+                db.execute("UPDATE dispatch_lead_actions SET text = text || char(10, 10) || ? WHERE id = ?",
+                           (text, action_id))
+                db.execute("INSERT INTO dispatch_returns VALUES (?, ?, ?, ?, ?, NULL)",
+                           (run["id"], request_id, action_id, text, stage))
+                self._fact(db, run["id"], "return_added", f"Замечания к возврату дополнены.\n{text}",
+                           f"{action_id}:{request_id}")
+            else:
+                if latest["state"] != "ready" or stage != _review_status(pipeline):
+                    raise DispatchError("Замечания можно передать после сдачи задачи на проверку.")
+                if failed and last["text"] not in text:
+                    # Замечания неудавшегося возврата исполнитель ещё не видел.
+                    text = f"{last['text']}\n\n{text}".strip()
+                if not text:
+                    raise DispatchError("Укажите текст замечаний.", 400)
+                self._end_consultation(db, run["id"])
+                action_id = self._add_return(db, run["id"], request_id, text, stage, "ready", executor)
+            return dict(db.execute(f"SELECT {self._RETURN_FIELDS} FROM dispatch_lead_actions WHERE id = ?",
+                                   (action_id,)).fetchone())
+
+    def enqueue_returned(self, tasks_dir: Path, task_id: str, source: str, text: str, request_id: str, stage: str,
+                         move: Callable[[], None], *, lead_harness: str, harness: str = "") -> dict:
+        """Поручение с замечаниями для задачи, у которой не было исполнителя."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(f"SELECT 1 FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND NOT ({FINISHED})",
+                          (str(tasks_dir), task_id)).fetchone():
+                raise DispatchError("Поручение изменилось. Сверьте его состояние.")
+            # Папку создаст запуск: до него ветка проекта может уйти вперёд.
+            work = self._workspace(db, tasks_dir, task_id) or self._reserve_workspace(db, tasks_dir, task_id)
+            run = self._enqueue(db, tasks_dir, task_id, source, "Доработай задачу по замечаниям.", "", "", work,
+                                lead_harness=lead_harness, harness=harness)
+            action_id = self._add_return(db, run["id"], request_id, text, stage, "closed")
+            move()  # Отказ доски отменяет и поручение.
+            return dict(db.execute(f"SELECT {self._RETURN_FIELDS} FROM dispatch_lead_actions WHERE id = ?",
+                                   (action_id,)).fetchone())
+
+    def withdraw_return(self, run: dict, move: Callable[[str], None]) -> dict:
+        """Отозвать возврат, который исполнитель ещё не получил."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            action = self._last_return(db, run["id"])
+            if not action:
+                raise DispatchError("Возврата, который можно отозвать, нет.")
+            if action["state"] not in {"queued", "withdrawn"}:
+                raise DispatchError("Возврат не удался, отзывать нечего." if action["state"] == "failed"
+                                    else "Доработка уже началась, отозвать возврат нельзя.")
+            if action["state"] == "queued":
+                db.execute("UPDATE dispatch_lead_actions SET state = 'withdrawn' WHERE id = ?", (action["id"],))
+                db.execute("UPDATE dispatch_runs SET state = ?, detail = NULL, next_probe = NULL WHERE id = ?",
+                           (action["prior_state"], run["id"]))
+                self._fact(db, run["id"], "return_withdrawn", "Возврат отозван до начала доработки.", action["id"])
+                if not run["session_id"]:
+                    if not db.execute("SELECT 1 FROM dispatch_runs WHERE cwd = ? AND id <> ?",
+                                      (run["cwd"], run["id"])).fetchone():
+                        # Папку этого возврата ещё не создавали, приёмке она не нужна.
+                        db.execute("DELETE FROM dispatch_workspaces WHERE cwd = ?", (run["cwd"],))
+                    move(db.execute("SELECT stage FROM dispatch_returns WHERE action_id = ? ORDER BY rowid LIMIT 1",
+                                    (action["id"],)).fetchone()["stage"])
+            return dict(db.execute(f"SELECT {self._RETURN_FIELDS} FROM dispatch_lead_actions WHERE id = ?",
+                                   (action["id"],)).fetchone())
+
+    def waiting_returns(self, tasks_dir: Path | None = None) -> list[dict]:
+        """Возвраты, которые ждут исполнителя, в порядке поступления."""
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(f"""
+                SELECT run.* FROM dispatch_runs run JOIN dispatch_lead_actions action ON action.run_id = run.id
+                WHERE run.state = '{RETURNING}' AND action.kind = 'return' AND action.state = 'queued'
+                  AND (? IS NULL OR run.tasks_dir = ?) ORDER BY action.rowid
+            """, (tasks_dir and str(tasks_dir), tasks_dir and str(tasks_dir)))]
+
+    def start_return(self, run: dict) -> str | None:
+        """Занять проект для доработки. Возвращает номер задачи, которая его занимает."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if other := self._occupied_by(db, run):
+                return other
+            action = self._last_return(db, run["id"])
+            if not action or action["state"] != "queued":
+                return None  # Возврат только что отозвали.
+            executor = db.execute("SELECT executor FROM dispatch_returns WHERE action_id = ? AND executor IS NOT NULL",
+                                  (action["id"],)).fetchone()
+            if run["session_id"] and not executor:
+                db.execute(f"""
+                    UPDATE dispatch_runs SET state = 'reconcile', detail = NULL, recovery_event = NULL
+                    WHERE id = ? AND state = '{RETURNING}'
+                """, (run["id"],))
+                return None
+            # Нового исполнителя вызывают первым ходом, замечания он получает в самом поручении.
+            db.execute("UPDATE dispatch_lead_actions SET state = 'completed' WHERE id = ?", (action["id"],))
+            request = (
+                f"Доработай {run['task_id']} по замечаниям пользователя. Работу уже сдавали на проверку, её коммиты "
+                "записаны в карточке. Применяй скилл fix-task: возврат согласован, даже если карточка уже в рабочем "
+                f"статусе. Замечания пользователя:\n{action['text']}")
+            if executor:
+                db.execute("UPDATE dispatch_runs SET state = 'ready', detail = NULL WHERE id = ?", (run["id"],))
+                new = self._enqueue(db, Path(run["tasks_dir"]), run["task_id"], run["source_session_id"], request,
+                                    run["context"], run["constraints"], run, lead_harness=run["lead_harness"],
+                                    harness=executor["executor"])
+                # По записи видно, что поручение начато возвратом, а замечания остаются в его событиях.
+                self._fact(db, new["id"], "returned", action["text"], action["id"])
+            else:
+                db.execute("UPDATE dispatch_runs SET state = 'queued', detail = NULL, request = ? WHERE id = ?",
+                           (request, run["id"]))
+                self._fact(db, run["id"], "returned", action["text"], action["id"])
+            return None
+
+    def started_by_return(self, run_id: int) -> str:
+        """Замечания, с которых началось поручение. Пусто, если его выдали обычным порядком."""
+        with self.connection() as db:
+            row = db.execute("SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'returned' ORDER BY id LIMIT 1",
+                             (run_id,)).fetchone()
+            return row["text"] if row else ""
+
     def active_lead_action(self, run_id: int) -> dict | None:
         with self.connection() as db:
             row = db.execute("""
@@ -1907,8 +2086,8 @@ class Store:
         with self.connection() as db:
             item = db.execute("""
                 UPDATE dispatch_lead_actions SET state = ?, turn_id = ?, detail = ?
-                WHERE id = ? AND state = ?
-            """, (state, turn_id, detail, action["id"], action["state"]))
+                WHERE id = ? AND state = ? AND (? IS NULL OR text = ?)
+            """, (state, turn_id, detail, action["id"], action["state"], action.get("text"), action.get("text")))
             if item.rowcount and state == "failed":
                 if action["prior_state"] in FINISHED_STATES:
                     db.execute("UPDATE dispatch_runs SET state = ?, detail = ? WHERE id = ?",
@@ -2165,6 +2344,139 @@ def lead_payload(event: dict) -> dict:
     return payload
 
 
+def _return_hold(tasks_dir: Path, task: dict, pipeline: Pipeline) -> str | None:
+    """Чего, кроме свободного исполнителя, ждёт возврат."""
+    if paused := stall_of(task["meta"])["paused"]:
+        return f"Доработка начнётся после паузы: {paused}"
+    stalled = stall_details(tasks_dir, task["meta"], pipeline)
+    if stalled["stalled"] and not stalled["stale"]:
+        return f"Доработка ждёт {', '.join(stalled['blocked_by'])}."
+    if task["meta"].get("status") not in {pipeline.action("start"), pipeline.action("pick"), _review_status(pipeline)}:
+        return "Доработка начнётся, когда карточка вернётся на проверку или в работу."
+    return None
+
+
+def _check_waiting_returns(tasks_dir: Path, task_id: str) -> None:
+    """Согласованные возвраты идут раньше новых поручений."""
+    pipeline = None
+    for run in store.waiting_returns(tasks_dir):
+        pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
+        task = parse_task(tasks_dir, run["task_id"])
+        if run["task_id"] != task_id and task and not _return_hold(tasks_dir, task, pipeline):
+            raise DispatchError(f"Сначала исполнитель доработает {run['task_id']}: этот возврат уже ждёт. "
+                                "Повторите поручение после него.")
+
+
+def _move_card(tasks_dir: Path, task_id: str, status: str) -> None:
+    cfg = config.load_project_config(tasks_dir)
+    try:
+        result = move_task(tasks_dir, cfg, task_id, load_pipeline(cfg).section_of(status), 0,
+                           author=f"{SCRIPT_SOURCE} (диспетчер)")
+    except (OSError, UnicodeError) as exc:
+        raise DispatchError(f"Не удалось перенести карточку. {exc}") from exc
+    if not result["ok"]:
+        raise DispatchError(f"Не удалось перенести карточку. {result['error']}")
+
+
+def _return_unassigned(tasks_dir: Path, task_id: str, source: str, text: str, request_id: str, *,
+                       run: dict | None, harness: str, executor_harness: str, no_other_chat: bool) -> dict:
+    """Вернуть исполнителю задачу, которую делали без поручения."""
+    if not enabled(tasks_dir):
+        raise DispatchError("Автономный режим выключен. Доработайте задачу в этом чате скиллом fix-task.")
+    if harness not in LEAD_HARNESSES or not ADAPTERS[harness].trusted(tasks_dir.parent):
+        raise DispatchError("Для поручения откройте Codex или Claude Code в доверенной папке проекта.")
+    unseen = store.started_by_return(run["id"]) if run and run["state"] == "failed" else ""
+    if unseen and unseen not in text:
+        # Запуск не удался, и прежних замечаний исполнитель ещё не видел.
+        text = f"{unseen}\n\n{text}".strip()
+    if not text:
+        raise DispatchError("Укажите текст замечаний.", 400)
+    task = parse_task(tasks_dir, task_id)
+    if not task or stall_of(task["meta"])["paused"]:
+        raise DispatchError("Карточка отсутствует или задача на паузе.")
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    stage, start = task["meta"].get("status", ""), pipeline.action("start")
+    if stage not in {start, _review_status(pipeline)}:
+        raise DispatchError("Вернуть исполнителю можно задачу на проверке или в рабочем статусе.")
+    try:
+        # У прежнего запуска своя копия, и правки основной папки ей не нужны.
+        dirty = [] if store.workspace(tasks_dir, task_id) else dispatch_git.uncommitted(tasks_dir)
+        if dirty:
+            names = ", ".join(dirty[:3]) + (f" и ещё {len(dirty) - 3}" if len(dirty) > 3 else "")
+            raise DispatchError(f"В основной папке есть незакоммиченные правки: {names}. Исполнитель работает в копии "
+                                "от закоммиченной ветки и не увидит их. Закоммитьте правки и повторите возврат.")
+        if stage == start and not no_other_chat and not (run and run["state"] == "failed"):
+            raise DispatchError(
+                f"{task_id} уже в рабочем статусе, а исполнителя у неё нет. Спросите человека, не работает ли над ней "
+                "другой чат. Если нет, повторите команду с ключом --no-other-chat.")
+        attach_lead(harness, source, tasks_dir)
+        return store.enqueue_returned(
+            tasks_dir, task_id, source, text, request_id, stage,
+            lambda: stage == start or _move_card(tasks_dir, task_id, start),
+            lead_harness=harness, harness=executor_harness)
+    except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
+        raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
+
+
+def return_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str, request_id: str, *,
+                   harness: str = DEFAULT_HARNESS, executor_harness: str = "", new_executor: bool = False,
+                   no_other_chat: bool = False) -> dict:
+    """Вернуть задачу на доработку, дополнить возврат или отозвать его до начала."""
+    text, request_id = text.strip(), request_id.strip()
+    if not source:
+        raise DispatchError("Откройте ведущий чат в папке проекта.", 403)
+    if not request_id:
+        raise DispatchError("Укажите идентификатор запроса.", 400)
+    if executor_harness and executor_harness not in ADAPTERS:
+        raise DispatchError(f"Исполнитель {HARNESS_NAMES[executor_harness]} пока недоступен.", 403)
+    with _delivery_lock:
+        run = store.find(tasks_dir, task_id)
+        # Поручение, которое так и не дошло до сессии, прежним исполнителем не считается.
+        unassigned = not run or (run["kind"] == "development" and not run["session_id"]
+                                 and run["state"] in FINISHED_STATES)
+        own = run and run["source_session_id"] == source and run["kind"] == "development"
+        if operation == "withdraw":
+            if not own:
+                raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
+            stage = (parse_task(tasks_dir, task_id) or {"meta": {}})["meta"].get("status")
+            action = store.withdraw_return(
+                run, lambda prior: stage == prior or _move_card(tasks_dir, task_id, prior))
+        elif own and (saved := store.saved_return(run["id"], request_id, text)):
+            action = saved
+        elif unassigned:
+            action = _return_unassigned(tasks_dir, task_id, source, text, request_id, run=run, harness=harness,
+                                        executor_harness=executor_harness, no_other_chat=no_other_chat)
+        else:
+            check_return_lead(run, task_id, source)
+            task = parse_task(tasks_dir, task_id)
+            if not task or stall_of(task["meta"])["paused"]:
+                raise DispatchError("Карточка отсутствует или задача на паузе.")
+            work = store.workspace(tasks_dir, task_id)
+            if run["session_id"] and (not work or not Path(run["cwd"]).is_dir() or work["cwd"] != run["cwd"]):
+                raise DispatchError("Исходная рабочая папка исполнителя недоступна.")
+            if work["phase"] in {"confirmed", "cleaning", "integrated"}:
+                raise DispatchError("Рабочая версия уже принята.")
+            action = store.queue_return(
+                run, text, request_id, task["meta"].get("status", ""),
+                load_pipeline(config.load_project_config(tasks_dir)),
+                (executor_harness or run["harness"]) if new_executor else None)
+    try:
+        process.ensure()
+    except OSError:
+        pass  # Запрос сохранён и доступен после восстановления диспетчера.
+    return {"action": action, **status(tasks_dir, task_id)}
+
+
+def check_return_lead(run: dict | None, task_id: str, source: str) -> None:
+    if run and run["source_session_id"] == source and run["kind"] == "local":
+        raise DispatchError(
+            "Эту работу чат выполнял сам, без отдельного исполнителя, вернуть её ему нельзя. Доработайте её "
+            f"в этом чате: `py tasks/set_status.py dispatch start {task_id} --local` (python3 на macOS/Linux). "
+            "Папка и правки останутся прежними.")
+    if not run or run["source_session_id"] != source or run["kind"] != "development":
+        raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
+
+
 def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                  text: str, request_id: str, event_id: int | None) -> dict:
     if not source:
@@ -2177,16 +2489,10 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         store.seen_lead_event(tasks_dir, task_id, source, event_id)
         return {"ok": True}
     run = store.find(tasks_dir, task_id)
-    if run and run["source_session_id"] == source and run["kind"] == "local":
-        raise DispatchError(
-            "Эту работу чат выполнял сам, без отдельного исполнителя, вернуть её ему нельзя. Доработайте её "
-            f"в этом чате: `py tasks/set_status.py dispatch start {task_id} --local` (python3 на macOS/Linux). "
-            "Папка и правки останутся прежними.")
-    if not run or run["source_session_id"] != source or run["kind"] != "development":
-        raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
+    check_return_lead(run, task_id, source)
     if not run["session_id"]:
         raise DispatchError("Сессия исполнителя ещё не открылась. Проверьте состояние поручения.")
-    if not request_id.strip() or (operation in {"return", "recover", "recover-question"} and not text.strip()):
+    if not request_id.strip() or (operation in {"recover", "recover-question"} and not text.strip()):
         raise DispatchError("Укажите идентификатор запроса и текст инструкции, замечаний или вопроса.", 400)
     if operation in {"recover", "recover-question"}:
         if not event_id:
@@ -2204,8 +2510,6 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         work = store.workspace(tasks_dir, task_id)
         if not work or not Path(run["cwd"]).is_dir() or work["cwd"] != run["cwd"]:
             raise DispatchError("Исходная рабочая папка исполнителя недоступна.")
-        if operation == "return" and work["phase"] in {"confirmed", "cleaning", "integrated"}:
-            raise DispatchError("Рабочая версия уже принята.")
         if operation == "recover-question":
             record = store.find(tasks_dir, task_id, with_events=True)
             recovery = next((event for event in record["events"] if event["id"] == event_id
@@ -2534,6 +2838,7 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
                     raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
         if work is None and not enabled(tasks_dir):
             return {"route": "local"}
+        _check_waiting_returns(tasks_dir, task_id)
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         task = _task_for_start(tasks_dir, task_id, returning=local and work is not None, pipeline=pipeline)
         # Задача в работе без выделенной копии ведётся в основной папке.
@@ -2798,6 +3103,10 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                 raise DispatchError("Укажите сессию, в которой человек подтвердил проверку.", 403)
             if operation == "confirm":
                 check_lead(run, harness, source)
+                returned = store.last_return(run["id"]) if run else None
+                if returned and returned["state"] in {"queued", "verifying"}:
+                    raise DispatchError(f"{task_id} ждёт доработки по замечаниям. Чтобы принять её, сначала отзовите "
+                                        f"возврат: `py tasks/set_status.py dispatch withdraw {task_id} --request-id ID`.")
                 if work["phase"] == "confirmed":
                     return status(tasks_dir, task_id)
                 if work["phase"] != "delivered" or stage != review or not text:
@@ -3043,11 +3352,14 @@ class Worker:
                 self._integrate(work)
         for run in self.store.waiting_limit():
             self._follow_card(run)
+        self._advance_returns()
         for run in self.store.active(due_only=True):
             if run["harness"] not in self.agents:
                 continue  # Поручение создала более новая версия Taskmark.
             if run["state"] == SUSPENDED:
                 self._follow_card(run)
+                continue
+            if run["state"] == RETURNING:
                 continue
             if (run["state"] == "idle" and run["recovery_kind"] == "recovery_limit"
                     and run["next_probe"] and run["next_probe"] <= time() and run["limit_scope"]
@@ -3064,6 +3376,8 @@ class Worker:
         for session in self.store.review_message_sessions():
             if session["harness"] in self.agents:
                 self._observe_review_messages(session)
+        # Ход мог закончиться на этом опросе. Возвраты занимают проект раньше очереди.
+        self._advance_returns()
         for queue_id in self.store.active_queues():
             try:
                 self.store.advance_queue(queue_id)
@@ -3075,6 +3389,29 @@ class Worker:
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
                 self._discard_cancelled(work)
         self.observe_routes()
+
+    def _advance_returns(self) -> None:
+        """Начать доработку, которой ничто не мешает, а остальным показать причину ожидания."""
+        for run in self.store.waiting_returns():
+            tasks_dir = Path(run["tasks_dir"])
+            if run["harness"] not in self.agents or not registry.find_project(tasks_dir):
+                continue
+            try:
+                task = parse_task(tasks_dir, run["task_id"])
+                pipeline = load_pipeline(config.load_project_config(tasks_dir))
+                if not task or is_terminal(pipeline, task["meta"].get("status", "")):
+                    self._follow_card(run)
+                    continue
+                detail = _return_hold(tasks_dir, task, pipeline)
+            except (OSError, UnicodeError):
+                continue
+            if detail is None:
+                other = self.store.start_return(run)
+                detail = f"Доработка начнётся после {other}." if other else None
+            if detail and detail != run["detail"]:
+                self.store.update(run["id"], detail=detail)
+            if self.on_change and (detail is None or detail != run["detail"]):
+                self.on_change()
 
     def _follow_card(self, run: dict) -> None:
         """Учесть паузу, её снятие и конец маршрута у поручения без идущего хода."""
@@ -3191,13 +3528,14 @@ class Worker:
         tasks_dir = Path(run["tasks_dir"])
         conflict = run["kind"] == "conflict"
         from_queue = run["queue_id"] is not None
+        returned = not conflict and not from_queue and self.store.started_by_return(run_id)
         if from_queue and not self.store.check_queue_launch(run):
             return
         work = self.store.workspace(tasks_dir, run["task_id"])
         try:
             if not registry.find_project(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent):
                 raise DispatchError(f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}.")
-            if from_queue:
+            if from_queue or returned:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
             problem = self._environment_problem(run)
             if problem:
@@ -3210,7 +3548,7 @@ class Worker:
                 if not work or work["phase"] != "resolving" or not self._on_review(work):
                     raise DispatchError("Карточка больше не ждёт разрешения конфликта.")
             elif not from_queue:
-                _task_for_start(tasks_dir, run["task_id"])
+                _task_for_start(tasks_dir, run["task_id"], returning=returned)
             session = run["session_id"]
             if session:
                 if not self._agent(run).read(session).loaded:
@@ -3218,7 +3556,7 @@ class Worker:
             else:
                 session = self._agent(run).start_session(cwd)
         except OSError as exc:
-            if not from_queue:
+            if not from_queue and not returned:
                 raise
             self._fail(run, str(exc))
             return
