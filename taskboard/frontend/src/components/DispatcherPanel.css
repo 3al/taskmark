@@ -75,6 +75,13 @@
   background: #101013; font: 13px Consolas, monospace; margin: 6px 0;
 }
 .transfer-body p { color: var(--quiet); font-size: 13px; }
+.transfer-body fieldset > select { display: block; width: 100%; margin: 6px 0 10px; }
+.transfer-body .transfer-phrase {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  margin-top: 8px; padding: 8px 10px; background: #101013; border: 1px solid var(--line); border-radius: 7px;
+}
+.transfer-phrase code { min-width: 0; color: var(--ink); }
+.transfer-dialog footer button:only-of-type { grid-column: 1 / -1; }
 .transfer-body #transfer-target-error { color: var(--red); }
 .transfer-dialog input[aria-invalid=true] { border-color: var(--red); background: var(--red-fill); }
 @media (max-width: 380px) {

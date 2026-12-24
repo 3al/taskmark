@@ -152,6 +152,9 @@ class CodexAgent:
     def attach(self, session: str, cwd: Path) -> None:
         """Чат Codex известен его службе, отдельный учёт не нужен."""
 
+    def withdraw(self, session: str, events: list[dict]) -> None:
+        """Событие уходит в Codex сразу новым ходом, забирать нечего."""
+
     def read(self, session: str, *, turns: bool = True) -> CodexSnapshot:
         # thread/read сохраняет исходную сессию и не подписывается на неё.
         return _snapshot(session, self._call("read", session, include_turns=turns))

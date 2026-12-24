@@ -3876,7 +3876,6 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         preview = json.loads(self.run_script("--handoff-read", source="new"))["transfer"]
         self.assertEqual(preview["items"][0]["task"], "TASK-042")
         project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
-        self.assertEqual(project["transfer"]["harness"], "codex")
         self.assertEqual(project["transfer"]["titles"]["TASK-042"], "Проверка")
         self.assertEqual(self.state()["source_session_id"], "sender")
         args = ("transfer", "--items", preview["items"][0]["key"], "--confirm", preview["token"])

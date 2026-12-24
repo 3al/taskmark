@@ -283,7 +283,7 @@ test('смена ведущего разделяет проходы и пору�
     { key: 'r9', source: 'lead-1', task: 'TASK-009' },
     { key: 'r4', source: 'other', task: 'TASK-004' },
   ]
-  dashboard.projects[0].transfer = { items, history: [], harness: 'codex' }
+  dashboard.projects[0].transfer = { items, history: [] }
   const panel = await openDispatcher()
   expect(panel.queryByText('Принять управление')).toBeNull()
   fireEvent.click(panel.getByText('По ведущим'))
@@ -309,6 +309,32 @@ test('смена ведущего разделяет проходы и пору�
   fireEvent.click(dialog.getByRole('button', { name: 'Сменить ведущего' }))
   expect(await screen.findByText('Управление передано')).toBeTruthy()
   expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13'])
+})
+
+test('для чата Claude Code окно смены ведущего даёт фразу вместо поля ID', async () => {
+  const { dashboard } = mockDispatcher()
+  const writeText = vi.fn().mockResolvedValue()
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }))
+  dashboard.projects[0].transfer = { items: [
+    { key: 'q13', source: 'lead-1', queue: 13, runs: [] },
+    { key: 'r7', task: 'TASK-007', source: 'lead-1' }] }
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  const harness = dialog.getByLabelText('Где открыт новый чат')
+  expect(dialog.getByLabelText('ID нового чата')).toBeTruthy()
+  fireEvent.change(harness, { target: { value: 'claude' } })
+  expect(dialog.queryByLabelText('ID нового чата')).toBeNull()
+  expect(dialog.queryByText('Предпросмотр')).toBeNull()
+  expect(dialog.queryByText(/Прими управление/)).toBeNull()
+  for (const box of dialog.getAllByRole('checkbox')) fireEvent.click(box)
+  fireEvent.click(dialog.getByRole('button', { name: 'Скопировать фразу' }))
+  expect(await dialog.findByText('Скопировано')).toBeTruthy()
+  expect(writeText).toHaveBeenCalledWith('Прими управление: проход №13, TASK-007')
+  fireEvent.change(harness, { target: { value: 'codex' } })
+  expect(dialog.getByLabelText('ID нового чата')).toBeTruthy()
+  expect(fetch.mock.calls.some(([url]) => url.includes('/dispatch/transfer'))).toBe(false)
 })
 
 test('полный ID ведущего появляется в подсказке и закрывается независимо от окна', async () => {
@@ -436,10 +462,11 @@ test('большой выбор поручений доступен в груп�
   expect(panel.queryByText('Другие передачи')).toBeNull()
   fireEvent.click(panel.getByRole('button', { name: 'Сменить ведущего · План работ' }))
   const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  fireEvent.change(dialog.getByLabelText('Где открыт новый чат'), { target: { value: 'claude' } })
   expect(dialog.queryByText('CODEX_THREAD_ID')).toBeNull()
   expect(dialog.getAllByRole('checkbox')).toHaveLength(60)
   fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-159/ }))
-  fireEvent.click(dialog.getByText('Отмена'))
+  fireEvent.click(dialog.getByText('Закрыть'))
   expect(screen.queryByRole('dialog', { name: 'Сменить ведущего' })).toBeNull()
   expect(fetch.mock.calls.some(([url]) => url.includes('/dispatch/transfer'))).toBe(false)
 })

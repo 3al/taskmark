@@ -11,7 +11,7 @@ import sys
 import time
 from uuid import UUID, uuid4
 
-from backend import config
+from backend import config, dispatch_limits
 from backend.agents import Address, Message, MessageState, Sent, Snapshot, own_environment
 from backend.agents.agent_process import alive, identity, kill_tree, last_error, locked, read_json, write_json
 from backend.proc import no_window_flags
@@ -43,6 +43,18 @@ def _events(path: Path) -> list[dict]:
     return result
 
 
+def _resets_at(info: dict, folder: Path) -> float | None:
+    """Срок, названный при отказе. Срок, который к отказу уже прошёл, ничего не обещает."""
+    windows = info.get("unifiedWindows")
+    exhausted = [window for window in (windows.values() if isinstance(windows, dict) else ())
+                 if isinstance(window, dict) and window.get("status") == "rejected"]
+    # При нескольких исчерпанных окнах работа возможна после самого позднего.
+    resets = [window.get("resetsAt") for window in exhausted] or [info.get("resetsAt")]
+    refused = (folder / "out.jsonl").stat().st_mtime
+    known = [dispatch_limits.timestamp(value, refused) for value in resets]
+    return max(known) if all(known) else None
+
+
 def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     """Состояние одной попытки и попало ли сообщение в переписку."""
     seen = mentioned = False
@@ -70,7 +82,7 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
         if not result.get("is_error"):
             return MessageState("done", answer=answer, **common), True
         return MessageState("failed", reason="limit" if limit else "error", detail=answer,
-                            resets_at=(limit or {}).get("resetsAt"), **common), True
+                            resets_at=_resets_at(limit, folder) if limit else None, **common), True
     if alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json")):
         return MessageState("running" if seen else "accepted", **common), seen
     if (folder / "stopped").exists():
