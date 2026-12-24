@@ -402,7 +402,8 @@ class DispatchTest(unittest.TestCase):
     def test_obstacle_source_and_environment_details(self):
         session = self.launch()
         run = self.state()["run_id"]
-        detail = "Не удалось проверить окружение: Проверьте окружение проекта.\nСкрипты: set_status.py."
+        detail = ("Не удалось проверить окружение: Проверьте окружение проекта.\nСкрипты: set_status.py.\n"
+                  "Попросите пользователя проверить баннеры.")
         self.request_run("refresh", request_id="refresh-383")
         action = dispatch.store.active_lead_action(run)
         dispatch.store.update_lead_action(action, "failed", detail=detail)
@@ -1067,12 +1068,168 @@ class DispatchTest(unittest.TestCase):
         for _, prompt in self.codex.sent:
             self.assertIn("AGENTS.md целиком", prompt)
 
+    def launch_with_rules(self):
+        """Поручение начато, а правила обеих сред лежат в Git проекта."""
+        self.rules = {name: "Правила проекта\n\nПервое\n\nПоследнее\n" for name in ("AGENTS.md", "CLAUDE.md")}
+        for name, text in self.rules.items():
+            (self.tasks.parent / name).write_text(text, encoding="utf-8")
+        self.git("add", *self.rules)
+        self.git("commit", "-m", "Правила")
+        session = self.launch()
+        return session, Path(self.state()["cwd"])
+
+    def edit_rules(self, folder, name="AGENTS.md", old="Последнее", new="Команда из задачи"):
+        path = folder / name
+        text = path.read_text(encoding="utf-8").replace(old, new)
+        path.write_text(text, encoding="utf-8")
+        return text
+
+    def resume_stopped(self, session, key):
+        """Прервать текущий ход и попросить продолжить."""
+        self.codex.turn(session, self.state()["turn_id"], "interrupted")
+        self.worker.tick()
+        self.command("resume", "TASK-042", "--request-id", key)
+        self.worker.tick()
+        return self.command("status", "TASK-042")["dispatch"]
+
+    def test_own_rules_edit_survives_stop_pause_and_question(self):
+        session, cwd = self.launch_with_rules()
+        edited = {name: self.edit_rules(cwd, name) for name in self.rules}
+        self.assertEqual(self.resume_stopped(session, "own")["state"], "running")
+        self.assertEqual(len(self.codex.sent), 2)
+
+        self.pause()
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "suspended")
+        self.pause(None)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 3, self.state())
+
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.send_reply(self.open_reply_target(session))
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session] * 4)
+        self.assertEqual({name: (cwd / name).read_text(encoding="utf-8") for name in edited}, edited)
+
+    def test_own_rules_edit_survives_limit(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session, cwd = self.launch_with_rules()
+            edited = self.edit_rules(cwd)
+            self.codex.turn(session, "first", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.codex.rate_limits = lambda: {"rateLimits": {"primary": {"usedPercent": 0}}}
+            self.worker.tick()
+            clock.return_value = 1200
+            self.worker.tick()
+            self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session], self.state())
+        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), edited)
+
+    def test_own_rules_edit_survives_delivery_and_return(self):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(cwd)
+        # Соседняя задача успела обновить те же правила: подготовка объединит обе правки.
+        self.edit_rules(self.tasks.parent, old="Первое", new="Правка соседа")
+        self.git("commit", "-am", "Правила соседа")
+        self.task("TASK-042", "development")
+        self.request_run("prepare", source=session)
+        both = (cwd / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("Правка соседа", both)
+        self.assertEqual(self.resume_stopped(session, "prepared")["state"], "running")
+        self.assertEqual(len(self.codex.sent), 2)
+        # Остановка освободила место в очереди на интеграцию.
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""), ("delivered", "Доска запущена")):
+            self.request_run(operation, text, session)
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        # Возврат: исполнитель правит принятые правила ещё раз, и ход снова прерывают.
+        self.command("return", "TASK-042", "Уточни команду", "--request-id", "return-1")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 3, self.state())
+        self.task("TASK-042", "development")
+        edited = self.edit_rules(cwd, old="Команда из задачи", new="Уточнённая команда")
+        self.assertEqual(self.resume_stopped(session, "after-return")["state"], "running")
+        self.assertEqual([to for to, _ in self.codex.sent], [session] * 4)
+        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), edited)
+
+    def test_outdated_copy_names_files_without_banners(self):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(cwd, "CLAUDE.md")
+        self.edit_rules(self.tasks.parent)
+        self.git("commit", "-am", "Новые правила")
+        # Панель диспетчера показывает причину и не отправляет к баннерам.
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.request_run("refresh", request_id="refresh-stale")
+        self.worker.tick()
+        event = [item for item in self.dispatch_history()["events"] if item["kind"] == "blocked"][-1]
+        self.assertIn("AGENTS.md", event["details"])
+        self.assertNotIn("баннер", event["action"].lower())
+        shown = json.dumps(self.resume_stopped(session, "stale"), ensure_ascii=False)
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertIn("Устарели в рабочей папке: AGENTS.md.", shown)
+        self.assertNotIn("CLAUDE.md", shown)
+        self.assertNotIn("баннер", shown.lower())
+        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), self.rules["AGENTS.md"])
+        # Подсказка выполнима: обновление перенесено, работа идёт дальше.
+        (cwd / "AGENTS.md").write_bytes((self.tasks.parent / "AGENTS.md").read_bytes())
+        self.command("resume", "TASK-042", "--request-id", "copied")
+        self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+
+    def test_rules_changed_on_both_sides_continue_after_merge(self):
+        session, cwd = self.launch_with_rules()
+        edited = self.edit_rules(cwd)
+        self.edit_rules(self.tasks.parent, new="Правка проекта")
+        self.git("commit", "-am", "Новые правила")
+        shown = json.dumps(self.resume_stopped(session, "both"), ensure_ascii=False)
+        self.assertEqual(len(self.codex.sent), 1)
+        self.assertIn("Изменились и в задаче, и в основной папке: AGENTS.md.", shown)
+        self.assertIn("«dev»", shown)
+        self.assertNotIn("баннер", shown.lower())
+        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), edited)
+        # Следующий шаг из сообщения: коммит в ветке задачи и слияние с разбором конфликта.
+        self.git("commit", "-am", "Правка задачи", cwd=cwd)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git("merge", "dev", cwd=cwd)
+        merged = self.rules["AGENTS.md"].replace("Последнее", "Правка проекта и команда из задачи")
+        (cwd / "AGENTS.md").write_text(merged, encoding="utf-8")
+        self.git("commit", "-am", "Слияние", cwd=cwd)
+        self.command("resume", "TASK-042", "--request-id", "merged")
+        self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session], self.state())
+        # Сдача не заставляет разбирать тот же конфликт второй раз.
+        self.task("TASK-042", "development")
+        self.assertEqual(self.request_run("prepare", source=session)["workspace"]["phase"], "prepared")
+        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), merged)
+
+    def test_own_rules_edit_survives_mode_switch(self):
+        self.deployed_codex()
+        self.worker.tick()
+        session, cwd = self.state()["session_id"], Path(self.state()["cwd"])
+        with (cwd / "AGENTS.md").open("a", encoding="utf-8") as stream:
+            stream.write("\nКоманда из задачи\n")
+        edited = (cwd / "AGENTS.md").read_bytes()
+        self.disable()
+        for item in api.api_agentic_stale()["items"]:
+            api.api_agentic_resolve(api.ResolveIn(part=item["part"], name=item["name"], action="template"))
+        self.assertEqual(self.resume_stopped(session, "mode")["state"], "running")
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+        self.assertEqual((cwd / "AGENTS.md").read_bytes(), edited)
+
     def test_missing_skill_before_launch(self):
         self.deployed_codex()
         (self.tasks.parent / ".codex/skills/start-task/SKILL.md").unlink()
         self.worker.tick()
         self.assertFalse(self.codex.sent)
         self.assertIn("start-task", self.state()["detail"])
+        self.assertIn("проверить баннеры", self.state()["detail"])
 
     def test_stale_rules_after_switch(self):
         api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
