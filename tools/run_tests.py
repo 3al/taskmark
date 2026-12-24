@@ -14,8 +14,10 @@
 - упавший тест и модуль, который не загрузился;
 - зависший тест: он обрывается со стеком, остальные части идут дальше;
 - тест дольше порога без метки `@slow("причина")` (`taskboard/tests/slow.py`);
-- тест, собранный дважды;
+- тест, собранный дважды: об этом прогон сообщает сразу и тесты не запускает;
 - прогон набора дольше бюджета.
+
+Причины провала повторяются в самом конце вывода.
 
 Соседние процессы замедляют друг друга, поэтому тест дольше порога в конце
 перемеряется в одиночку, и решает меньшее время.
@@ -48,6 +50,8 @@ SLOW = 15.0     # секунд на тест вместе с подготовк�
 HANG = 120.0    # секунд до обрыва зависшего теста
 BUDGET = 120.0  # секунд на обычный прогон
 FULL_BUDGET = 240.0  # секунд на прогон вместе с тестами диспетчера
+# Замер на 16 ядрах: при 12 и 16 процессах тесты замедляют друг друга, больше их уходит
+# на повтор в одиночку, и весь прогон выходит дольше
 JOBS = 8
 PART = 6        # тестов в части: дорогой класс не должен достаться одному процессу
 CONFIRM = 10    # столько подтверждённых долгих тестов достаточно для провала
@@ -379,6 +383,7 @@ def run(args, scratch: str) -> int:
 
 def perform(args, state: Run) -> int:
     found = state.collect()
+    everything = found
     if args.names:
         found = [test for test in found if any(name in test["id"] for name in args.names)]
     skipped = 0
@@ -394,7 +399,13 @@ def perform(args, state: Run) -> int:
         print("Тесты не найдены.")
         return 1
     tests = {test["id"]: test for test in found}
-    twice = [name for name, count in Counter(test["id"] for test in found).items() if count > 1]
+    checked = found if args.names else everything
+    twice = [name for name, count in Counter(test["id"] for test in checked).items() if count > 1]
+    if twice:
+        print("\nПРОГОН ПРОВАЛЕН: тесты не запускались. Обычно модуль импортирует чужой класс тестов по имени, "
+              "импортируйте модуль целиком.")
+        print("\n".join(causes("СОБРАНЫ ДВАЖДЫ", twice)), flush=True)
+        return 1
     for test in tests.values():
         if test["broken"] is not None:
             state.fail(test["id"], test["broken"])
@@ -418,25 +429,32 @@ def perform(args, state: Run) -> int:
                 break  # исход уже ясен, остальные покажет следующий прогон
         over = confirmed
     late = not args.names and elapsed > args.budget
-    report(args, state, tests, twice, over, late, elapsed)
     if skipped:
         print(f"Не запускались тесты диспетчера: {skipped}. Изменённые файлы его не касаются. "
               "Полный набор: py tools/run_tests.py --all", flush=True)
-    return int(bool(state.failures or twice or over or late))
+    report(args, state, tests, over, late, elapsed)
+    return int(bool(state.failures or over or late))
 
 
-def report(args, state: Run, tests: dict, twice: list, over: list, late: bool, elapsed: float) -> None:
+def causes(title: str, names: list[str], shown: int = 10) -> list[str]:
+    """Причина провала и тесты, к которым она относится."""
+    more = [f"  и ещё {len(names) - shown}"] if len(names) > shown else []
+    return [f"{title}: {len(names)}", *(f"  {name}" for name in names[:shown]), *more]
+
+
+def gist(text: str) -> str:
+    """Суть провала одной строкой: у обрыва она в начале, у ошибки в конце."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()] or [""]
+    return lines[0 if lines[0].startswith(("Тест ", "Процесс ")) else -1][:200]
+
+
+def report(args, state: Run, tests: dict, over: list, late: bool, elapsed: float) -> None:
     for name, text in state.failures:
         print(f"\n{'=' * 70}\nУПАЛ  {name}\n{'-' * 70}\n{text.rstrip()}")
     if state.skips:
         print(f"\nПропущено: {len(state.skips)}")
         for reason, count in Counter(state.skips.values()).most_common():
             print(f"  {count:4}  {reason}")
-    if twice:
-        print(f"\nСОБРАНЫ ДВАЖДЫ: {len(twice)}. Обычно модуль импортирует чужой класс тестов по имени, "
-              "импортируйте модуль целиком.")
-        for name in twice[:10]:
-            print(f"  {name}")
     if over:
         print(f"\nДОЛГИЕ ТЕСТЫ: {len(over)}, порог {args.slow:g} с")
         for name in over:
@@ -454,10 +472,21 @@ def report(args, state: Run, tests: dict, twice: list, over: list, late: bool, e
     if args.timings:
         args.timings.write_text(json.dumps(state.times, ensure_ascii=False, indent=1), encoding="utf-8")
     failed = len({name for name, _ in state.failures})
-    bad = state.failures or twice or over or late
+    bad = state.failures or over or late
     print(f"\n{'ПРОГОН ПРОВАЛЕН' if bad else 'ПРОГОН УСПЕШЕН'}: тестов {len(state.times)}, упало {failed}, "
           f"пропущено {len(state.skips)}, долгих {len(over)}. "
-          f"Время {elapsed:.0f} с, сумма по тестам {sum(state.times.values()):.0f} с.", flush=True)
+          f"Время {elapsed:.0f} с, сумма по тестам {sum(state.times.values()):.0f} с.")
+    if bad:
+        reasons = {name: gist(text) for name, text in reversed(state.failures)}
+        lines = causes("Упали", [f"{name}: {why}" for name, why in reasons.items()]) if reasons else []
+        if over:
+            lines += [f"Тест дольше {args.slow:g} с: {name}, {state.times[name]:.2f} с" for name in over]
+        if late:
+            top = sorted(state.times, key=state.times.get, reverse=True)[:3]
+            lines += [f"Прогон занял {elapsed:.0f} с, бюджет {args.budget:g} с. Самые дорогие тесты:",
+                      *(f"  {name}, {state.times[name]:.2f} с" for name in top)]
+        print("\n".join(["Причины провала:", *lines]))
+    sys.stdout.flush()
 
 
 # --- Окружение -------------------------------------------------------------
