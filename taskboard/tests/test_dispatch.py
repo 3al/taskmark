@@ -3412,6 +3412,88 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertIsNone(self.request_run("status", task_id="TASK-043")["dispatch"])
         self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-042")
 
+    def pause_in_queue(self):
+        """Проход, единственная задача которого ждёт ответа и стоит на паузе."""
+        self.queue_board("TASK-042")
+        plan = self.start_queue(allowed_task_ids=["TASK-042"])
+        self.tick_queue()
+        run = self.state()
+        self.queue_board()
+        target = self.open_reply_target(run["session_id"])
+        self.codex.turn(run["session_id"], run["turn_id"], "completed")
+        self.tick_queue()
+        self.pause()
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "suspended")
+        return plan, run, target
+
+    def test_queue_waits_for_its_paused_task(self):
+        plan, run, target = self.pause_in_queue()
+        queue = self.queue_command("status")
+        self.assertEqual((queue["state"], queue["current"]), ("active", None))
+        self.assertIn("TASK-042", queue["detail"])
+        self.assertIn("Ждём решение", queue["detail"])
+        self.assertEqual(api.api_dispatch_overview()["projects"][0]["queue"]["detail"], queue["detail"])
+
+        self.pause(None)
+        self.tick_queue()
+        queue = self.queue_command("status")
+        self.assertEqual((queue["current"]["task_id"], queue["detail"]), ("TASK-042", None))
+        self.send_reply(target)
+        self.tick_queue()
+        current = self.queue_command("status")["current"]
+        self.assertEqual((current["state"], current["session_id"]), ("running", run["session_id"]))
+        stopped = self.queue_command("stop", queue_id=plan["id"], run_id=current["run_id"],
+                                     turn_id=current["turn_id"], request_id="stop-after-pause")
+        self.assertEqual(stopped["state"], "paused")
+
+    def test_queue_finishes_when_its_paused_task_is_cancelled(self):
+        self.pause_in_queue()
+        config.save_project_config(self.tasks, {"pipeline": ["backlog", "todo", "development", "testing", "done",
+                                                            "cancelled"], "autonomy_enabled": True})
+        self.task("TASK-042", "cancelled")
+        self.tick_queue()
+        self.assertEqual(self.queue_command("status")["state"], "finished")
+
+    def test_queue_waits_for_its_task_at_limit(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.queue_board("TASK-042")
+            self.start_queue(allowed_task_ids=["TASK-042"], max_tasks=1)
+            self.tick_queue()
+            run = self.state()
+            self.queue_board()
+            self.codex.turn(run["session_id"], run["turn_id"], "failed")
+            self.codex.threads[run["session_id"]]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "message": "Лимит", "resetsAt": 1200}
+            windows = {"primary": {"usedPercent": 100, "resetsAt": 1200}}
+            self.codex.rate_limits = lambda: {"rateLimits": windows}
+            self.tick_queue()
+            queue = self.queue_command("status")
+            self.assertEqual((queue["state"], queue["current"]), ("active", None))
+            self.assertIn("лимит", queue["detail"])
+            windows["primary"]["usedPercent"] = 0
+            clock.return_value = 1500
+            self.tick_queue()
+            self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-042")
+
+    def test_waiting_queue_does_not_block_other_assignments(self):
+        plan, _, _ = self.pause_in_queue()
+        self.request_run(task_id="TASK-041")
+        self.worker.tick()
+        other = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.assertEqual(other["state"], "running")
+        self.assertEqual(self.queue_command("status", queue_id=plan["id"])["state"], "active")
+        self.task("TASK-041", "done")
+        self.codex.turn(other["session_id"], other["turn_id"], "completed")
+        self.tick_queue()
+
+        self.task("TASK-043")
+        self.queue_board("TASK-043")
+        fresh = self.queue_command("start", mode="automatic", request_id="next", text="Возьми", all_tasks=True)
+        self.assertNotEqual(fresh["id"], plan["id"])
+        self.assertEqual(self.queue_command("status", queue_id=plan["id"])["state"], "finished")
+        self.assertEqual(self.state()["state"], "suspended")
+
     def test_paused_assignment_moves_to_new_lead(self):
         session = self.launch()
         self.pause()
