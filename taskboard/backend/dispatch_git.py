@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from errno import EACCES, EBUSY, EPERM
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 from uuid import uuid4
@@ -16,6 +17,12 @@ from backend.proc import no_window_flags
 
 
 WORKTREES = ".taskmark-worktrees"
+# Каталоги, которые Python и pytest создают заново, и файлы, которые там бывают.
+# Всё остальное внутри них считается файлом пользователя.
+CACHE_FILES = {
+    "__pycache__": re.compile(r"[^/]+\.py[co]"),
+    ".pytest_cache": re.compile(r"\.gitignore|CACHEDIR\.TAG|README\.md|v/(?:[^/.]+/)*[^/.]+"),
+}
 CLEANUP_BUSY_DETAIL = "Очистка ждёт освобождения рабочей папки. Закройте приложение, которое её удерживает."
 
 
@@ -416,7 +423,7 @@ def cleanup(work: dict, *, idle_server=None) -> None:
                     reason += f" Например, {changed!r}."
                 raise WorkspaceError(reason)
             files = _local_status(cwd, shared, has_shared_link=_shared_link(shared, tasks_dir))
-            ignored = next((entry[3:] for entry in files if entry.startswith("!! ")), None)
+            ignored = _ignored_file(files)
             if ignored is not None:
                 raise WorkspaceError(f"Рабочая папка сохранена: в ней есть локальные игнорируемые файлы, "
                                      f"например {ignored!r}.")
@@ -510,7 +517,31 @@ def _shared_link(path: Path, tasks_dir: Path) -> bool:
     return True
 
 
+def _outside_cache(cwd: Path, name: str) -> str | None:
+    """Путь, который не даёт удалить игнорируемую запись Git. None означает кэш."""
+    parts = PurePosixPath(name).parts
+    depth = next((index for index, part in enumerate(parts) if part in CACHE_FILES), None)
+    if depth is None:
+        return name
+    cache = cwd.joinpath(*parts[:depth + 1])
+    pending = [cwd / name]
+    while pending:
+        path = pending.pop()
+        # Git показывает кэш за junction как файлы рабочей папки. Сверка
+        # полного пути замечает ссылку и в самом кэше, и в каталогах над ним.
+        mode = path.lstat().st_mode
+        if os.path.realpath(path) == str(path):
+            if stat.S_ISDIR(mode):
+                pending.extend(path.iterdir())
+                continue
+            if stat.S_ISREG(mode) and CACHE_FILES[cache.name].fullmatch(path.relative_to(cache).as_posix()):
+                continue
+        return path.relative_to(cwd).as_posix()
+    return None
+
+
 def _local_status(cwd: Path, shared: Path, *, has_shared_link: bool) -> list[str]:
+    """Правки и локальные файлы копии без штатных ссылок и кэша, который можно удалить."""
     status = git(cwd, "status", "--porcelain", "-z", "--no-renames",
                  "--untracked-files=normal", "--ignored=matching").stdout
     # Git for Windows может показать junction на репозиторий карточек
@@ -525,7 +556,21 @@ def _local_status(cwd: Path, shared: Path, *, has_shared_link: bool) -> list[str
         if entry in status and all(item.relative_to(cwd).as_posix() in owned
                                    for item in (cwd / folder).iterdir()):
             shared_entries.add(entry)
-    return [entry for entry in status.split("\0") if entry and entry not in shared_entries]
+    result = []
+    for entry in status.split("\0"):
+        if not entry or entry in shared_entries:
+            continue
+        if entry.startswith("!! "):
+            local = _outside_cache(cwd, entry[3:])
+            if local is None:
+                continue
+            entry = "!! " + local
+        result.append(entry)
+    return result
+
+
+def _ignored_file(files: list[str]) -> str | None:
+    return next((entry[3:] for entry in files if entry.startswith("!! ")), None)
 
 
 def _detach_environment(cwd: Path, shared: Path, tasks_dir: Path) -> None:
@@ -562,8 +607,9 @@ def discard_cancelled(work: dict) -> None:
         shared = cwd / tasks_dir.name
         has_link = _shared_link(shared, tasks_dir)
         files = _local_status(cwd, shared, has_shared_link=has_link)
-        if any(line.startswith("!! ") for line in files):
-            raise UnsavedWorkspace("В рабочей папке остались локальные игнорируемые файлы.")
+        ignored = _ignored_file(files)
+        if ignored is not None:
+            raise UnsavedWorkspace(f"В рабочей папке остались локальные игнорируемые файлы, например {ignored!r}.")
         candidate = work["integration_commit"]
         if (has_link and candidate and (saved or tip == work["source_commit"])
                 and (files or not saved) and _saved_commit(root, candidate)
