@@ -209,14 +209,27 @@ cd taskboard/frontend && npm test   # только тесты компонент
 
 ## Лицензия
 
-[PolyForm Small Business 1.0.0](LICENSE) — бесплатно для личного использования и для компаний,
-в которых меньше 100 человек (сотрудники и подрядчики вместе) и выручка за прошлый налоговый
-год меньше 1 000 000 USD. Порог индексируется по инфляции.
+Версии новее 1.42.0 выходят под [Business Source License 1.1](LICENSE). Исходный код открыт для
+чтения и изменения, но это не open source: коммерческое использование ограничено одним запретом.
 
-Действует **английский текст** [`LICENSE`](LICENSE) — он единственный авторитетный. Абзац выше
-и любые другие пояснения по-русски даны для понимания и ни к чему не обязывают.
+- **Бесплатно** для людей и компаний любого размера, в том числе для коммерческой работы.
+  Автономный режим в этой версии тоже бесплатен.
+- **Нельзя** предлагать другим за деньги или ради коммерческой выгоды продукт или сервис,
+  который построен на Taskmark и конкурирует с ним.
+- **Можно** делать с Taskmark свои продукты, работать на заказчиков, бесплатно делиться копиями
+  на условиях той же лицензии, устанавливать и настраивать Taskmark другим, в том числе за деньги.
+- **Файлы, развёрнутые в ваш проект** (скрипты, скиллы, правила), можно менять и распространять
+  вместе с ним на его условиях, кроме конкурирующего коммерческого продукта. На остальной проект
+  и ваши задачи лицензия не действует.
 
-Использование в компании крупнее этих порогов — по отдельному договору: напишите автору.
+Через четыре года после публикации каждая версия переходит на Apache License 2.0. Условия
+выпущенной версии не меняются, у следующих версий они могут отличаться.
+
+Версия 1.42.0 и более ранние, а также код, опубликованный до смены лицензии, остаются
+на прежних условиях: PolyForm Small Business 1.0.0.
+
+Действует **английский текст** [`LICENSE`](LICENSE). Пояснения по-русски справочные. Нужны другие
+условия — [напишите автору](https://github.com/3al/taskmark).
 
 Правки со стороны пока не принимаются. Причина не в закрытости: условия лицензирования можно
 менять, только пока правообладатель один, а чужой вклад без CLA эту возможность закрывает
@@ -232,7 +245,7 @@ Taskmark делает один человек в свободное время. 
 
 В приложении эти способы доступны в [окне «О проекте»](docs/help/01-start.md#о-проекте).
 
-Это не влияет на доступ к возможностям: платных функций в инструменте нет, всё доступно всем
+Это не влияет на доступ к возможностям: платных функций в этой версии нет, всё доступно всем
 в рамках лицензии.
 
 ## In English
@@ -250,5 +263,9 @@ Requires Python 3.10+; everything else installs itself on first run. Start it wi
 it deploys into your project. There is no English localization yet — worth knowing before
 you install.
 
-Licensed under [PolyForm Small Business 1.0.0](LICENSE): free for individuals and small
-companies, separate agreement above those thresholds.
+Versions later than 1.42.0 are licensed under the [Business Source License 1.1](LICENSE). It is
+source-available, not open source. Use is free for individuals and organizations of any size,
+including unattended agent runs; you may not commercially offer others a competing product or
+service based on Taskmark. Each version converts to Apache License 2.0 four years after it is
+published. Terms of future versions may differ. Version 1.42.0 and earlier, and code published
+before this change, stay under PolyForm Small Business 1.0.0.

@@ -123,7 +123,13 @@ export default function AboutModal({ version, logo, onClose }) {
 
               <div className="space-y-2 text-sm">
                 <p className="text-zinc-300">
-                  Бесплатно для личного использования и небольших компаний. Полные условия изложены в{' '}
+                  Бесплатно для людей и компаний любого размера, включая автономный режим.
+                </p>
+                <p className="text-zinc-300">
+                  Нельзя коммерчески предлагать другим продукт или сервис на основе Taskmark, который с ним конкурирует.
+                </p>
+                <p className="text-zinc-300">
+                  Это условия установленной версии, условия следующих версий могут отличаться. Полный текст:{' '}
                   <button
                     ref={licenseButton}
                     type="button"
@@ -132,7 +138,7 @@ export default function AboutModal({ version, logo, onClose }) {
                     disabled={licenseLoading}
                     aria-busy={licenseLoading}
                   >
-                    {licenseLoading ? 'Загрузка лицензии…' : 'PolyForm Small Business 1.0.0'}
+                    {licenseLoading ? 'Загрузка лицензии…' : 'Business Source License 1.1'}
                   </button>.
                 </p>
                 <a className={textLink} href={repository} target="_blank" rel="noopener noreferrer">Исходный код</a>
