@@ -2205,14 +2205,14 @@ def other_mode(cfg: dict) -> dict:
     return {**cfg, "autonomy_enabled": cfg.get("autonomy_enabled") is not True}
 
 
-def differ_by_mode(project_root: Path, path: Path, copy: Path, cfg: dict) -> bool:
-    """Отличаются ли два файла поставки только частью про автономный режим.
+def differ_by_mode(project_root: Path, path: Path, current: str | None, other: str | None, cfg: dict) -> bool:
+    """Отличаются ли два текста файла поставки path только частью про автономный режим.
 
     Обе стороны сверяются с шаблоном, собранным для одного из двух режимов:
     любая другая правка с ними не совпадёт.
     """
     variants = (cfg, other_mode(cfg))
-    texts = [_read(path), _read(copy)]
+    texts = [current, other]
     if None in texts:
         return False
     if path.parent == project_root:

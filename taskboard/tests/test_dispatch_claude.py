@@ -172,6 +172,22 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
         self.assertIn("Продолжай с сохранённого шага", self.transcript()[1]["text"])
 
+    def test_own_rules_edit_does_not_stop_the_work(self):
+        rules = self.tasks.parent / "CLAUDE.md"
+        rules.write_text("Правила проекта\n", encoding="utf-8")
+        self.git("add", "CLAUDE.md")
+        self.git("commit", "-m", "Правила")
+        session = self.launch("ОБРЫВ")
+        cwd = Path(self.until(lambda run: run["state"] == "failed")["cwd"])
+        (cwd / "CLAUDE.md").write_text("Правила проекта\nКоманда из задачи\n", encoding="utf-8")
+        self.task("TASK-042", "development")
+        self.request_run("resume", request_id="own-rules")
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+        self.send_reply(self.ask(session))
+        self.until(lambda run: len(self.transcript()) == 3 and run["state"] == "waiting")
+        self.assertEqual(self.state()["session_id"], session)
+        self.assertIn("Команда из задачи", (cwd / "CLAUDE.md").read_text(encoding="utf-8"))
+
     def test_reasons_are_visible_and_nothing_is_repeated(self):
         for text, expected in (("ОТКАЗ", "Bash"), ("ЛИМИТ", "Лимит исчерпан"),
                                ("НЕ_ЗАПУСТИЛСЯ", "Команда запуска недоступна")):

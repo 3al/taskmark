@@ -2475,7 +2475,7 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
             work = store.prepare_workspace(tasks_dir, task_id)
             # У --local нет фонового запуска, который мог бы остановить выдачу.
             if local:
-                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]), harness)
+                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]), harness, work=work)
             run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local,
                                 lead_harness=harness, harness=executor_harness)
         except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
@@ -3107,7 +3107,7 @@ class Worker:
             cwd = Path(run["cwd"])
             if work and dispatch_git.verify(work) != cwd:
                 return "Рабочая папка поручения изменилась. Сверьте запуск."
-            dispatch_git.check_instructions(tasks, cwd, run["harness"], any_mode=started)
+            dispatch_git.check_instructions(tasks, cwd, run["harness"], any_mode=started, work=work)
         except (dispatch_git.WorkspaceError, OSError, ValueError) as exc:
             return f"Не удалось проверить окружение: {exc}"
         return None

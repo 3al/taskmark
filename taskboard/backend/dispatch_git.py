@@ -200,8 +200,45 @@ def provision(work: dict) -> None:
     _environment(cwd, tasks_dir, "provision")
 
 
-def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False) -> None:
+def _is_ancestor(cwd: Path, older: str, newer: str) -> bool:
+    return git(cwd, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+
+
+def included_base(work: dict) -> str:
+    """Самый свежий коммит ветки проекта, который рабочая копия уже включает.
+
+    База поручения обновляется при подготовке сдачи. Ветку проекта могли слить
+    в копию и вручную, а принятый результат сам становится частью этой ветки.
+    """
+    cwd, newest = Path(work["cwd"]), work["base"]
+    merged = git(cwd, "merge-base", "HEAD", work["target"], check=False).stdout.strip()
+    for candidate in (work["integration_commit"], merged):
+        if candidate and _is_ancestor(cwd, candidate, work["target"]) and _is_ancestor(cwd, newest, candidate):
+            newest = candidate
+    return newest
+
+
+def _branch_name(work: dict) -> str:
+    return work["target"].removeprefix("refs/heads/")
+
+
+def _text(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return path.read_bytes().decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+
+
+def _committed_text(cwd: Path, revision: str, name: str) -> str | None:
+    result = git(cwd, "show", f"{revision}:{name}", check=False)
+    return None if result.returncode else result.stdout.removeprefix("\ufeff")
+
+
+def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False,
+                       work: dict | None = None) -> None:
     """Сверить поставку и видимые исполнителю файлы без обновления проекта.
+
+    work — рабочая копия поручения: по её базе правка правил, сделанная самой
+    задачей, отличается от отставания копии.
 
     any_mode — работа уже начата: расхождения, которые целиком объясняет
     переключатель автономности, её не останавливают.
@@ -231,31 +268,58 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
             continue
         label = labels.get(issue["part"], "Скрипты")
         groups.setdefault(label, []).extend(issue["names"])
-    paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
+    hints = ["Попросите пользователя проверить баннеры."] if groups else []
+    rules = {root / name for name in ("AGENTS.md", "CLAUDE.md")
              if (root / name).exists() or (cwd / name).exists()}
+    paths = set(rules)
     if selected:
         missing = scaffold.hooks_unregistered(cwd, cfg)
         if missing:
             groups["Регистрация хуков в рабочей копии"] = missing
+            hints = ["Попросите пользователя проверить баннеры."]
         parts = ["skills", "hooks"]
         if selected["opencode"]:
             parts.append("commands")
         for part in parts:
             paths.update(path for _, path, _ in scaffold.part_targets(root, part, cfg))
+    base, outdated, both = None, [], []
     for path in sorted(paths):
         relative = path.relative_to(root)
         copy = cwd / relative
         if not path.is_file() and not copy.is_file() and selected:
             continue  # Отсутствие в поставке уже перечислено выше.
-        if (not path.is_file() or not copy.is_file()
-                or (path.read_bytes().replace(b"\r\n", b"\n") != copy.read_bytes().replace(b"\r\n", b"\n")
-                    and not (any_mode and scaffold.differ_by_mode(root, path, copy, cfg)))):
-            groups.setdefault("Расхождения в рабочей копии", []).append(str(relative))
+        current, copied = _text(path), _text(copy)
+
+        def same(other: str | None) -> bool:
+            return current == other or (any_mode and scaffold.differ_by_mode(root, path, current, other, cfg))
+
+        if current is not None and same(copied):
+            continue
+        # Без файла правил исполнителю работать нельзя, даже если его удалила сама задача.
+        if work and path in rules and copied is not None:
+            base = base or included_base(work)
+            original = _committed_text(cwd, base, relative.as_posix())
+            if same(original):
+                continue  # Основная папка прежняя, правку внесла задача.
+            if original is not None:
+                (outdated if copied == original else both).append(str(relative))
+                continue
+        groups.setdefault("Расхождения в рабочей копии", []).append(str(relative))
+    if "Расхождения в рабочей копии" in groups:
+        hints.append("Сверьте обе папки перед повтором.")
+    if outdated:
+        groups["Устарели в рабочей папке"] = outdated
+        hints.append("Перенесите обновление этих файлов из основной папки в рабочую и повторите." if any_mode else
+                     f"Зафиксируйте обновление этих файлов в ветке «{_branch_name(work)}» и повторите.")
+    if both:
+        groups["Изменились и в задаче, и в основной папке"] = both
+        hints.append(f"Правки задачи сохранены. Зафиксируйте обновление основной папки в ветке «{_branch_name(work)}», "
+                     "а правки задачи в её ветке. Затем в рабочей папке слейте "
+                     f"«{_branch_name(work)}» в ветку задачи и повторите.")
     if groups:
         details = "\n".join(f"{label}: {', '.join(dict.fromkeys(names))}."
                             for label, names in groups.items())
-        raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n"
-                             "Попросите пользователя проверить баннеры. Сверьте обе папки перед повтором.")
+        raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n{' '.join(hints)}")
 
 
 def refresh_unstarted(work: dict) -> str:
@@ -338,7 +402,7 @@ def prepare(work: dict) -> tuple[str, str, str | None]:
     tip = head(root, work["target"])
     if snapshot(work) != work["review_tree"]:
         raise WorkspaceError("Рабочие файлы изменились после проверки. Передайте результат на проверку заново.")
-    source = commit(cwd, work["review_tree"], work["base"], f"{work['task_id']}: рабочий снимок")
+    source = commit(cwd, work["review_tree"], included_base(work), f"{work['task_id']}: рабочий снимок")
     merged = git(cwd, "merge-tree", "--write-tree", tip, source, check=False)
     if merged.returncode not in {0, 1} or not merged.stdout.splitlines():
         raise WorkspaceError("Git не смог сравнить правки. Нужен Git с поддержкой merge-tree --write-tree.")
