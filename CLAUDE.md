@@ -31,10 +31,10 @@ py taskboard.py --dev          # dev-режим: авто-перезагрузк
 cd taskboard/frontend && npm install && npm run build   # пересборка фронтенда
 cd taskboard/frontend && npm run dev                    # dev-сервер фронта (прокси /api → 127.0.0.1:8765)
 
-# тесты (stdlib unittest), из корня репозитория
-taskboard/.venv/Scripts/python.exe -m unittest discover -s taskboard/tests -t taskboard -v
-# один тест
-taskboard/.venv/Scripts/python.exe -m unittest discover -s taskboard/tests -t taskboard -v -k test_registry
+# тесты (stdlib unittest), из корня репозитория или рабочей копии задачи
+py tools/run_tests.py                  # набор по изменённым файлам, сам делится на части
+py tools/run_tests.py --all            # полный набор, обязателен перед выпуском
+py tools/run_tests.py test_registry    # часть набора: по имени модуля, класса или теста
 cd taskboard/frontend && npm test                       # тесты компонентов (Vitest + jsdom); общий прогон зовёт их сам
 
 py tools/release.py --history  # история выпусков: когда вышла версия и что в неё вошло
@@ -44,6 +44,14 @@ py tools/release.py --history  # история выпусков: когда в�
 - `-t taskboard` в команде тестов обязателен: модули импортируются как `backend.*` (не `taskboard.backend.*`), потому что лаунчер кладёт `taskboard/` в `sys.path`.
 - **Не** используй `uvicorn --reload`: на Windows в связке с watchdog/SSE он зависает при перезапуске, поэтому reload реализован своим супервизором (`taskboard.py:dev_supervisor`).
 - Тесты компонентов фронта — `*.test.jsx` рядом с компонентом (`src/`), Vitest + jsdom + Testing Library. Общий прогон запускает их через `test_frontend_components`; без `node` или `node_modules` они пропускаются с причиной. Подменяется только сеть (`fetch`) и то, чего нет в jsdom (`scrollIntoView`).
+- **Прогоняй тесты через `tools/run_tests.py`**, делить набор вручную не нужно. Тесты
+  диспетчера идут, только если правки касаются его, его скриптов или правил: обычный прогон
+  занимает чуть больше минуты, полный — около трёх. О пропуске прогон пишет сам. **Перед
+  выпуском прогон с `--all` обязателен.**
+- Прогон проваливают падение, зависание (120 с, со стеком), тест дольше 15 с в одиночку,
+  тест, собранный дважды, и превышение бюджета: 120 с обычный набор, 240 с полный. Долгий
+  тест сначала удешеви. Если цена неустранима, пометь его `@slow("причина")` из `tests.slow`.
+  Репозиторий для теста бери готовым: `tests.git_sample.repository`.
 - Линтера, тайпчека и CI нет. Проверяй изменения запуском сервера.
 - **Про выпуски не гадай по коммитам:** `tools/release.py --history` отдаёт JSON — версия, тег,
   время выпуска и состав задач, от свежего к старому. Скрипт только читает git; в поставку
@@ -51,7 +59,7 @@ py tools/release.py --history  # история выпусков: когда в�
 
 ## Как проверяется поведение
 
-- API бэкенда и операции автозапуска → unittest через обработчики API и публичные операции, с изолированными внешними зависимостями: `taskboard/.venv/Scripts/python.exe -m unittest discover -s taskboard/tests -t taskboard -v`.
+- API бэкенда и операции автозапуска → unittest через обработчики API и публичные операции, с изолированными внешними зависимостями: `py tools/run_tests.py`.
 - Экран → компонентные автотесты React через Testing Library + Vitest/jsdom, подменяется только сеть: `npm test` в `taskboard/frontend`; входят и в общий прогон Python.
 - Ошибки запуска без консоли → автотест настоящего дочернего процесса и файла лога: `test_server_log.py` в общем прогоне.
 - Настоящая настройка автозапуска Windows и вход в систему → вручную: вход прерывает рабочую сессию и не воспроизводится раннером проекта.

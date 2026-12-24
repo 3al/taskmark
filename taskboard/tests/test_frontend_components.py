@@ -19,6 +19,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.slow import slow
+
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 DIST = FRONTEND / "dist"
 
@@ -81,6 +83,7 @@ REASON = skip_reason(FRONTEND, NODE)
 class ComponentTestsTest(unittest.TestCase):
     """Прогон тестов компонентов из общего прогона."""
 
+    @slow("весь набор тестов компонентов одним запуском Vitest")
     def test_components_pass(self) -> None:
         done = run_vitest(FRONTEND)
         self.assertEqual(done.returncode, 0,

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from backend import app as api, config, dispatch
 from backend.agents.codex import CodexAgent
 from tests import test_dispatch
+from tests.slow import slow
 
 Base = test_dispatch.DispatchTest
 FIRST, SECOND, THIRD = "TASK-042", "TASK-041", "TASK-043"
@@ -180,38 +181,43 @@ class IntegrationQueueTest(unittest.TestCase):
         self.complete_delivery(SECOND)
         self.assertEqual(self.git("show", "dev:message.txt"), f"{FIRST}\n{SECOND}")
 
-    def test_stopped_executor_passes_the_place_and_checks_again(self):
-        def ask():
-            self.deliver("question", FIRST, "Какой вариант?")
+    def check_place_is_passed_after(self, stop):
+        self.executors(FIRST, SECOND)
+        self.deliver("prepare", FIRST)
+        self.deliver("checked", FIRST, "Проверено")
+        self.deliver("prepare", SECOND)
+        self.finish_turn(SECOND)
+        stop()
+        self.ticks(4)
+        self.assertEqual(self.place(SECOND), ("active", 0, SECOND))
+        self.assertIsNone(self.place(FIRST))
+        self.assertEqual(len(self.wakeups(SECOND)), 1)
 
+    def test_question_passes_the_place(self):
+        self.check_place_is_passed_after(lambda: self.deliver("question", FIRST, "Какой вариант?"))
+
+    def test_pause_passes_the_place(self):
         def pause():
             self.task(FIRST, "development", "paused: Ждём решение\n")
             self.finish_turn(FIRST)
 
+        self.check_place_is_passed_after(pause)
+
+    def test_usage_limit_passes_the_place(self):
         def limit():
-            session = self.sessions[FIRST]
             self.finish_turn(FIRST, "failed")
-            self.codex.threads[session]["turns"][-1]["error"] = {
+            self.codex.threads[self.sessions[FIRST]]["turns"][-1]["error"] = {
                 "message": "Usage limit reached", "codexErrorInfo": "usageLimitExceeded"}
 
-        stops = {"вопрос": ask, "пауза": pause, "лимит": limit,
-                 "обрыв": lambda: self.finish_turn(FIRST, "interrupted"),
-                 "ход без сдачи": lambda: self.finish_turn(FIRST)}
-        for name, stop in stops.items():
-            with self.subTest(name):
-                self.doCleanups()
-                self.setUp()
-                self.executors(FIRST, SECOND)
-                self.deliver("prepare", FIRST)
-                self.deliver("checked", FIRST, "Проверено")
-                self.deliver("prepare", SECOND)
-                self.finish_turn(SECOND)
-                stop()
-                self.ticks(4)
-                self.assertEqual(self.place(SECOND), ("active", 0, SECOND))
-                self.assertIsNone(self.place(FIRST))
-                self.assertEqual(len(self.wakeups(SECOND)), 1)
+        self.check_place_is_passed_after(limit)
 
+    def test_interruption_passes_the_place(self):
+        self.check_place_is_passed_after(lambda: self.finish_turn(FIRST, "interrupted"))
+
+    def test_turn_without_delivery_passes_the_place(self):
+        self.check_place_is_passed_after(lambda: self.finish_turn(FIRST))
+
+    @slow("три исполнителя подряд сдают работу через настоящий Git, порядок сдачи и проверяется")
     def test_returned_executor_joins_the_end_and_repeats_the_check(self):
         self.executors(FIRST, SECOND, THIRD)
         self.deliver("prepare", FIRST)

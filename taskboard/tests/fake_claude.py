@@ -11,6 +11,18 @@ def emit(**event):
     sys.stdout.flush()
 
 
+def save(path, history):
+    """Заменить файл целиком: тест читает его, не дожидаясь конца записи."""
+    ready = path.with_suffix(".new")
+    ready.write_text(json.dumps(history, ensure_ascii=False), "utf-8")
+    for _ in range(100):
+        try:
+            return ready.replace(path)
+        except PermissionError:  # Windows не заменяет файл, который сейчас читают
+            time.sleep(.02)
+    sys.exit("Не удалось сохранить историю")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     args = sys.argv[1:]
@@ -40,7 +52,7 @@ def main():
     lifecycle("started")
     emit(type="system", subtype="init", session_id=session, model="claude-test", cwd=os.getcwd())
     history.append({"uuid": uid, "text": text, "cwd": os.getcwd(), "args": args, "env": dict(os.environ)})
-    transcript.write_text(json.dumps(history, ensure_ascii=False), "utf-8")
+    save(transcript, history)
     replay()
     sys.stdout.write("посторонняя строка\n")
     if "РАБОТАЙ" in text:

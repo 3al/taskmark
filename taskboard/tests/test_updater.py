@@ -32,6 +32,8 @@ class Base(unittest.TestCase):
         patches = [
             mock.patch.object(updater, "GLOBAL_DIR", root),
             mock.patch.object(updater, "CACHE_FILE", root / "update.json"),
+            # Список изменений загружается отдельным запросом, мимо `fetch`
+            mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("сети нет")),
         ]
         for p in patches:
             p.start()

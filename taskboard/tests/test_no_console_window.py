@@ -16,17 +16,16 @@ Windows выделяет консольному приложению собст�
 from __future__ import annotations
 
 import ast
+import runpy
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from backend.proc import no_window_flags  # noqa: E402
-
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND = ROOT / "backend"
+# Отдельная копия модуля: в самом прогоне флаг снят ради скорости (tests/__init__.py)
+no_window_flags = runpy.run_path(str(BACKEND / "proc.py"))["no_window_flags"]
 LAUNCHER = ROOT.parent / "taskboard.py"
 
 # Где консоль есть у самого родителя, и прятать нечего. Ключ — имя функции,
