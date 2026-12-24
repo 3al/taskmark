@@ -762,7 +762,7 @@ class Store:
             return True
         if queue["state"] != "active":
             return False
-        db.execute("UPDATE dispatch_queues SET current_run = ? WHERE id = ?", (run["id"], queue["id"]))
+        db.execute("UPDATE dispatch_queues SET current_run = ?, detail = NULL WHERE id = ?", (run["id"], queue["id"]))
         return True
 
     def take_place(self, run: dict) -> bool:
@@ -874,7 +874,7 @@ class Store:
             existing = self._active_in(db, tasks_dir, task_id)
             if existing:
                 return existing
-            if self._open_queue(db, tasks_dir):
+            if self._holding_queue(db, tasks_dir):
                 raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
             return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
                                  lead_harness=lead_harness, harness=harness)
@@ -1515,6 +1515,24 @@ class Store:
             SELECT * FROM dispatch_queues WHERE tasks_dir = ? AND state <> 'finished'
         """, (str(tasks_dir),)).fetchone()
 
+    @staticmethod
+    def _awaited_in_queue(db, queue_id: int):
+        """Поручение прохода, которое на паузе или ждёт лимита и ещё вернётся в него."""
+        return db.execute(f"""
+            SELECT task_id, state, detail FROM dispatch_runs WHERE queue_id = ?
+                AND resolution IS NOT 'queue_invalidated' AND (state = '{SUSPENDED}' OR {WAITS_LIMIT})
+            ORDER BY id LIMIT 1
+        """, (queue_id,)).fetchone()
+
+    @staticmethod
+    def _holding_queue(db, tasks_dir: Path):
+        """Проход, которому ещё есть что выдавать. Ждущий только свою задачу проект не держит."""
+        queue = Store._open_queue(db, tasks_dir)
+        if (queue and queue["state"] == "active" and queue["current_run"] is None and queue["candidate"] is None
+                and Store._awaited_in_queue(db, queue["id"])):
+            return None
+        return queue
+
     def start_queue(self, tasks_dir: Path, source: str, request_id: str, mode: str, task_ids: list[str],
                     max_tasks: int | None, text: str, context: str, constraints: str,
                     lead_harness: str = DEFAULT_HARNESS) -> dict:
@@ -1530,10 +1548,14 @@ class Store:
                                       ("mode", "task_ids", "max_tasks", "request", "context", "constraints")):
                     raise DispatchError("Этот идентификатор уже использован для другого запроса.")
                 return self._queue_view(db, queue)
-            if self._open_queue(db, tasks_dir):
+            if self._holding_queue(db, tasks_dir):
                 raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
             if not enabled(tasks_dir) or not ADAPTERS[lead_harness].trusted(tasks_dir.parent):
                 raise DispatchError("Включите автономность и откройте чат в доверенной папке проекта.")
+            if waiting := self._open_queue(db, tasks_dir):
+                task_id = self._awaited_in_queue(db, waiting["id"])["task_id"]
+                self._finish_queue(db, waiting["id"],
+                                   f"Проход завершён, начат новый. {task_id} продолжится отдельным поручением.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
                                              mode, task_ids, max_tasks, request, context, constraints)
@@ -1616,6 +1638,21 @@ class Store:
         """, (detail, queue_id))
         Store._queue_event(db, queue_id, "queue_finished", detail)
 
+    @staticmethod
+    def _end_queue(db, queue, detail: str) -> None:
+        """Завершить проход или дождаться его задачи, которая на паузе или ждёт лимита."""
+        run = Store._awaited_in_queue(db, queue["id"])
+        if run is None:
+            Store._finish_queue(db, queue["id"], detail)
+            return
+        reason = f"она на паузе: {run['detail']}" if run["state"] == SUSPENDED else "исчерпан лимит"
+        waits = f"Проход ждёт {run['task_id']}, {reason}"
+        if queue["current_run"] or queue["candidate"] or queue["detail"] != waits:
+            db.execute("""
+                UPDATE dispatch_queues SET detail = ?, current_run = NULL, candidate = NULL,
+                    proposal_id = NULL, approved = 0 WHERE id = ?
+            """, (waits, queue["id"]))
+
     def active_queues(self) -> list[int]:
         if not self.path.is_file():
             return []
@@ -1644,7 +1681,7 @@ class Store:
             if queue["state"] == "paused":
                 return
             if queue["max_tasks"] is not None and len(history) >= queue["max_tasks"]:
-                self._finish_queue(db, queue_id, "Проход завершён. Достигнут предел запусков.")
+                self._end_queue(db, queue, "Проход завершён. Достигнут предел запусков.")
                 return
             if current:
                 db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
@@ -1658,7 +1695,7 @@ class Store:
                 return
             candidate = _queue_candidate(db, queue, history)
             if not candidate:
-                self._finish_queue(db, queue_id, "Проход завершён. В To Do нет доступных задач в заданных границах.")
+                self._end_queue(db, queue, "Проход завершён. В To Do нет доступных задач в заданных границах.")
                 return
             task_id, title = candidate
             if queue["mode"] == "confirm":
@@ -1666,7 +1703,7 @@ class Store:
                     proposal = self._queue_event(db, queue_id, "queue_proposal",
                                                  f"Подтвердите запуск {task_id} · {title}.", task_id)
                     db.execute("""
-                        UPDATE dispatch_queues SET candidate = ?, proposal_id = ?, approved = 0 WHERE id = ?
+                        UPDATE dispatch_queues SET candidate = ?, proposal_id = ?, approved = 0, detail = NULL WHERE id = ?
                     """, (task_id, proposal, queue_id))
                     return
                 if not queue["approved"]:
@@ -1686,7 +1723,7 @@ class Store:
                                 queue["context"], f"{scope}\n{queue['constraints']}".strip(), work, queue_id=queue_id,
                                 lead_harness=queue["lead_harness"])
             db.execute("""
-                UPDATE dispatch_queues SET current_run = ?, candidate = NULL, proposal_id = NULL, approved = 0
+                UPDATE dispatch_queues SET current_run = ?, candidate = NULL, proposal_id = NULL, approved = 0, detail = NULL
                 WHERE id = ?
             """, (run["id"], queue_id))
 
@@ -2402,7 +2439,7 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     if run is None:
         if store.path.is_file():
             with store.connection() as db:
-                if store._open_queue(db, tasks_dir):
+                if store._holding_queue(db, tasks_dir):
                     raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
         if work is None and not enabled(tasks_dir):
             return {"route": "local"}
