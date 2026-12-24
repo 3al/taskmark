@@ -2567,7 +2567,7 @@ def workspace_view(tasks_dir: Path, task_id: str) -> dict | None:
 def _dialogue_entry(kind: str, entry: dict) -> dict:
     kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
     return {"kind": kind, "id": entry["id"], "text": entry["text"],
-            **{key: entry[key] for key in ("state", "detail") if entry.get(key)}}
+            **{key: entry[key] for key in ("state", "detail", "source") if entry.get(key)}}
 
 
 def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
@@ -2579,7 +2579,9 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
         kind = event["kind"]
         event_id = event["id"]
         if kind in {"question", "recovery_question"}:
-            dialogue.append(((event_id, 0), _dialogue_entry("question", event)))
+            # Вопрос о восстановлении задаёт ведущий, остальные — исполнитель.
+            author = {"source": "lead"} if kind == "recovery_question" else {}
+            dialogue.append(((event_id, 0), _dialogue_entry("question", {**event, **author})))
         elif kind in DIALOGUE_EVENTS:
             entry = by_event.get(event_id) if kind == "message" else event
             if entry:
@@ -3211,6 +3213,12 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
     return {"dispatch": snapshot(store.find(tasks_dir, task_id))}
 
 
+def _decision_note(task_id: str) -> str:
+    return (f'запиши в карточку само решение, а не копию сообщения: `py tasks/set_status.py {task_id} '
+            '--note "решение" --from-user --agent "твоя модель"`. Бери только то, что относится к задаче, '
+            "и ничего не добавляй от имени пользователя")
+
+
 def _prompt(run: dict) -> str:
     task_id = run["task_id"]
     command = f"tasks/set_status.py dispatch"
@@ -3236,8 +3244,8 @@ def _prompt(run: dict) -> str:
             "Разреши конфликт только здесь и запусти проверки. "
             "Индекс, слияние и коммит обработает Taskmark. "
             f"Если нужно выбрать поведение, сохрани вопрос через `py {command} question {task_id} "
-            '"текст" --request-id ID`. После ответа запиши его дословно в комментарии и закрой '
-            f"вопрос через `py {command} resolve {task_id}` с текущими ID и версией. "
+            f'"текст" --request-id ID`. После ответа {_decision_note(task_id)}. Затем закрой вопрос через '
+            f'`py {command} resolve {task_id} "та же строка"` с текущими ID и версией. '
             f"Если принятое поведение сохранилось, выполни `py {command} reconciled {task_id} "
             f'"проверки"`. Если поведение изменилось, выполни `py {command} recheck {task_id} '
             '"проверки"` для повторной приёмки. Не меняй статус карточки и основное рабочее дерево. '
@@ -3259,8 +3267,8 @@ def _prompt(run: dict) -> str:
         '"причина" --request-id ID`. '
         f"Открытый вопрос можно прочитать через `py {command} status {task_id}`. "
         "Если нужен встречный вопрос, сохрани его текст той же командой question. "
-        "Когда пользователь действительно принял решение, запиши дословную строку в комментарий задачи "
-        f"и вызови `py {command} resolve {task_id} \"та же строка\" --question-id ID --question-version ВЕРСИЯ`, "
+        f"Когда пользователь действительно принял решение, {_decision_note(task_id)}. "
+        f"Затем вызови `py {command} resolve {task_id} \"та же строка\" --question-id ID --question-version ВЕРСИЯ`, "
         "взяв question_id и question_version из текущего состояния. "
         f"После успешных проверок перед сдачей запиши их результат через `py {command} checked {task_id} \"проверки\"`. "
         f"Перед сменой статуса на Testing запиши короткий итог для ведущего через "
@@ -4106,7 +4114,8 @@ class Worker:
             if reply["question_kind"] == "recovery_question":
                 message = (
                     "Ведущий согласовал с человеком следующий шаг для исходного поручения. "
-                    "Сверь карточку, границы задачи и имеющиеся правки. Сохрани ответ человека дословно и закрой вопрос. "
+                    "Сверь карточку, границы задачи и имеющиеся правки. "
+                    f"Когда решение ясно, {_decision_note(run['task_id'])}. Затем закрой вопрос. "
                     f"Учитывай ранее отклонённые действия и действующие ограничения {agent_name(run)}.\n\n"
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )

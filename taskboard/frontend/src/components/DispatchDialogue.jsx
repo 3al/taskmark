@@ -124,6 +124,17 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
   )
 }
 
+const AUTHORS = {
+  agent: { label: 'Агент', block: 'bg-[#191919]', text: 'text-[#fcd566]' },
+  lead: { label: 'Ведущий', block: 'bg-[#251c33]', text: 'text-[#c4a0ff]' },
+  user: { label: 'Вы', block: 'bg-[#122536]', text: 'text-[#7dd3fc]' },
+}
+
+function entryAuthor(entry) {
+  if (entry.source === 'lead') return AUTHORS.lead
+  return ['question', 'reaction', 'agent'].includes(entry.kind) ? AUTHORS.agent : AUTHORS.user
+}
+
 function DialogueEntries({ entries, agent, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
@@ -133,14 +144,13 @@ function DialogueEntries({ entries, agent, label = 'Диалог с исполн
   return (
     <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 space-y-2 overflow-y-auto p-2.5">
       {entries.map((entry) => {
-        const fromAgent = ['question', 'reaction', 'agent'].includes(entry.kind)
+        const author = entryAuthor(entry)
         const state = (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
         return (
-          <li key={entry.id} className={`rounded-md px-3 py-2 ${fromAgent ? 'bg-[#191919]' : 'bg-[#122536]'}`}>
+          <li key={entry.id} className={`rounded-md px-3 py-2 ${author.block}`}>
             <div className="flex flex-wrap gap-x-2">
-              <span className={`font-semibold ${fromAgent ? 'text-[#fcd566]' : 'text-[#7dd3fc]'}`}>
-                {fromAgent ? 'Агент' : 'Вы'}
-              </span>
+              <span className={`font-semibold ${author.text}`}>{author.label}</span>
+              {entry.source === 'telegram' && <span className="text-zinc-400">Из Telegram</span>}
               {state && <span className="text-zinc-400">{state}</span>}
               {entry.detail && <span className="text-zinc-400">{entry.detail}</span>}
             </div>

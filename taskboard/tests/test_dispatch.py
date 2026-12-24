@@ -1410,6 +1410,29 @@ class DispatchTest(unittest.TestCase):
         self.assertIn(" · Codex (исполнитель, автономный режим включён) · начал работу\n", notes)
         self.assertIn(" · скрипт (Codex, исполнитель, автономный режим включён) · To Do → Development\n", notes)
 
+    def test_user_decision_is_signed_apart_from_the_agent_who_recorded_it(self):
+        executor = self.launch()
+        decision = "давай пока автоматические"
+        for source in (executor, "sender", "other"):
+            self.run_script("TASK-042", "--note", decision, "--from-user", "--agent", "Codex", source=source)
+
+        card = self.tasks / "TASK-042-fixture.md"
+        notes = card.read_text(encoding="utf-8").split("## Комментарии\n", 1)[1]
+        for role in ("исполнитель, ", "ведущий, ", ""):
+            self.assertIn(f" · решение пользователя (записал Codex, {role}автономный режим включён) · {decision}\n", notes)
+        panel = [event["text"] for event in api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]]
+        self.assertIn(f"Решение пользователя: {decision}", panel)
+
+        target = self.open_reply_target(executor)
+        self.request_run("resolve", decision, executor, question_id=target["question_id"],
+                         question_version=target["question_version"])
+        self.assertIsNone(self.state()["question"])
+
+    def test_from_user_needs_a_note(self):
+        self.task("TASK-042")
+        self.run_script("TASK-042", "development", "--from-user", "--agent", "Codex", expected_exit=2)
+        self.assertEqual(self.task_status("TASK-042"), "todo")
+
     def test_agent_notes_keep_role_and_capture_mode_after_switch(self):
         executor = self.launch()
         self.run_script("TASK-042", "--note", "до переключения", "--agent", "Codex", source=executor)
@@ -3136,6 +3159,31 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual([entry["text"] for entry in dialog],
                          ["Какой цвет?", "Берём синий", "Какой оттенок?", "Лазурный"])
         self.assertEqual([target for target, _ in self.codex.sent], [session, session, session])
+
+    def test_dialogue_names_the_source_of_each_reply(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        for number, source in enumerate(("board", "lead", "telegram"), 1):
+            target = self.open_reply_target(session, f"Вопрос {number}", f"q{number}")
+            dispatch.send_reply(self.tasks, "TASK-042", target["run_id"], session, target["question_id"],
+                                target["question_version"], source, f"reply-{number}", f"Ответ {number}", "sender")
+        expected = [("question", None), ("reply", "board"), ("question", None), ("reply", "lead"),
+                    ("question", None), ("reply", "telegram")]
+        panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        for dialogue in (self.state()["dialogue"], panel["dialogue"]):
+            self.assertEqual([(entry["kind"], entry.get("source")) for entry in dialogue], expected)
+
+    def test_executor_is_told_to_record_the_decision_instead_of_a_copy(self):
+        self.launch()
+        prompts = [self.codex.sent[0][1]]
+        run = dispatch.store.find(self.tasks, "TASK-042")
+        for harness in ("codex", "claude"):
+            for kind in ("development", "conflict"):
+                prompts.append(dispatch._prompt({**run, "harness": harness, "kind": kind}))
+        for prompt in prompts:
+            self.assertIn("--from-user", prompt)
+            self.assertIn("не копию сообщения", prompt)
+            self.assertNotIn("дословн", prompt)
 
     def test_simultaneous_replies_claim_one_slot_and_resolve_prevents_late_delivery(self):
         session = self.launch()

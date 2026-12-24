@@ -806,6 +806,27 @@ test('диспетчер показывает цветные блоки репл
   expect(thread.textContent).not.toContain('file:///')
 })
 
+test('диалог подписывает ответы с доски, от ведущего и из Telegram', async () => {
+  const { dashboard } = mockDispatcher()
+  const [run] = dashboard.projects[0].runs
+  run.dialogue.push(
+    { kind: 'reply', id: 'r1', text: 'Ответ с доски', source: 'board' },
+    { kind: 'reply', id: 'r2', text: 'Ответ ведущего', source: 'lead' },
+    { kind: 'reply', id: 'r3', text: 'Ответ из чата', source: 'telegram' },
+    { kind: 'question', id: 'q4', text: 'Вопрос ведущего', source: 'lead' })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const thread = within(dialog.getByRole('list', { name: 'Диалог с исполнителем' }))
+  const header = text => thread.getByText(text).closest('li').firstElementChild
+  expect(header('Подтверждаете правку?').textContent).toBe('Агент')
+  expect(header('Ответ с доски').textContent).toBe('Вы')
+  expect(header('Ответ из чата').textContent).toBe('ВыИз Telegram')
+  for (const text of ['Ответ ведущего', 'Вопрос ведущего']) {
+    expect(header(text).textContent).toBe('Ведущий')
+    expect(header(text).firstElementChild.classList.contains('text-[#c4a0ff]')).toBe(true)
+  }
+})
+
 test('подсказки диспетчера используют SVG, шапка скрывает отчёт, сохраняя вопрос и причину остановки', async () => {
   const { dashboard } = mockDispatcher()
   const [first, ready] = dashboard.projects[0].runs

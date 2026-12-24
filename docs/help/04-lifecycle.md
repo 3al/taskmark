@@ -138,6 +138,7 @@ py tasks/set_status.py TASK-004 --position 2      # 2-е место в своё�
 py tasks/set_status.py TASK-004 --after TASK-002  # сразу за TASK-002
 py tasks/set_status.py --changelog                # тексты утверждённого выпуска
 py tasks/set_status.py TASK-004 --note "суть" --agent "Имя (модель)"
+py tasks/set_status.py TASK-004 --note "решение" --from-user --agent "Имя (модель)"   # решение пользователя
 py tasks/set_status.py TASK-004 testing --via handoff-task   # переход, который ведёт скилл
 py tasks/set_status.py TASK-004 testing --manual "причина"   # переход в обход скилла
 py tasks/set_status.py TASK-004 --confirm verified "что сказал человек"
