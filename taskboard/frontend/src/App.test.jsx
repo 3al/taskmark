@@ -1,5 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import App from './App'
 import { setTabProject } from './api'
 
@@ -8,6 +10,8 @@ const loading = 'Загрузка проектов…'
 const noProject = '— проект не выбран —'
 const boardLoading = 'Загрузка доски…'
 const boardUnavailable = 'Доска недоступна'
+
+const licenseText = readFileSync(join(process.cwd(), '..', '..', 'LICENSE'), 'utf-8')
 
 const jsonResponse = (data) => ({ ok: true, json: async () => data })
 
@@ -48,7 +52,7 @@ function mockNetwork({
       case '/api/update/status':
         return jsonResponse({ update_available: false })
       case '/api/license':
-        return { ok: true, text: async () => '# PolyForm Small Business License 1.0.0\n\nТекст **лицензии**.' }
+        return { ok: true, text: async () => licenseText }
       case '/api/brainstorm':
         return jsonResponse({ items: [], results: {} })
       default:
@@ -1124,15 +1128,23 @@ test('из шапки открываются сведения о Taskmark, Escap
   expect(about.getByText('Версия 1.42.0')).toBeTruthy()
   expect(about.getByRole('link', { name: 'Исходный код' }).href)
     .toBe('https://github.com/3al/taskmark')
-  const license = about.getByRole('button', { name: 'PolyForm Small Business 1.0.0' })
+  expect(about.getByText(/^Бесплатно для людей и компаний любого размера, включая автономный режим/)).toBeTruthy()
+  expect(about.getByText(/^Нельзя коммерчески предлагать другим/)).toBeTruthy()
+  expect(about.getByText(/условия следующих версий могут отличаться/)).toBeTruthy()
+  const license = about.getByRole('button', { name: 'Business Source License 1.1' })
   await act(async () => { fireEvent.click(license) })
-  expect(await about.findByRole('heading', { name: 'PolyForm Small Business License 1.0.0' })).toBeTruthy()
-  expect(about.getByText('лицензии')).toBeTruthy()
-  expect(about.queryByText(/# PolyForm/)).toBeNull()
+  const text = await about.findByRole('region', { name: 'Текст лицензии' })
+  // Параметры — отдельные абзацы, обязательства — список: отступ в файле сделал бы из них код
+  const paragraphs = [...text.querySelectorAll('p')].map((p) => p.textContent)
+  for (const name of ['Licensor', 'Licensed Work', 'Additional Use Grant', 'Change Date', 'Change License']) {
+    expect(paragraphs.filter((p) => p.startsWith(`${name}: `))).toHaveLength(1)
+  }
+  expect(within(text).getAllByRole('listitem')).toHaveLength(4)
+  expect(text.querySelector('pre')).toBeNull()
   expect(about.queryByRole('link', { name: 'Исходный код' })).toBeNull()
 
   fireEvent.click(about.getByRole('button', { name: 'Назад к сведениям о проекте' }))
-  expect(about.queryByRole('heading', { name: 'PolyForm Small Business License 1.0.0' })).toBeNull()
+  expect(about.queryByRole('region', { name: 'Текст лицензии' })).toBeNull()
   expect(about.getByText('Taskmark')).toBeTruthy()
   expect(about.getByText('Поддержать проект')).toBeTruthy()
   expect(about.getByRole('link', { name: 'Исходный код' }).href)

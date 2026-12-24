@@ -9,6 +9,7 @@ release.json, верхняя секция CHANGELOG.md и git-тег. Без CI 
 репозитория у пользователя нет. Дубль без проверки разъедется, отсюда сверка.
 """
 
+import hashlib
 import json
 import re
 import unittest
@@ -76,12 +77,28 @@ class TestChangelog(unittest.TestCase):
 class TestLicense(unittest.TestCase):
     """Файл лицензии — часть поставки: без него условия использования не заданы."""
 
-    def test_лицензия_на_месте(self):
-        license_file = ROOT / "LICENSE"
-        self.assertTrue(license_file.is_file(), "нет файла LICENSE в корне")
-        text = license_file.read_text(encoding="utf-8")
-        self.assertIn("PolyForm Small Business License 1.0.0", text)
-        self.assertIn("Required Notice:", text)
+    # Официальный текст BUSL 1.1 из каталога SPDX, пробелы и переносы сведены к одному
+    # пробелу. Менять можно только параметры: этого требует сам текст лицензии.
+    OFFICIAL_SHA256 = "17c024314a81ee56e00897c96c92b864dc50d9622e988882b917a3b9e3051c72"
+    PARAMETERS = ("Licensor", "Licensed Work", "Additional Use Grant",
+                  "Change Date", "Change License")
+
+    def setUp(self):
+        text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        found = re.fullmatch(r"(?P<head>.*?)^Parameters$(?P<parameters>.*?)(?P<terms>^Terms$.*)",
+                             text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(found, "в LICENSE нет разделов Parameters и Terms")
+        self.official = found["head"] + found["terms"]
+        self.parameters = found["parameters"]
+
+    def test_официальный_текст_не_изменён(self):
+        text = " ".join(self.official.split())
+        self.assertEqual(hashlib.sha256(text.encode("utf-8")).hexdigest(), self.OFFICIAL_SHA256)
+
+    def test_параметры_заполнены(self):
+        names = "|".join(self.PARAMETERS)
+        filled = re.findall(rf"^({names}): +\S", self.parameters, re.MULTILINE)
+        self.assertEqual(tuple(filled), self.PARAMETERS)
 
 
 if __name__ == "__main__":
