@@ -86,16 +86,20 @@ def _minutes(seconds: float) -> str:
     return f"{hours} ч {minutes} мин" if hours else f"{minutes} мин"
 
 
+def _ago(seconds: float) -> str:
+    return "только что" if seconds < 60 else f"{_minutes(seconds)} назад"
+
+
 def describe(state: dict, now: float) -> str:
     started = f"Ход идёт {_minutes(now - state['started'])}" if state["started"] else "Начало хода неизвестно"
-    acted = (f"последнее действие {_minutes(now - state['acted'])} назад" if state["acted"]
+    acted = (f"последнее действие {_ago(now - state['acted'])}" if state["acted"]
              else "время последнего действия неизвестно")
     subject = f": {state['text']}" if state["command"] else ""
     if state["mark"] == "turn_silent":
         return f"Нет признаков жизни {_minutes(now - max(state['alive'], state['floor']))}. {started}, {acted}{subject}."
     alive = ("Работают ли её программы, неизвестно." if state["programs"] is None
              else "Ход жив, её программы работают." if state["programs"] else
-             f"Её программы работали {_minutes(now - state['alive'])} назад.")
+             f"Её программы работали {_ago(now - state['alive'])}.")
     return f"Долгая команда, {_minutes(now - max(state['since'], state['floor']))}{subject}. {alive} {started}, {acted}."
 
 

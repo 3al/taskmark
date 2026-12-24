@@ -5,9 +5,14 @@ export const ACTIVITY_MARKS = { silent: 'Нет признаков жизни', 
 const STALE = 60
 
 function duration(seconds) {
-  const total = Math.max(0, Math.floor(seconds / 60))
+  if (seconds < 60) return 'меньше минуты'
+  const total = Math.floor(seconds / 60)
   const hours = Math.floor(total / 60)
   return hours ? `${hours} ч ${total % 60} мин` : `${total} мин`
+}
+
+function ago(seconds) {
+  return seconds < 60 ? 'только что' : `${duration(seconds)} назад`
 }
 
 function programs(activity) {
@@ -26,7 +31,7 @@ export default function TurnActivity({ activity }) {
   const stale = now - activity.checked > STALE
   const moment = stale ? activity.checked : now
   const worked = activity.started ? `Работает ${duration(moment - activity.started)}` : 'Начало хода неизвестно'
-  const acted = activity.acted ? `последнее действие ${duration(moment - activity.acted)} назад`
+  const acted = activity.acted ? `последнее действие ${ago(moment - activity.acted)}`
     : 'время последнего действия неизвестно'
   const state = programs(activity)
   return (

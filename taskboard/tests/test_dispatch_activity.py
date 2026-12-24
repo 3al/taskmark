@@ -140,6 +140,15 @@ class CodexActivityTest(Clock, unittest.TestCase):
             self.minutes(40)
             self.assertEqual(self.alarms(), [])
 
+    def test_event_calls_a_fresh_action_recent(self):
+        self.item()
+        self.minutes(15)
+        self.turn["items"].append({"type": "agentMessage", "id": "message", "text": "Жду тесты"})
+        self.minutes(1)
+        event = self.request_run("status")["dispatch"]["events"][-1]["text"]
+        self.assertIn("последнее действие только что", event)
+        self.assertNotIn(" 0 мин", event)
+
     def test_lost_connection_does_not_repeat_the_event(self):
         self.minutes(11)
         with patch.object(self.codex, "read", side_effect=test_dispatch.dispatch_codex.Unavailable):
