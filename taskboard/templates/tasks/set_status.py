@@ -916,6 +916,7 @@ NOTE_RE = re.compile(r"^- \*\*(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\*\* · [^·]+ · .
 # расходиться форматам нельзя — историю читают разбором и рисуют одинаково.
 TRANSITION_TEXT = "{was} → {now}"
 SCRIPT_SOURCE = "скрипт"
+USER_DECISION = "решение пользователя"
 # Тот же источник, но мимо скилла момента. Зеркало `backend/notes.py`
 MANUAL_SOURCE = "скрипт вручную"
 
@@ -1075,12 +1076,14 @@ def _insert_notes_section(lines: list[str]) -> list[str]:
 
 
 def add_note(tasks_dir: Path, task_id: str, text: str,
-             agent: str | None = None, *, annotate_agent: bool = False, link: dict | None = None) -> dict:
+             agent: str | None = None, *, annotate_agent: bool = False, link: dict | None = None,
+             from_user: bool = False) -> dict:
     """Дописать комментарий в конец секции «Комментарии».
 
     agent обязателен: модель — единственное, чего скрипт про агента не знает,
     а копирование её из соседней строки как раз и делает историю ложной.
     annotate_agent добавляет метки к явному комментарию из --note.
+    from_user подписывает строку решением пользователя, agent — тот, кто её записал.
     """
     tasks_dir = Path(tasks_dir)
     path = find_task_file(tasks_dir, task_id)
@@ -1099,7 +1102,8 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
 
     if annotate_agent:
         link = _note_run(tasks_dir, task_id)
-        agent = f"{agent} ({_agent_note_labels(tasks_dir, link)})"
+        labels = _agent_note_labels(tasks_dir, link)
+        agent = f"{USER_DECISION} (записал {agent}, {labels})" if from_user else f"{agent} ({labels})"
     note = f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · {agent} · {text}"
 
     lines = _rename_legacy_notes(path.read_text(encoding="utf-8").splitlines())
@@ -1121,7 +1125,8 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if link:
-        _publish_note(link, text, automatic=not annotate_agent)
+        reported = f"{USER_DECISION.capitalize()}: {text}" if from_user else text
+        _publish_note(link, reported, automatic=not annotate_agent)
     return {"ok": True, "task": task_id, "file": path.name, "note": note,
             "warnings": check_task_file(path)}
 
@@ -4267,6 +4272,8 @@ def main() -> None:
                         help="Снять подтверждение, не двигая задачу (без значения — все)")
     parser.add_argument("--note", metavar="ТЕКСТ", default=None,
                         help="Дописать комментарий (время — системное, строка — в конец)")
+    parser.add_argument("--from-user", action="store_true",
+                        help="Текст --note — решение пользователя, а --agent его только записал")
     parser.add_argument("--agent", default=None,
                         help="Кто меняет статус (попадёт в строку доски); при --note — модель")
     parser.add_argument("--position", metavar="start|end|N", default=None,
@@ -4294,6 +4301,8 @@ def main() -> None:
     parser.add_argument("--tasks-dir", default=None,
                         help="Папка задач (default: папка этого скрипта)")
     args = parser.parse_args()
+    if args.from_user and args.note is None:
+        parser.error("--from-user подписывает комментарий: добавьте --note \"решение\"")
 
     tasks_dir = Path(args.tasks_dir) if args.tasks_dir else Path(__file__).parent
 
@@ -4562,7 +4571,8 @@ def main() -> None:
     if args.note is not None and not args.status:
         if not args.task_id:
             parser.error("нужен TASK-NNN для --note")
-        result = add_note(tasks_dir, args.task_id, args.note, agent=args.agent, annotate_agent=True)
+        result = add_note(tasks_dir, args.task_id, args.note, agent=args.agent,
+                          annotate_agent=True, from_user=args.from_user)
         if not result.get("ok"):
             print(f"[ERROR] {result.get('error')}", file=sys.stderr)
             sys.exit(1)
@@ -4598,7 +4608,8 @@ def main() -> None:
 
     # Переход состоялся — теперь можно записать комментарий о нём
     if args.note is not None:
-        note = add_note(tasks_dir, args.task_id, args.note, agent=args.agent, annotate_agent=True)
+        note = add_note(tasks_dir, args.task_id, args.note, agent=args.agent,
+                        annotate_agent=True, from_user=args.from_user)
         if note.get("ok"):
             print(f"[OK] {note['task']}: комментарий записан в «{NOTES_SECTION}»")
             print(note["note"])
