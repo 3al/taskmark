@@ -1658,6 +1658,115 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         verify_preserved(shared / "local.txt", "другая папка или ссылка")
         self.assertEqual(shared.resolve(), other)
 
+    def ignore_locally(self, *patterns):
+        with (self.tasks.parent / ".git/info/exclude").open("a", encoding="utf-8") as file:
+            file.write("\n" + "\n".join(patterns) + "\n")
+
+    def python_cache(self, cwd):
+        """Кэш, который оставляют запуск Python и pytest."""
+        self.ignore_locally("__pycache__", "*.pyc")
+        files = {
+            "pkg/__pycache__/module.cpython-314.pyc": "",
+            "pkg/__pycache__/module.cpython-314.opt-1.pyc": "",
+            ".pytest_cache/.gitignore": "# Created by pytest automatically.\n*\n",
+            ".pytest_cache/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n",
+            ".pytest_cache/README.md": "# pytest cache directory #\n",
+            ".pytest_cache/v/cache/nodeids": "[]",
+        }
+        for name, text in files.items():
+            path = cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return [cwd / name for name in files]
+
+    def link_folder(self, path, target):
+        if os.name == "nt":
+            from _winapi import CreateJunction
+            CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target, target_is_directory=True)
+
+    def unlink_folder(self, path):
+        path.rmdir() if os.name == "nt" else path.unlink()
+
+    def cleanup_detail(self):
+        self.command("cleanup", "TASK-042", source="reviewer")
+        self.worker.tick()
+        return self.command("status", "TASK-042")["workspace"]["detail"]
+
+    def test_confirmed_cleanup_removes_workspace_with_python_cache(self):
+        cwd, branch = self.confirmed_workspace()
+        self.python_cache(cwd)
+
+        self.assertIsNone(self.cleanup_detail())
+
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("branch", "--list", branch), "")
+        self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
+        self.assertTrue((self.tasks / "board.md").is_file())
+
+    def test_confirmed_cleanup_names_foreign_file_inside_cache(self):
+        cwd, branch = self.confirmed_workspace()
+        cache = self.python_cache(cwd)
+        for name in ("pkg/__pycache__/.env", "pkg/__pycache__/nested/module.pyc",
+                     ".pytest_cache/.env", ".pytest_cache/v/cache/local.db"):
+            with self.subTest(name):
+                foreign = cwd / name
+                foreign.parent.mkdir(exist_ok=True)
+                foreign.write_text("локальный файл", encoding="utf-8")
+
+                self.assertIn(name, self.cleanup_detail() or "")
+
+                self.assertEqual(foreign.read_text(encoding="utf-8"), "локальный файл")
+                self.assertTrue(all(path.is_file() for path in cache))
+                self.assertTrue(self.git("branch", "--list", branch))
+                foreign.unlink()
+
+    def test_confirmed_cleanup_keeps_other_ignored_paths_next_to_cache(self):
+        cwd, _ = self.confirmed_workspace()
+        cache = self.python_cache(cwd)
+        self.ignore_locally("/.env", "node_modules/")
+        for name, shown in (("web/node_modules/lib/index.js", "web/node_modules/"), (".env", ".env")):
+            with self.subTest(name):
+                local = cwd / name
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_text("локальный файл", encoding="utf-8")
+
+                detail = self.cleanup_detail() or ""
+
+                self.assertIn(f"'{shown}'", detail)
+                self.assertNotIn("cache", detail)
+                self.assertEqual(local.read_text(encoding="utf-8"), "локальный файл")
+                self.assertTrue(all(path.is_file() for path in cache))
+                local.unlink()
+        (cwd / "web/node_modules/lib").rmdir()
+        (cwd / "web/node_modules").rmdir()
+
+        self.assertIsNone(self.cleanup_detail())
+        self.assertFalse(cwd.exists())
+
+    def test_confirmed_cleanup_does_not_follow_links_from_cache(self):
+        cwd, _ = self.confirmed_workspace()
+        self.ignore_locally("__pycache__")
+        outside = self.home / "outside"
+        (outside / "__pycache__").mkdir(parents=True)
+        (cwd / "pkg/__pycache__").mkdir(parents=True)
+        (cwd / "lib").mkdir()
+        kept = [outside / "__pycache__/module.pyc", outside / "module.pyc"]
+        for path in kept:
+            path.write_text("чужой файл", encoding="utf-8")
+        for name, target in (("lib/__pycache__", outside), ("pkg/__pycache__/link", outside),
+                             ("linked", outside)):
+            with self.subTest(name):
+                link = cwd / name
+                self.link_folder(link, target)
+
+                self.assertIn(name, self.cleanup_detail() or "")
+
+                self.assertEqual(link.resolve(), target.resolve())
+                self.assertTrue(all(path.read_text(encoding="utf-8") == "чужой файл" for path in kept))
+                self.unlink_folder(link)
+
     @unittest.skipUnless(os.name == "nt", "Блокировка рабочего каталога на Windows")
     def test_confirmed_cleanup_resumes_unregistered_directory_after_restart(self):
         cwd, branch = self.confirmed_workspace()
@@ -4190,6 +4299,34 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(len(self.codex.sent), 2)
         self.assertFalse(cwd.exists())
         self.assertEqual(self.git("show", "keep-task-result:message.txt"), "локальная правка")
+
+    def test_cancelled_workspace_names_ignored_file_next_to_python_cache(self):
+        session = self.launch()
+        cwd = Path(self.request_run("status")["workspace"]["cwd"])
+        cache = self.python_cache(cwd)
+        self.ignore_locally("/.env")
+        local = cwd / ".env"
+        local.write_text("локальный файл", encoding="utf-8")
+        self.cancel_fixture()
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        blocked = self.request_run("status")["workspace"]
+        self.assertEqual(blocked["phase"], "discard_blocked")
+        self.assertIn("'.env'", blocked["detail"])
+        self.assertEqual(local.read_text(encoding="utf-8"), "локальный файл")
+        self.assertTrue(all(path.is_file() for path in cache))
+
+    def test_cancelled_workspace_with_only_python_cache_is_removed_at_once(self):
+        session = self.launch()
+        cwd = Path(self.request_run("status")["workspace"]["cwd"])
+        self.python_cache(cwd)
+        self.cancel_fixture()
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        state = self.request_run("status")
+        self.assertEqual(state["workspace"]["phase"], "discarded")
+        self.assertNotEqual(state["dispatch"]["kind"], "discard")
+        self.assertFalse(cwd.exists())
 
     def test_cleanup_agent_saves_files_and_does_not_hold_other_tasks(self):
         session = self.launch()
