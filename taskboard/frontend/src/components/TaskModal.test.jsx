@@ -257,8 +257,8 @@ test('приостановленное поручение показывает �
   expect(screen.getByText('Ведущий · Claude Code')).toBeTruthy()
 })
 
-test('при выключенной автономности вопрос виден без формы ответа', async () => {
-  const dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local',
+test('при выключенной автономности на вопрос начатого поручения можно ответить', async () => {
+  const dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local', can_reply: true, can_message: true,
                      question: 'Какой цвет используем?', question_id: 'q1', question_version: 11,
                      dialogue: [{ kind: 'question', id: 11, text: 'Какой цвет используем?' }] }
   fetch.mockImplementation(async (url) => ({
@@ -266,8 +266,8 @@ test('при выключенной автономности вопрос вид
   }))
   open()
   expect(await screen.findByText(dispatch.question)).toBeTruthy()
-  expect(screen.queryByRole('textbox', { name: 'Сообщение исполнителю' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
+  expect(screen.getByRole('textbox', { name: 'Сообщение исполнителю' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Ответить на вопрос' })).toBeTruthy()
 })
 
 test('на проверке отчёт и диалог сворачиваются независимо и сохраняют черновик', async () => {

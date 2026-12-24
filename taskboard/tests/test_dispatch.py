@@ -698,6 +698,30 @@ class DispatchTest(unittest.TestCase):
         self.tick_queue()
         self.assertIsNone(self.request_run("status")["dispatch"])
 
+    def test_queue_stops_after_current_task_when_disabled(self):
+        self.queue_board("TASK-042", "TASK-041")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        run = self.request_run("status")["dispatch"]
+        session = run["session_id"]
+        self.disable()
+        self.task("TASK-042", "development")
+        (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверки прошли", session)
+        self.request_run("integrate", source=session)
+        self.request_run("delivered", "Доска запущена", session)
+        self.task("TASK-042", "testing")
+        self.queue_board("TASK-041")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        self.assertEqual(self.request_run("status")["dispatch"]["state"], "ready")
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        queue = self.queue_command("status")
+        self.assertEqual(queue["state"], "paused")
+        self.assertIn("автономность", queue["detail"])
+        self.assertEqual(len(self.codex.sent), 1)
+
     def test_queue_rechecks_order_after_opening_executor_session(self):
         self.queue_board("TASK-042", "TASK-041")
         self.start_queue(all_tasks=True)
@@ -2915,10 +2939,6 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         followup = self.open_reply_target(session, "Какой оттенок?", "q2")
         with self.assertRaises(HTTPException):
             self.send_reply(target, request_id="late")
-        api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
-        with self.assertRaises(HTTPException):
-            self.send_reply(followup, request_id="reply-2", text="Лазурный")
-        self.enable()
         self.send_reply(followup, request_id="reply-2", text="Лазурный")
         self.worker.tick()
         self.worker.tick()
@@ -3219,17 +3239,151 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.worker.tick()
             self.assertEqual(len(self.codex.sent), 1)
 
+    def disable(self):
+        return api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+
+    def resume_after_limit_when_disabled(self, before_failure):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.launch()
+            if before_failure:
+                self.disable()
+            self.codex.turn(session, "first", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.codex.rate_limits = lambda: {"rateLimits": {"primary": {"usedPercent": 0}}}
+            self.worker.tick()
+            self.disable()
+            self.assertEqual(self.limit_view()["next_probe"], 1200)
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 1)
+            clock.return_value = 1200
+            for _ in range(3):
+                self.worker.tick()
+            self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+
     def test_limit_disabled(self):
+        self.resume_after_limit_when_disabled(before_failure=False)
+
+    def test_limit_after_disabling(self):
+        self.resume_after_limit_when_disabled(before_failure=True)
+
+    def test_limit_can_be_cancelled_when_disabled(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
             self.fail_limit()
-            self.assertEqual(self.limit_view()["next_probe"], 1200)
-            api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
-            self.enable()
+            self.disable()
+            run = self.limit_view()
+            req = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
+            api.api_cancel_limit("TASK-042", api.CancelLimitIn(run_id=run["run_id"],
+                                                               event_id=run["recovery"]["id"]), req)
             self.windows["secondary"]["usedPercent"] = 0
             clock.return_value = 1500
             self.worker.tick()
             self.assertEqual(len(self.codex.sent), 1)
-            self.assertIsNone(self.request_run("status")["dispatch"]["next_probe"])
+
+    def test_reply_and_message_reach_started_run_when_disabled(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "completed")
+        target = self.open_reply_target(session)
+        self.disable()
+        shown = self.state()
+        self.assertTrue(shown["can_reply"])
+        self.assertTrue(shown["can_message"])
+        self.send_reply(target)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+        self.assertIn("Берём синий", self.codex.sent[-1][1])
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        target = self.open_reply_target(session, "Какой оттенок?", "q2")
+        self.request_run("reply", "Лазурный", **{k: v for k, v in target.items() if k != "session_id"},
+                         executor_session_id=session, request_id="lead-reply")
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session] * 3)
+        self.assertIn("Лазурный", self.codex.sent[-1][1])
+        self.send_message(self.state())
+        self.worker.tick()
+        self.assertIn("Нужна короткая сводка", self.codex.steered[-1][2])
+
+    def test_started_run_resumes_when_disabled(self):
+        session = self.launch()
+        cwd = self.state()["cwd"]
+        self.disable()
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.command("resume", "TASK-042", "--request-id", "resume-off")
+        self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+        self.pause()
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "suspended")
+        self.pause(None)
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual([to for to, _ in self.codex.sent], [session] * 3)
+        self.assertEqual((self.state()["state"], self.state()["cwd"]), ("running", cwd))
+
+    def test_unstarted_retry_stays_refused_when_disabled(self):
+        self.enable()
+        self.request_run(text="Возьми TASK-042")
+        self.disable()
+        self.worker.tick()
+        self.request_run(text="Повтор")
+        self.worker.tick()
+        self.assertFalse(self.codex.sent)
+        self.assertIn("режим", self.state()["detail"])
+
+    def test_mode_rules_do_not_stop_started_run(self):
+        self.deployed_codex()
+        self.worker.tick()
+        session = self.state()["session_id"]
+        rules = self.tasks.parent / "AGENTS.md"
+        initial = rules.read_text(encoding="utf-8")
+
+        def resume(key):
+            self.codex.turn(session, self.state()["turn_id"], "interrupted")
+            self.worker.tick()
+            self.command("resume", "TASK-042", "--request-id", key)
+            self.worker.tick()
+            return len(self.codex.sent)
+
+        self.disable()
+        self.assertEqual(resume("before-banner"), 2, self.state())
+        for item in api.api_agentic_stale()["items"]:
+            api.api_agentic_resolve(api.ResolveIn(part=item["part"], name=item["name"], action="template"))
+        self.assertNotEqual(rules.read_text(encoding="utf-8"), initial)
+        self.assertEqual(resume("after-banner"), 3, self.state())
+        self.assertEqual({to for to, _ in self.codex.sent}, {session})
+        changed = rules.read_text(encoding="utf-8")
+        for key, text in (("outside", "Своё правило\n" + changed),
+                          ("inside", changed.replace("# TASK MANAGEMENT", "# TASK MANAGEMENT\n\nСвоё правило", 1))):
+            with self.subTest(change=key):
+                self.assertNotEqual(text, changed)
+                rules.write_text(text, encoding="utf-8")
+                self.assertEqual(resume(key), 3)
+                self.assertIn("AGENTS.md", json.dumps(self.command("status", "TASK-042"), ensure_ascii=False))
+
+    def test_dispatcher_stays_visible_until_run_closes(self):
+        session = self.launch()
+        self.disable()
+
+        def visible():
+            projects = api.api_dispatch_overview()["projects"]
+            self.assertEqual(api.api_projects()["dispatcher_available"], bool(projects))
+            return [(p["name"], [run["task_id"] for run in p["runs"]]) for p in projects]
+
+        shown = [("проект", ["TASK-042"])]
+        self.assertEqual(visible(), shown)
+        self.assertFalse(api.api_dispatch_overview()["projects"][0]["transfer"]["items"])
+        self.request_run("checked", "Проверки прошли", session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(visible(), shown)
+        self.task("TASK-042", "done")
+        self.worker.tick()
+        self.assertEqual(visible(), [])
 
     def pause(self, reason="Ждём решение", task_id="TASK-042"):
         self.task(task_id, "development", f"paused: {reason}\n" if reason else "")
@@ -4170,7 +4324,14 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(len(self.codex.sent), 1)
 
     def test_lead_resumes_interrupted_turn_and_returns_review_in_the_same_workspace(self):
+        self.resume_and_return(self.launch())
+
+    def test_started_run_is_returned_and_delivered_when_disabled(self):
         session = self.launch()
+        self.disable()
+        self.resume_and_return(session)
+
+    def resume_and_return(self, session):
         original = self.command("status", "TASK-042")["dispatch"]
         self.codex.turn(session, "first", "interrupted")
         self.worker.tick()

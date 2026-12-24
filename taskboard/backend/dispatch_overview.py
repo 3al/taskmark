@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 import re
+import sqlite3
 from pathlib import Path
 
 from backend import config, dispatch, registry
@@ -46,6 +47,57 @@ def _load_history(db, runs, *, dialogue=False):
                 run_by_id[message["run_id"]]["messages"].append(dict(message))
 
 
+ACCEPTED_PHASES = ("confirmed", "cleaning", "integrated")
+_CURRENT_RUNS = """
+    SELECT run.* FROM dispatch_runs run
+    WHERE run.id IN (
+        SELECT MAX(id) FROM dispatch_runs
+        WHERE kind <> 'discard' AND resolution IS NOT 'queue_invalidated'
+        GROUP BY tasks_dir, task_id
+    )
+    AND run.state NOT IN ('paused', 'closed')
+    AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
+                    AND event.kind IN ('accepted', 'completed'))
+    ORDER BY run.id DESC
+"""
+
+
+def _open_assignment(run: dict, accepted: bool, tasks_dir: Path, pipeline) -> dict | None:
+    """Карточка поручения, которое ещё не закрыто, иначе None."""
+    if run["state"] == "ready" and accepted:
+        return None
+    task = parse_task(tasks_dir, run["task_id"])
+    if task and dispatch.assignment_open(pipeline, task["meta"].get("status", ""), run["state"]):
+        return task
+    return None
+
+
+def available() -> bool:
+    """Нужна ли панель: включён режим хотя бы в одном проекте или есть незакрытое поручение."""
+    projects = [Path(p["tasks_dir"]) for p in registry.list_projects().get("projects", [])]
+    if any(dispatch.enabled(tasks_dir) for tasks_dir in projects):
+        return True
+    if not dispatch.store.path.is_file():
+        return False
+    try:
+        with dispatch.store.connection() as db:
+            runs = [dict(row) for row in db.execute(_CURRENT_RUNS)]
+            accepted = {tuple(row) for row in db.execute(
+                f"SELECT tasks_dir, task_id FROM dispatch_workspaces WHERE phase IN {ACCEPTED_PHASES}")}
+    except (OSError, sqlite3.Error):
+        return False  # Список проектов нужен доске и без базы поручений.
+    pipelines = {}
+    for run in runs:
+        tasks_dir = Path(run["tasks_dir"])
+        if tasks_dir not in projects:
+            continue
+        if tasks_dir not in pipelines:
+            pipelines[tasks_dir] = load_pipeline(config.load_project_config(tasks_dir))
+        if _open_assignment(run, (run["tasks_dir"], run["task_id"]) in accepted, tasks_dir, pipelines[tasks_dir]):
+            return True
+    return False
+
+
 def _read_overview() -> tuple[list, list, dict, dict]:
     if not dispatch.store.path.is_file():
         return [], [], {}, {}
@@ -53,22 +105,11 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         db.execute("BEGIN")
         # Закрытые поручения доступны через историю. Здесь нужны работа,
         # остановки, проверка и отдельный список папок после приёмки.
-        runs = [dict(row) for row in db.execute("""
-            SELECT run.* FROM dispatch_runs run
-            WHERE run.id IN (
-                SELECT MAX(id) FROM dispatch_runs
-                WHERE kind <> 'discard' AND resolution IS NOT 'queue_invalidated'
-                GROUP BY tasks_dir, task_id
-            )
-            AND run.state NOT IN ('paused', 'closed')
-            AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
-                            AND event.kind IN ('accepted', 'completed'))
-            ORDER BY run.id DESC
-        """)]
+        runs = [dict(row) for row in db.execute(_CURRENT_RUNS)]
         for run in runs:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
         _load_history(db, runs, dialogue=True)
-        workspaces = [dict(row) for row in db.execute("""
+        workspaces = [dict(row) for row in db.execute(f"""
             SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
                 SELECT MAX(event.occurred_at) FROM dispatch_events event
                 JOIN dispatch_runs owner ON owner.id = event.run_id
@@ -76,7 +117,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
                   AND event.kind = 'accepted'
             ) AS accepted_at
             FROM dispatch_workspaces work
-            WHERE work.phase IN ('confirmed', 'cleaning', 'integrated')
+            WHERE work.phase IN {ACCEPTED_PHASES}
             ORDER BY accepted_at, work.tasks_dir, work.task_id
         """)]
         queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
@@ -393,7 +434,8 @@ def overview() -> dict:
     registered = {p["tasks_dir"]: p["name"] for p in registry.list_projects().get("projects", [])}
     for path, name in registered.items():
         tasks_dir = Path(path)
-        if not dispatch.enabled(tasks_dir):
+        autonomy = dispatch.enabled(tasks_dir)
+        if not autonomy and not by_project[path]:
             continue
         cfg = config.load_project_config(tasks_dir)
         pipeline = load_pipeline(cfg)
@@ -406,15 +448,10 @@ def overview() -> dict:
             if lead["state"] == "working":
                 working.add(lead["session_id"])
         for run in by_project[path]:
-            if run["state"] == "ready" and (path, run["task_id"]) in accepted:
-                continue
-            task = parse_task(tasks_dir, run["task_id"])
+            task = _open_assignment(run, (path, run["task_id"]) in accepted, tasks_dir, pipeline)
             if not task:
                 continue
             titles[run["task_id"]] = task["meta"].get("title") or run["task_id"]
-            stage = task["meta"].get("status", "")
-            if not dispatch.assignment_open(pipeline, stage, run["state"]):
-                continue
             lead = _participant("lead", run["lead_harness"], run["source_session_id"], observations, cutoff)
             executor = _participant("executor", run["harness"], run["session_id"], observations, cutoff)
             participants = [lead, executor]
@@ -432,12 +469,15 @@ def overview() -> dict:
                 "display_state": state, "integration": places.get(run["task_id"]), "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
-                **dispatch._dialogue_controls(run, task, pipeline, True, workspace["phase"] if workspace else None),
+                **dispatch._dialogue_controls(run, task, pipeline, workspace["phase"] if workspace else None),
             })
+        if not autonomy and not assignments:
+            continue
         # В выдаче для передачи могут быть поручения, скрытые фильтрами панели.
-        available = transfer(tasks_dir)
+        # При выключенном режиме управление не передают.
+        transfers = transfer(tasks_dir) if autonomy else {"items": [], "history": []}
         leaders = {}
-        for item in available["items"]:
+        for item in transfers["items"]:
             source = item["source"]
             leaders[source] = observations.get(source, {}).get("chat_name")
             for member in item["runs"]:
@@ -445,8 +485,8 @@ def overview() -> dict:
                 if task_id not in titles:
                     card = parse_task(tasks_dir, task_id)
                     titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
-        available.update(titles=titles, leaders=leaders)
-        projects.append({"name": name, "tasks_dir": path, "transfer": available,
+        transfers.update(titles=titles, leaders=leaders)
+        projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
                          "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]
