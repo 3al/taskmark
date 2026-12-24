@@ -32,24 +32,35 @@ class DispatchReturnTest(unittest.TestCase):
     def card(self, task_id):
         return api.api_task(task_id)
 
-    def deliver(self, task_id):
-        """Поручение выполнено и сдано на проверку."""
+    def deliver(self, task_id, *, integrate=False):
+        """Поручение выполнено и сдано на проверку. Правки вносятся в ветку, только если это важно тесту."""
         self.request_run(task_id=task_id)
         self.worker.tick()
-        session, _ = self.queue_handoff(task_id, f"{task_id}.txt")
-        self.finish_turn(task_id)
+        if integrate:
+            self.queue_handoff(task_id, f"{task_id}.txt")
+            self.finish_turn(task_id)
+        else:
+            self.hand_over(task_id)
         self.assertEqual(self.run_of(task_id)["state"], "ready")
-        return session
+        return self.run_of(task_id)["session_id"]
 
     def finish_turn(self, task_id):
         run = self.run_of(task_id)
         self.codex.turn(run["session_id"], run["turn_id"], "completed")
         self.worker.tick()
 
+    def hand_over(self, task_id):
+        self.request_run("checked", "Проверено", source=self.run_of(task_id)["session_id"], task_id=task_id)
+        self.task(task_id, "testing")
+        self.finish_turn(task_id)
+
     def redeliver(self, task_id):
         """Исполнитель доработал замечания и сдал задачу снова."""
         run = self.run_of(task_id)
         session = run["session_id"]
+        if self.request_run("status", task_id=task_id)["workspace"]["phase"] != "published":
+            self.hand_over(task_id)
+            return
         self.run_script(task_id, "development", "--via", "fix-task", source=session)
         with (Path(run["cwd"]) / f"{task_id}.txt").open("a", encoding="utf-8") as stream:
             stream.write("доработка\n")
@@ -97,8 +108,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertIn("доработк", self.refuse("confirm", "Всё хорошо", "TASK-041"))
         self.assertEqual(len(self.codex.sent), 3)
 
-        self.queue_handoff("TASK-043", "third.txt")
-        self.finish_turn("TASK-043")
+        self.hand_over("TASK-043")
         self.tick_queue()
         self.assertIn("Поправь цвет", self.sent_to(second)[-1])
         self.assertEqual(self.run_of("TASK-041")["state"], "returning")
@@ -133,7 +143,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertEqual((len(self.sent_to(returned)), len(self.sent_to(paused))), (2, 1))
 
     def test_shown_proposal_and_consent_survive_returns(self):
-        session = self.deliver("TASK-041")
+        session = self.deliver("TASK-041", integrate=True)
         self.queue_board("TASK-042")
         with (self.tasks / "board.md").open("a", encoding="utf-8") as board:
             board.write("\n- TASK-041 · [Проверка](TASK-041-fixture.md)\n")
@@ -168,8 +178,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.tick_queue()
         self.assertEqual(self.give_back("TASK-041", "Замечание", "r1")["action"]["id"], accepted["id"])
         self.assertEqual(self.run_of("TASK-041")["state"], "returning")
-        self.queue_handoff("TASK-042", "second.txt")
-        self.finish_turn("TASK-042")
+        self.hand_over("TASK-042")
         self.tick_queue()
         self.restart()
         self.tick_queue()
@@ -186,8 +195,7 @@ class DispatchReturnTest(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.give_back("TASK-041", "Второе", "c")["action"]["id"], accepted["id"])
         self.assertIn("идентификатор", self.refuse("return", "Другое", "TASK-041", request_id="c"))
-        self.queue_handoff("TASK-043", "third.txt")
-        self.finish_turn("TASK-043")
+        self.hand_over("TASK-043")
         self.tick_queue()
         message = self.sent_to(first)[-1]
         self.assertLess(message.index("Первое"), message.index("Второе"))
@@ -204,8 +212,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertEqual(self.run_of("TASK-041")["state"], "ready")
         events = self.panel("TASK-041")["events"]
         self.assertIn("return_withdrawn", [event["kind"] for event in events])
-        self.queue_handoff("TASK-042", "second.txt")
-        self.finish_turn("TASK-042")
+        self.hand_over("TASK-042")
         self.tick_queue()
         self.assertEqual(len(self.sent_to(session)), 1)
         self.assertEqual(self.card("TASK-041")["meta"]["status"], "testing")
@@ -216,14 +223,14 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertNotIn("\nЗамечание", self.sent_to(session)[-1])
 
     def test_withdrawn_task_can_be_accepted(self):
-        self.deliver("TASK-041")
+        self.deliver("TASK-041", integrate=True)
         self.give_back("TASK-041", "Замечание", "r1")
         self.command("withdraw", "TASK-041", "--request-id", "w1")
         self.request_run("confirm", "Всё хорошо", task_id="TASK-041")
         self.assertEqual(self.request_run("status", task_id="TASK-041")["workspace"]["phase"], "confirmed")
 
     def test_unavailable_session_shows_reason_and_replacement_needs_consent(self):
-        session = self.deliver("TASK-041")
+        session = self.deliver("TASK-041", integrate=True)
         other = self.deliver("TASK-042")
         cwd = self.run_of("TASK-041")["cwd"]
         self.assertIn("не открывается", self.refuse("return", "Рано", "TASK-041", request_id="r0", new_executor=True))
@@ -265,7 +272,7 @@ class DispatchReturnTest(unittest.TestCase):
         message = self.sent_to(session)[-1]
         self.assertLess(message.index("Замечание"), message.index("Ещё одно"))
 
-    def testing_card(self, status="testing"):
+    def put_card(self, status="testing"):
         """Задачу сделали в обычном чате, поручения у неё не было."""
         self.task("TASK-042", status)
         section = {"testing": "Testing", "development": "Development"}[status]
@@ -284,7 +291,7 @@ class DispatchReturnTest(unittest.TestCase):
                 return section
 
     def test_task_without_assignment_returns_past_the_queue(self):
-        self.testing_card()
+        self.put_card()
         self.give_back("TASK-042", "Поправь отступ", "r1")
         self.assertEqual((self.card("TASK-042")["meta"]["status"], self.section_of("TASK-042")),
                          ("development", "Development"))
@@ -301,7 +308,7 @@ class DispatchReturnTest(unittest.TestCase):
     def test_task_without_assignment_waits_and_can_be_withdrawn(self):
         self.request_run(task_id="TASK-041")
         self.worker.tick()
-        self.testing_card()
+        self.put_card()
         self.give_back("TASK-042", "Поправь отступ", "r1")
         self.give_back("TASK-042", "И цвет", "r2")
         self.tick_queue()
@@ -317,7 +324,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertEqual(self.card("TASK-042")["meta"]["status"], "done")
 
     def test_task_without_assignment_is_refused_with_uncommitted_changes(self):
-        self.testing_card()
+        self.put_card()
         new = self.tasks.parent / "черновик.txt"
         for change in (new, self.tasks.parent / "message.txt"):
             before = change.read_text(encoding="utf-8") if change.exists() else None
@@ -329,7 +336,7 @@ class DispatchReturnTest(unittest.TestCase):
             change.unlink() if before is None else self.git("checkout", "--", change.name)
 
     def test_working_task_without_assignment_needs_answer_first(self):
-        self.testing_card("development")
+        self.put_card("development")
         detail = self.refuse("return", "Замечание", request_id="r1")
         self.assertIn("другой чат", detail)
         self.assertIsNone(self.run_of("TASK-042"))
@@ -338,7 +345,7 @@ class DispatchReturnTest(unittest.TestCase):
         self.assertEqual(self.run_of("TASK-042")["state"], "running")
 
     def test_failed_start_of_return_keeps_remarks(self):
-        self.testing_card()
+        self.put_card()
         self.give_back("TASK-042", "Поправь отступ", "r1")
         with patch.object(self.codex, "start_thread", side_effect=dispatch_codex.Unavailable):
             self.worker.tick()
@@ -352,7 +359,7 @@ class DispatchReturnTest(unittest.TestCase):
     def test_only_checked_or_working_task_without_assignment_can_be_returned(self):
         self.assertIn("проверк", self.refuse("return", "Замечание", request_id="r1"))
         config.save_project_config(self.tasks, {"autonomy_enabled": False})
-        self.testing_card()
+        self.put_card()
         self.assertIn("выключен", self.refuse("return", "Замечание", request_id="r1"))
 
 
