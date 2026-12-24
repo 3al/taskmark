@@ -2017,7 +2017,9 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertFalse(cwd.exists())
         self.assertEqual(self.git("branch", "--list", branch), "")
         self.assertEqual(self.git("show", "dev:message.txt"), "принятая правка")
-        self.assertEqual(self.request_run("status", task_id="TASK-041")["dispatch"], another)
+        # Сведения об идущем ходе диспетчер обновляет сам.
+        current = self.request_run("status", task_id="TASK-041")["dispatch"]
+        self.assertEqual({**current, "activity": None}, {**another, "activity": None})
         self.assertEqual(self.codex.read(another["session_id"])["status"]["type"], "active")
 
     @unittest.skipUnless(os.name == "nt", "Помощник Codex на Windows")

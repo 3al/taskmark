@@ -694,3 +694,38 @@ test('историю Claude Code после очистки открывает к
   fireEvent.click(within(panel).getByRole('button', { name: 'Скопировать команду запуска' }))
   await waitFor(() => expect(writeText).toHaveBeenCalledWith('команда истории'))
 })
+
+test.each([
+  ['обычный ход', { command: 'полный прогон тестов', programs: true, mark: null },
+    'Работает 24 мин, последнее действие 9 мин назад: полный прогон тестов', null, null],
+  ['молчит', { command: null, programs: false, mark: 'silent' },
+    'Работает 24 мин, последнее действие 9 мин назад', 'Нет признаков жизни', null],
+  ['долгая команда', { command: 'полный прогон тестов', programs: true, mark: 'long' },
+    'Работает 24 мин, последнее действие 9 мин назад: полный прогон тестов', 'Долгая команда', 'Программы команды работают.'],
+  ['среда не сообщила', { acted: null, command: 'команда без описания', programs: null, mark: 'long' },
+    'Работает 24 мин, время последнего действия неизвестно: команда без описания', 'Долгая команда',
+    'Работают ли программы команды, неизвестно.'],
+])('карточка показывает ход исполнителя: %s', async (name, fields, line, mark, programs) => {
+  const now = Date.now() / 1000
+  const dispatch = { state: 'running', harness: 'claude', run_id: 7, session_id: 'executor',
+    activity: { started: now - 24 * 60 - 5, acted: now - 9 * 60 - 5, checked: now, ...fields } }
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  const panel = within(await screen.findByRole('region', { name: 'Фоновое поручение' }))
+  expect(panel.getByText(line)).toBeTruthy()
+  for (const label of ['Нет признаков жизни', 'Долгая команда']) {
+    expect(Boolean(panel.queryByText(label))).toBe(label === mark)
+  }
+  if (programs) expect(panel.getByText(programs)).toBeTruthy()
+  expect(panel.queryByText(/Сведения на/)).toBeNull()
+})
+
+test('карточка не наращивает время хода, когда диспетчер не обновляет сведения', async () => {
+  const now = Date.now() / 1000
+  const dispatch = { state: 'running', harness: 'claude', run_id: 7, session_id: 'executor',
+    activity: { started: now - 1800, acted: now - 1300, checked: now - 1200, command: null, programs: null, mark: null } }
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  expect(await screen.findByText('Работает 10 мин, последнее действие 1 мин назад')).toBeTruthy()
+  expect(screen.getByText(/Сведения на .*диспетчер их не обновляет/)).toBeTruthy()
+})

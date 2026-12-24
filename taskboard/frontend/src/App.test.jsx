@@ -1211,3 +1211,15 @@ test('CloudTips первый и доступен с QR-кодом, открыт�
   expect(about.getByRole('img', { name: 'QR-код CloudTips' }).getAttribute('src')).toBeTruthy()
   expect(fetch).not.toHaveBeenCalled()
 })
+
+test('панель показывает ход исполнителя и пометку в списке поручений', async () => {
+  const { dashboard } = mockDispatcher()
+  const now = Date.now() / 1000
+  const activity = { started: now - 1445, acted: now - 1085, checked: now, command: 'полный прогон тестов',
+    programs: true, mark: 'long' }
+  Object.assign(dashboard.projects[0].runs[0], { state: 'running', display_state: 'running', question: null, activity })
+  const panel = await openDispatcher()
+  expect(panel.getByText('Работает 24 мин, последнее действие 18 мин назад: полный прогон тестов')).toBeTruthy()
+  expect(panel.getAllByText('Долгая команда')).toHaveLength(2)
+  expect(panel.getByText('Программы команды работают.')).toBeTruthy()
+})

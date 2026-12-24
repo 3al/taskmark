@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import ProbeTimes from './ProbeTimes'
+import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
 import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
 import CopyButton from './CopyButton'
@@ -212,6 +213,9 @@ function Assignment({ project, run, selected, onSelect, showProject }) {
       <StateBadge state={badgeState(run)} revision={revision} />
       {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
         <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
+      )}
+      {run.activity?.mark && (
+        <span className="dispatcher-assignment-mark">{ACTIVITY_MARKS[run.activity.mark]}</span>
       )}
     </button>
   )
@@ -629,6 +633,12 @@ function AssignmentDetails({ project, run, onOpenTask }) {
           {state === 'limit' && run.next_probe && run.recovery && (
             <LimitWait key={`${run.recovery.id}-${run.next_probe}`} project={project} run={run} />
           )}
+        </div>
+      )}
+      {run.activity && (
+        <div className="dispatcher-activity">
+          {run.activity.mark && <Badge tone="amber">{ACTIVITY_MARKS[run.activity.mark]}</Badge>}
+          <TurnActivity activity={run.activity} />
         </div>
       )}
       <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} state={state} />

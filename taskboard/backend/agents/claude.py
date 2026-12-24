@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,12 +14,20 @@ import time
 from uuid import UUID, uuid4
 
 from backend import config, dispatch_limits
-from backend.agents import Address, Message, MessageState, Sent, Snapshot, own_environment
+from backend.agents import Activity, Address, Message, MessageState, Sent, Snapshot, own_environment
+from backend.agents import programs
 from backend.agents.agent_process import alive, identity, kill_tree, last_error, locked, read_json, write_json
 from backend.proc import no_window_flags
 
 START_GRACE = 10
 RUNNING = {"accepted", "running"}
+# Инструменты, которыми исполнитель ждёт фоновую команду.
+WAITERS = {"Yield", "TaskOutput", "BashOutput", "Monitor", "Sleep"}
+SHELLS = {"Bash", "PowerShell"}
+PROGRAM_PROBE = 10
+# Ниже этой доли одного ядра программа только ждёт.
+PROGRAM_LOAD = .02
+PROGRAM_SPENT = .05  # Меньшее неотличимо от погрешности счётчика Windows.
 _holders: list[subprocess.Popen] = []
 
 
@@ -100,6 +110,81 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     return MessageState("not_started", reason="launch", detail=last_error(folder / "err.txt")), False
 
 
+def _moment(item: dict) -> float | None:
+    value = item.get("timestamp") or item.get("written_at")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def _described(tool: dict) -> str:
+    """Описание, данное исполнителем. Текст команды может содержать личные настройки."""
+    given = (tool.get("input") or {}).get("description")
+    if isinstance(given, str) and given.strip():
+        return " ".join(given.split())[:200]
+    name = tool.get("name") or ""
+    if name in SHELLS:
+        return "команда без описания"
+    return "инструмент без описания" if not name or name.startswith("mcp__") else f"инструмент {name}"
+
+
+def _turn_activity(events: list[dict]) -> tuple[Activity, float | None]:
+    """Последнее действие и текущая команда по потоку хода, а также время первой команды."""
+    tools, finished, background = {}, set(), {}
+    nested: dict[str, float] = {}
+    acted = first = current = None
+    actions = pulse = 0
+    for item in events:
+        kind, subtype, moment = item.get("type"), item.get("subtype"), _moment(item)
+        if kind == "tool_progress":
+            continue  # Только отсчёт времени: он идёт и у зависшей команды.
+        pulse += 1
+        if kind == "system":
+            task = item.get("task_id")
+            if subtype == "task_started" and task:
+                background[task] = (item.get("tool_use_id"), moment)
+            elif subtype == "task_notification" or (subtype == "task_updated" and (
+                    (item.get("patch") or {}).get("status") in {"completed", "failed", "killed", "stopped"})):
+                background.pop(task, None)
+        if kind not in {"assistant", "user"}:
+            continue
+        actions += 1
+        acted = moment or acted
+        parent = item.get("parent_tool_use_id")
+        if parent:
+            nested[parent] = moment or nested.get(parent, 0)
+        content = (item.get("message") or {}).get("content")
+        for part in content if isinstance(content, list) else ():
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use":
+                first = first or moment
+                if not parent:
+                    current = part.get("id")
+                    tools[current] = (part, moment)
+            elif part.get("type") == "tool_result":
+                finished.add(part.get("tool_use_id"))
+    command, text, since = "", "", None
+    if current:
+        tool, begun = tools[current]
+        waited = None
+        if tool.get("name") in WAITERS and background:
+            named = (tool.get("input") or {}).get("task_id")
+            waited = named if named in background else list(background)[-1]
+        if waited:
+            # Между двумя ожиданиями одной команды исполнитель занят всё ею же.
+            origin, begun = background[waited]
+            command, since = waited, begun
+            text = _described(tools[origin][0]) if origin in tools else "фоновая команда без описания"
+        elif current not in finished:
+            command, text = current, _described(tool)
+            # Работа вложенного агента видна по его действиям.
+            since = max(filter(None, (begun, nested.get(current))), default=None)
+    return Activity(acted=acted, action=str(actions), pulse=str(pulse),
+                    command=command, text=text, since=since), first
+
+
 class Claude:
     harness = "claude"
 
@@ -110,6 +195,8 @@ class Claude:
         self.permission_mode = permission_mode
         # Локальная среда одна, сессии различает профиль Claude Code.
         self.connection = os.environ.get("CLAUDE_CONFIG_DIR", "")
+        self._parsed: dict[str, tuple[Path, int, Activity, float | None]] = {}
+        self._load: dict[str, tuple[Path, float, dict, bool | None]] = {}
 
     @property
     def command(self) -> list[str]:
@@ -181,6 +268,43 @@ class Claude:
                          for mid, (state, _) in states.items())
         working = background or self._chat(folder).get("busy")
         return Snapshot("working" if working else "idle", {mid: state for mid, (state, _) in states.items()})
+
+    def activity(self, address: Address, mid: str) -> Activity | None:
+        """Признаки жизни фонового хода. У хода в открытом чате потока нет."""
+        attempts = sorted((self._session(address) / "messages" / mid).glob("[0-9]*"))
+        if not attempts:
+            return None
+        folder, session = attempts[-1], address.session
+        try:
+            started = (folder / "launch.json").stat().st_mtime
+            size = (folder / "out.jsonl").stat().st_size
+        except OSError:
+            return None
+        saved = self._parsed.get(session)
+        if not saved or saved[:2] != (folder, size):
+            saved = (folder, size, *_turn_activity(_events(folder / "out.jsonl")))
+            self._parsed[session] = saved
+        found, first = saved[2:]
+        return replace(found, started=started, programs=self._programs(session, folder, first))
+
+    def _programs(self, session: str, folder: Path, first: float | None) -> bool | None:
+        """Тратили ли программы хода время процессора с прошлого замера."""
+        now = time.monotonic()
+        saved = self._load.get(session)
+        if saved and saved[0] == folder and now - saved[1] < PROGRAM_PROBE:
+            return saved[3]
+        child = read_json(folder / "child.json")
+        found = programs.descendants(child["pid"]) if alive(child) else None
+        if found is None:
+            return None
+        # Сам Claude Code, его обёртка и серверы MCP запущены до первой команды.
+        used = {(pid, born): cpu for pid, (born, cpu) in found.items() if first and born >= first - 1}
+        worked = False
+        if saved and saved[0] == folder:
+            spent = sum(cpu - saved[2].get(key, 0) for key, cpu in used.items())
+            worked = spent >= max(PROGRAM_SPENT, PROGRAM_LOAD * (now - saved[1]))
+        self._load[session] = (folder, now, used, worked)
+        return worked
 
     def send(self, address: Address, message: Message) -> Sent:
         """Повтор с тем же ID безопасен: он сообщает судьбу или сверяет её."""

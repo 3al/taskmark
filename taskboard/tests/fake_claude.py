@@ -1,7 +1,9 @@
 """Подставной Claude Code: повторяет поток CLI 2.1.354, записанный в опытах."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -9,6 +11,10 @@ import time
 def emit(**event):
     sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def save(path, history):
@@ -55,6 +61,26 @@ def main():
     save(transcript, history)
     replay()
     sys.stdout.write("посторонняя строка\n")
+    if "КОМАНДА" in text:
+        emit(type="assistant", parent_tool_use_id=None, timestamp=now(), message={
+            "role": "assistant", "model": "claude-test", "content": [
+                {"type": "tool_use", "id": "tool-1", "name": "Bash",
+                 "input": {"command": "deploy --token СЕКРЕТ", "description": "полный прогон тестов"}}]})
+        # Программа работает, пока тест не попросит её затихнуть.
+        code = ("import sys, time; from pathlib import Path\n"
+                "home, busy = Path(sys.argv[1]), sys.argv[2] == '1'\n"
+                "while not (home / 'release').exists():\n"
+                "    end = time.time() + .05\n"
+                "    while busy and time.time() < end: pass\n"
+                "    busy = busy and not (home / 'quiet').exists()\n"
+                "    time.sleep(.01 if busy else .5)\n")
+        program = subprocess.Popen([sys.executable, "-c", code, str(home), str(int("ЗАНЯТА" in text))])
+        while program.poll() is None:
+            emit(type="tool_progress", tool_name="Bash", parent_tool_use_id="tool-1", heartbeat=True,
+                 description="полный прогон тестов", written_at=now())
+            time.sleep(.2)
+        emit(type="user", parent_tool_use_id=None, timestamp=now(), message={
+            "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool-1", "content": "готово"}]})
     if "РАБОТАЙ" in text:
         while not (home / "release").exists():
             time.sleep(.05)
