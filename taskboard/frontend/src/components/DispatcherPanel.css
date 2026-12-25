@@ -719,6 +719,16 @@
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
 .dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }
 .dispatcher-dialogue .dispatcher-thread { border: 0; }
+/* Списку реплик достаётся высота, оставшаяся от шапки и поля ответа. Иначе вкладка
+   прокручивается к полю, и закреплённая дата уходит вместе с верхом списка */
+.dispatcher-dialogue:has(.dispatcher-thread) { display: flex; flex-direction: column; }
+.dispatcher-dialogue-header { flex: none; }
+.dispatcher-dialogue .dispatcher-thread:not(:has(> details)) { display: flex; flex-direction: column; min-height: 0; overflow: visible; }
+.dispatcher-dialogue .dispatcher-thread:has(> details) { flex: none; }
+.dispatcher-dialogue .dispatcher-thread > ol { flex: 0 1 auto; min-height: 5.5rem; }
+.dispatcher-dialogue .dispatcher-thread > form { flex: none; }
+/* В невысоком окне прокручивается страница поручения, а дата, реплика и поле остаются вместе */
+.dispatcher-inspector:has(.dispatcher-thread > ol) { min-height: 24rem; }
 .dispatcher-dialogue p[role="alert"] { color: var(--red); }
 
 .dispatcher-hint-button {

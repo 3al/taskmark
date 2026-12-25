@@ -891,3 +891,47 @@ test('старые комментарии: неизвестные роль и р
   expect(within(list).getByText('проверил, замечаний нет').closest('li').className).toBe('note role-system')
   expect(document.querySelectorAll('.notes')).toHaveLength(1)
 })
+
+test('дата закреплена при прокрутке, текст комментариев тише подписи', async () => {
+  // Каскад берём настоящий, директивы @apply разбору не мешают. Прокрутку jsdom не считает
+  const style = document.createElement('style')
+  style.textContent = readFileSync('src/index.css', 'utf8').replace(/@(tailwind|import|apply)[^;]*;/g, '')
+  document.head.append(style)
+  const dispatch = { state: 'running', harness: 'claude', run_id: 7, session_id: 'executor', can_message: true,
+                     dialogue: [{ kind: 'agent', id: 1, text: 'Реплика.', occurred_at: '2020-07-28T10:00:00Z' }] }
+  const body = `## Описание
+
+Текст описания.
+
+## Комментарии
+
+- **2020-07-28 14:32** · Claude Opus 5 · первая запись
+  - вложенный пункт
+
+Абзац от руки.
+
+- **2020-07-28 15:04** · решение пользователя (записал Claude Opus 5) · вторая запись`
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), body, dispatch }) }))
+  const css = (el) => getComputedStyle(el)
+  try {
+    open()
+    await screen.findByText('первая запись')
+    // Список прерван абзацем: у продолжения дата своя, иначе закреплять было бы нечего
+    const days = screen.getAllByText('28 июля 2020 г.')
+    expect(days.map((el) => el.parentElement.className)).toEqual([expect.stringContaining('overflow-y-auto'), 'notes', 'notes'])
+    for (const day of days) {
+      expect(css(day).position).toBe('sticky')
+      expect(css(day).backgroundColor).toMatch(/^rgb\(/)
+    }
+    const quiet = 'rgb(169, 169, 179)'
+    for (const text of ['первая запись', 'вторая запись']) {
+      expect([css(screen.getByText(text)).color, css(screen.getByText(text)).fontWeight]).toEqual([quiet, '400'])
+    }
+    expect(css(screen.getByText('вложенный пункт').parentElement).color).toBe(quiet)
+    expect(css(screen.getByText('Текст описания.')).color).not.toBe(quiet)
+    expect(css(screen.getByText('Реплика.')).color).not.toBe(quiet)
+    expect(screen.getByText('Claude Opus 5').className).toBe('role-name')
+  } finally {
+    style.remove()
+  }
+})
