@@ -754,6 +754,58 @@ test('после смены исполнителя в «Событиях» до�
     .findIndex(part => text.includes(part)))).toEqual([0, 1, 2, 3, 4])
 })
 
+test('номер выбранного поручения виден в шапке и копируется без смены выбора', async () => {
+  mockDispatcher()
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  const number = dialog.getByRole('button', { name: 'Поручение №9' })
+  expect(number.closest('header').textContent).toContain(`${project.name} · TASK-009 · Поручение №9`)
+  expect(number.title).toBe('Скопировать номер поручения')
+  number.focus()
+  expect(document.activeElement).toBe(number)
+  vi.useFakeTimers()
+  try {
+    await act(async () => { fireEvent.click(number) })
+    expect(writeText.mock.calls).toEqual([['9']])
+    expect(dialog.getByText('Скопировано')).toBeTruthy()
+    expect(dialog.getByRole('button', { name: /Другой этап работы/ }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    act(() => vi.advanceTimersByTime(1200))
+    expect(dialog.queryByText('Скопировано')).toBeNull()
+    writeText.mockRejectedValue(new Error('Нет доступа'))
+    await act(async () => { fireEvent.click(number) })
+    expect(writeText).toHaveBeenCalledTimes(2)
+    expect(dialog.queryByText('Скопировано')).toBeNull()
+    expect(number.textContent).toBe('Поручение №9')
+  } finally { vi.useRealTimers() }
+})
+
+test('новый запуск выбранной задачи меняет номер в шапке, у прежних записей остаётся свой', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  Object.assign(dashboard.projects[0].runs[1], {
+    run_id: 85, stages: [{ id: 'work', label: 'Работа', status: 'working' }],
+    events: [
+      { id: 1, run_id: 9, stage: 'work', source: 'Исполнитель', text: 'Прежняя запись' },
+      { id: 2, run_id: 85, stage: 'work', source: 'Исполнитель', text: 'Свежая запись' },
+    ],
+  })
+  await act(async () => changed())
+  const current = await dialog.findByRole('button', { name: 'Поручение №85' })
+  expect(current.closest('header').textContent).toContain('TASK-009')
+  const former = within(dialog.getByText('Прежняя запись').closest('li'))
+  expect(dialog.getByText('Прежняя запись').closest('li').textContent).toContain('Исполнитель · Работа · Поручение №9')
+  expect(dialog.getByText('Свежая запись').closest('li').textContent).not.toContain('Поручение №')
+  await act(async () => { fireEvent.click(former.getByRole('button', { name: 'Поручение №9' })) })
+  await act(async () => { fireEvent.click(current) })
+  expect(writeText.mock.calls).toEqual([['9'], ['85']])
+})
+
 test('этапы фильтруют историю, диалог отвечает по текущему адресу, принятая папка видна отдельно', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)
