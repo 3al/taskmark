@@ -651,6 +651,33 @@ test('деления полосы называют состояние задач
   expect(hintText()).toBe('TASK-007 · Лимит исчерпан')
 })
 
+test.each(['По задачам', 'По ведущим'])('%s: в проходе сверху работа, затем ожидание и сданные, выбор сохраняется', async (grouping) => {
+  const { p, changed } = mockPass({ lead: 'lead-1' })
+  const ready = at => ({ display_state: 'ready', stages: [
+    { id: 'review-1', label: 'Проверка', status: 'done', occurred_at: '2026-01-01T00:00:00Z' },
+    { id: 'review-2', label: 'Повторная проверка', status: 'pending', occurred_at: at },
+    { id: 'accepted', label: 'Принято', status: 'future' },
+  ] })
+  const states = {
+    'TASK-101': ready('2026-01-05T00:00:00Z'), 'TASK-102': { display_state: 'limit' }, 'TASK-103': { display_state: 'interrupted' },
+    'TASK-104': { display_state: 'question' }, 'TASK-105': ready('2026-01-03T00:00:00Z'), 'TASK-106': { display_state: 'running' },
+    'TASK-107': { display_state: 'running', integration: { state: 'waiting', position: 2, branch: 'dev' } },
+  }
+  p.runs = Object.entries(states).map(([id, extra], index) =>
+    ({ ...p.runs[0], question: null, run_id: 100 + index, task_id: id, title: 'Работа ' + id, ...extra }))
+  p.queue.composition.members = p.runs.map(run => ({ id: run.task_id, state: 'open', run_id: run.run_id }))
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText(grouping))
+  const rows = () => within(panel.getByRole('region', { name: 'Проход №20' })).getAllByRole('button', { name: /Работа TASK/ })
+  const order = () => rows().map(row => row.nextElementSibling.querySelector('.dispatcher-code').textContent.slice(-1)).join('')
+  expect(order()).toBe('6432751')
+  fireEvent.click(rows()[5])
+  p.runs[4].display_state = 'running'
+  await act(async () => changed())
+  await waitFor(() => expect(order()).toBe('5643271'))
+  expect(rows().map(row => row.getAttribute('aria-pressed') === 'true')).toEqual([true, ...Array(6).fill(false)])
+})
+
 test('законченный проход остаётся до приёмки и стоит ниже нового', async () => {
   const { p, changed } = mockPass()
   const finished = structuredClone(p.queue)
@@ -1075,6 +1102,21 @@ test('номер выбранного поручения виден в шапк�
     expect(dialog.queryByText('Скопировано')).toBeNull()
     expect(number.textContent).toBe('Поручение №9')
   } finally { vi.useRealTimers() }
+})
+
+test('номер задачи в шапке поручения копируется целиком и не открывает карточку', async () => {
+  mockDispatcher()
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const dialog = await openDispatcher()
+  const number = dialog.getByRole('button', { name: 'TASK-007' })
+  expect(number.title).toBe('Скопировать номер задачи')
+  act(() => number.focus())
+  expect(document.activeElement).toBe(number)
+  await act(async () => { fireEvent.click(number) })
+  expect(writeText.mock.calls).toEqual([['TASK-007']])
+  expect(number.nextElementSibling.textContent).toContain('Скопировано')
+  expect(screen.getAllByRole('dialog')).toHaveLength(1)
 })
 
 test('новый запуск выбранной задачи меняет номер в шапке, у прежних записей остаётся свой', async () => {
