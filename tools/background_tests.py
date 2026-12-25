@@ -287,10 +287,10 @@ def start(root: Path, shared: Path, quiet: float) -> None:
     """Запустить наблюдателя отдельно от сессии исполнителя: её завершение его не трогает."""
     script = root / "tools/background_tests.py"
     command = [sys.executable, str(script if script.is_file() else Path(__file__).resolve()), "--watch",
-               "--quiet", str(quiet)]
+               "--root", str(root), "--quiet", str(quiet)]
     with open(shared / "watcher.log", "a", encoding="utf-8") as log:
         options = {"cwd": tempfile.gettempdir(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log,
-                   "env": {**os.environ, "PYTHONIOENCODING": "utf-8", "TASKMARK_MAIN": str(root)}}
+                   "env": {**os.environ, "PYTHONIOENCODING": "utf-8"}}
         if os.name != "nt":
             subprocess.Popen(command, start_new_session=True, preexec_fn=lambda: os.nice(15), **options)
             return
@@ -308,9 +308,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Полный прогон тестов в фоне")
     parser.add_argument("--status", action="store_true", help="чем кончился прошлый прогон; код 0 — текущий код проверен")
     parser.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)
+    # Аргументом, а не переменной окружения: её унаследовали бы тесты и приняли бы проект за свой
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help=argparse.SUPPRESS)
     parser.add_argument("--quiet", type=float, default=QUIET, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    root = main_folder(Path(os.environ.get("TASKMARK_MAIN") or Path(__file__).resolve().parents[1]))
+    root = main_folder(args.root)
     shared = shared_folder(root)
     if shared is None:
         parser.error("проект не в репозитории Git")
