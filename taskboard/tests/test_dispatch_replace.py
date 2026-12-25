@@ -223,8 +223,19 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.assertIn("Берём синий", self.sent()[1]["text"])
         self.assertEqual(len(self.codex.sent), 1)
 
+    def test_lead_continues_return_that_did_not_leave_review(self):
+        self.deliver()
+        self.request_run("return", "Исправь отступ", request_id="r1")
+        run = self.until(lambda run: run["state"] == "running")
+        self.limit(run)
+        self.request_run("resume", request_id="again")
+        self.until(lambda run: run["state"] == "running")
+        self.assertEqual(len(self.codex.sent), 3)
+
     def test_replacement_waits_for_busy_project_and_goes_before_new_tasks(self):
         self.limit(self.begin())
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_limits SET until = 0")  # Лимит вернулся, но место занято.
         self.request_run(task_id="TASK-041")
         self.worker.tick()
         self.take_over_only("TASK-042")

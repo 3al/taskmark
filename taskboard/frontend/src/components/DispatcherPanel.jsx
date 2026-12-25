@@ -27,6 +27,7 @@ const STATES = {
   interrupted: ['Ход прервался', 'red'],
   stopped: ['Ход остановлен', 'amber'],
   limit: ['Лимит исчерпан', 'amber'],
+  limit_wait: ['Ждёт лимита', 'neutral'],
   failed: ['Запуск или ход завершился ошибкой', 'red'],
   ready: ['Готово к проверке', 'green'],
   working: ['Работает', 'blue'],
@@ -96,9 +97,14 @@ function AnswerButton({ className, onAnswer, children }) {
   )
 }
 
+// Состояние словами. Ждущее проект поручение называет задачу, которая его занимает
+function stateLabel(state, waits) {
+  return state === 'place' && waits ? [`Ждёт ${waits.task_id}`, 'neutral'] : STATES[state] || STATES.unknown
+}
+
 // С onAnswer плашка открытого вопроса становится кнопкой перехода к ответу
-function StateBadge({ state, revision = false, onAnswer }) {
-  const [label, tone] = STATES[state] || STATES.unknown
+function StateBadge({ state, waits, revision = false, onAnswer }) {
+  const [label, tone] = stateLabel(state, waits)
   if (['question', 'waiting'].includes(state) && onAnswer) {
     return <AnswerButton className={`dispatcher-badge dispatcher-badge--${tone}`} onAnswer={onAnswer}>{label}</AnswerButton>
   }
@@ -110,13 +116,52 @@ const inRevision = run => run.stages.some(step => step.id.startsWith('revision-'
 
 const stateOf = run => run.display_state || run.state
 
+// Что осталось в законченной выдаче: один и несколько номеров, состояния поручений
+const LEFTOVERS = [
+  ['Нужен ваш ответ', 'Нужен ваш ответ', ['question', 'waiting', 'input']],
+  ['Остановлена', 'Остановлены', ['failed', 'return_failed', 'interrupted', 'stopped']],
+  ['Ждёт доработки', 'Ждут доработки', ['returning']],
+  ['В работе', 'В работе', ['running', 'starting', 'reconcile']],
+  ['Ждёт продолжения', 'Ждут продолжения', null],
+  ['На проверке', 'На проверке', ['ready']],
+]
+
+function leftover(taken) {
+  const groups = LEFTOVERS.map(() => [])
+  for (const run of taken) {
+    const state = run.state === 'returning' ? 'returning' : stateOf(run)
+    const index = LEFTOVERS.findIndex(([, , states]) => states?.includes(state))
+    groups[index < 0 ? LEFTOVERS.findIndex(([, , states]) => !states) : index].push(run.task_id)
+  }
+  return groups.flatMap((ids, index) => ids.length
+    ? [`${LEFTOVERS[index][ids.length > 1 ? 1 : 0]} ${ids.join(', ')}`] : []).join('. ')
+}
+
+function moment(seconds) {
+  const date = new Date(seconds * 1000)
+  const time = date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+  if (date.toDateString() === new Date().toDateString()) return `В ${time}`
+  return `${date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })} в ${time}`
+}
+
+// Когда лимит вернётся и что начнётся первым. Сам лимит назван на плашке задачи
+function limitText({ until, known, task_id, more }) {
+  const when = moment(until)
+  if (task_id) {
+    return `${when} ${known ? 'продолжится' : 'попробуем продолжить'} ${task_id}${more ? ', затем новые задачи' : ''}`
+  }
+  if (!more) return null
+  return `${when} ${known ? 'начнутся новые задачи' : 'попробуем начать следующую задачу'}`
+}
+
 // Что держит проход. Обычный ход словом не называем
-function passStatus({ state, detail, candidate, occupant }, runs, taken) {
+function passStatus({ state, detail, candidate, occupant, pause }, runs, taken) {
   const busy = occupant && runs.find(run => run.run_id === occupant.run_id)
+  const limit = pause && limitText(pause)
   if (state === 'finished') {
     return taken.every(run => stateOf(run) === 'ready')
       ? { warn: true, text: 'Все задачи сданы, ждут вашей проверки' }
-      : { text: 'Проход завершён, новые задачи не начнутся' }
+      : { text: `Выдача закончена. ${leftover(taken)}` }
   }
   if (state === 'paused') {
     const reason = detail?.replace(/^Выдача приостановлена\.\s*/, '')
@@ -125,11 +170,13 @@ function passStatus({ state, detail, candidate, occupant }, runs, taken) {
   }
   if (state === 'confirming') {
     const now = occupant && `. Сейчас ${busy && inRevision(busy) ? 'дорабатывается' : 'выполняется'} ${occupant.task_id}`
-    return { warn: true, text: `Следующая ${candidate}, нужно ваше согласие${now || ''}` }
+    return { warn: true, text: `Следующая ${candidate}, нужно ваше согласие${now || ''}${limit ? `. ${limit}` : ''}` }
   }
   if (state === 'approved') {
-    return { text: `Запуск ${candidate} подтверждён` + (occupant ? `. Ожидается завершение ${occupant.task_id}` : '') }
+    return { text: `Запуск ${candidate} подтверждён` + (occupant ? `. Ожидается завершение ${occupant.task_id}` : '')
+      + (limit ? `. ${limit}` : '') }
   }
+  if (limit) return { warn: true, text: limit }
   if (detail) return { warn: true, text: detail }
   if (occupant && !taken.some(run => run.run_id === occupant.run_id)) {
     return { text: `Следующая начнётся после ${occupant.task_id}` }
@@ -165,7 +212,7 @@ function passSteps(members, taken) {
     if (state === 'accepted') return { id, order: 0, tone: 'accepted', label: 'Принята' }
     if (!run) return { id, order: 3, label: state === 'waiting' ? 'Не взята' : detail }
     const badge = badgeState(run)
-    const [name, tone] = STATES[badge] || STATES.unknown
+    const [name, tone] = stateLabel(badge, run.waits)
     return { id, order: tone === 'green' ? 1 : 2, tone,
       label: PASS_STEPS[badge] || (badge === 'running' && inRevision(run) ? 'На доработке' : name) }
   })
@@ -396,7 +443,7 @@ function Assignment({ project, run, selected, onSelect, onAnswer }) {
       <div id={content} className="contents">
         <span className="dispatcher-code">{run.task_id}</span>
         <strong>{run.title}</strong>
-        <StateBadge state={badgeState(run)} revision={revision} onAnswer={() => onAnswer({ project, run })} />
+        <StateBadge state={badgeState(run)} waits={run.waits} revision={revision} onAnswer={() => onAnswer({ project, run })} />
         {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
           <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
         )}
@@ -799,7 +846,9 @@ function LimitWait({ project, run }) {
   if (cancelled) return <p role="status">Автопродолжение отменено.</p>
   return (
     <div>
-      <p>Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
+      {run.next_probe * 1000 > Date.now() && (
+        <p>Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
+      )}
       <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
         Отменить автопродолжение
       </button>
@@ -841,7 +890,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
       </header>
       {(attention || state === 'ready') && (
         <div className="dispatcher-task-attention">
-          <StateBadge state={badgeState(run)} onAnswer={answer} />
+          <StateBadge state={badgeState(run)} waits={run.waits} onAnswer={answer} />
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (

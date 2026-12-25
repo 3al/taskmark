@@ -205,6 +205,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
   const heading = hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
+    : run.waits ? (run.waits.kind === 'limit' ? 'Ждёт лимита' : `Ждёт ${run.waits.task_id}`)
     : recovery?.reason === 'limit' ? 'Лимит исчерпан'
     : recovery ? label
     : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]

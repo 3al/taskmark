@@ -277,13 +277,13 @@ class ClaudeExecutor:
         if outcome != "stopped":
             raise Rejected("Этот ход идёт в открытом чате или уже завершился.")
 
-    def limit(self, turn: ClaudeTurn, now: float) -> tuple[float | None, str | None, str]:
+    def limit(self, turn: ClaudeTurn, now: float) -> tuple[float | None, str, str]:
         """Срок следующей попытки, её область и описание исчерпанного лимита.
 
         Срок мог пройти, пока доска была выключена: тогда попытка нужна сразу.
         """
         reset = turn.resets_at
-        return (reset + LIMIT_MARGIN if reset else None, json.dumps(["claude", []]) if reset else None,
+        return (reset + LIMIT_MARGIN if reset else None, json.dumps(["claude", []]),
                 dispatch_limits.description(reset))
 
     def check_limit(self, scope: str, now: float) -> tuple[bool, float | None, str | None]:

@@ -34,7 +34,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 16
+SCHEMA = 17
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -401,6 +401,19 @@ class Store:
                 # Чью работу продолжает поручение и кому достанется доработка сданной.
                 db.execute("ALTER TABLE dispatch_runs ADD COLUMN previous_run INTEGER")
                 db.execute("ALTER TABLE dispatch_runs ADD COLUMN next_executor TEXT")
+        if version < 17:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_limits (
+                    harness TEXT PRIMARY KEY, until REAL NOT NULL, known INTEGER NOT NULL,
+                    probe_run INTEGER, probe_at REAL
+                )
+            """)
+            # Поручения, которые уже ждут лимита, держат среду с первого запуска этой версии.
+            db.execute(f"""
+                INSERT OR IGNORE INTO dispatch_limits (harness, until, known)
+                SELECT harness, MAX(next_probe), 1 FROM dispatch_runs
+                WHERE {WAITS_LIMIT} AND next_probe IS NOT NULL GROUP BY harness
+            """)
             db.execute(f"PRAGMA user_version = {SCHEMA}")
         db.commit()
 
@@ -678,7 +691,8 @@ class Store:
         with self.connection() as db:
             changed = db.execute("""
                 UPDATE dispatch_runs SET next_probe = NULL, limit_scope = NULL,
-                    detail = detail || ' Автопродолжение отменено.'
+                    detail = CASE WHEN detail GLOB 'Продолжится после *' THEN 'Автопродолжение отменено.'
+                                  ELSE detail || ' Автопродолжение отменено.' END
                 WHERE id = ? AND tasks_dir = ? AND task_id = ? AND state = 'idle'
                     AND recovery_event = ? AND next_probe IS NOT NULL AND limit_scope IS NOT NULL
             """, (run_id, str(tasks_dir.resolve()), task_id, event_id))
@@ -784,6 +798,75 @@ class Store:
             return bool(item.rowcount)
 
     @staticmethod
+    def _limit_hold(db, harness: str, run_id: int | None = None) -> dict | None:
+        """Ожидание лимита среды или None, если работу можно начинать."""
+        row = db.execute("SELECT * FROM dispatch_limits WHERE harness = ?", (harness,)).fetchone()
+        now = time()
+        if row is None:
+            return None
+        if row["until"] > now:
+            return {**dict(row), "probing": False}
+        if row["probe_at"] and row["probe_run"] != run_id and now < row["probe_at"] + dispatch_limits.PROBE_TIME:
+            return {**dict(row), "probing": True}
+        return None
+
+    def limit_hold(self, harness: str, run_id: int | None = None) -> dict | None:
+        with self.connection() as db:
+            return self._limit_hold(db, harness, run_id)
+
+    @staticmethod
+    def _set_limit(db, harness: str, reset: float | None) -> dispatch_limits.Wait:
+        """Лимит исчерпан: вся среда ждёт. Возвращает, до какого времени."""
+        current = db.execute("SELECT * FROM dispatch_limits WHERE harness = ?", (harness,)).fetchone()
+        wait = dispatch_limits.decide(reset, time(), current)
+        db.execute("INSERT OR REPLACE INTO dispatch_limits (harness, until, known) VALUES (?, ?, ?)",
+                   (harness, wait.until, wait.known))
+        return wait
+
+    def set_limit(self, harness: str, reset: float | None) -> dispatch_limits.Wait:
+        with self.connection() as db:
+            return self._set_limit(db, harness, reset)
+
+    def probe_limit(self, run: dict, *, early: bool = False) -> None:
+        """Первая работа после срока проверяет лимит. early — человек продолжил её раньше срока."""
+        with self.connection() as db:
+            db.execute("""
+                UPDATE dispatch_limits SET until = MIN(until, ?), probe_run = ?, probe_at = ?
+                WHERE harness = ? AND probe_at IS NULL AND (? OR until <= ?)
+            """, (time(), run["id"], time(), run["harness"], early, time()))
+
+    def hold_start(self, run_id: int, detail: str) -> bool:
+        """Отложить поручение без хода. Проект оно не занимает."""
+        with self.connection() as db:
+            return bool(db.execute(f"UPDATE dispatch_runs SET state = '{SUSPENDED}', detail = ? "
+                                   "WHERE id = ? AND state = 'queued'", (detail, run_id)).rowcount)
+
+    @staticmethod
+    def _due_first(db, run) -> str | None:
+        """Задача этого проекта, срок лимита которой наступил. Она продолжается раньше остальных."""
+        row = db.execute(f"""
+            SELECT task_id FROM dispatch_runs WHERE tasks_dir = ? AND id <> ? AND {WAITS_LIMIT}
+                AND kind = 'development' AND limit_scope IS NOT NULL AND next_probe <= ? ORDER BY id LIMIT 1
+        """, (run["tasks_dir"], run["id"], time())).fetchone()
+        return row["task_id"] if row else None
+
+    def due_first(self, run: dict) -> str | None:
+        with self.connection() as db:
+            return self._due_first(db, run)
+
+    @staticmethod
+    def _queue_pause(db, queue) -> dict | None:
+        """До какого времени проход ждёт лимита и какая задача продолжится первой."""
+        hold = Store._limit_hold(db, queue["lead_harness"])
+        if queue["state"] != "active" or not hold or hold["probing"]:
+            return None
+        first = db.execute(f"""
+            SELECT task_id FROM dispatch_runs WHERE tasks_dir = ? AND harness = ? AND {WAITS_LIMIT}
+                AND kind = 'development' AND next_probe IS NOT NULL ORDER BY id LIMIT 1
+        """, (queue["tasks_dir"], queue["lead_harness"])).fetchone()
+        return {"until": hold["until"], "known": bool(hold["known"]), "task_id": first and first["task_id"]}
+
+    @staticmethod
     def _occupied_by(db, run) -> str | None:
         row = db.execute(f"""
             SELECT task_id FROM dispatch_runs WHERE tasks_dir = ? AND id <> ? AND {OCCUPIES} AND kind <> 'discard' LIMIT 1
@@ -817,12 +900,15 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if run["next_probe"] and run["limit_scope"]:
                 # Пауза снята раньше, чем вернулся лимит. Дальше ждём только его.
+                hold = self._limit_hold(db, run["harness"])
+                shown = run["next_probe"] if not hold or hold["known"] else None
                 return bool(db.execute(f"""
                     UPDATE dispatch_runs SET state = 'idle', detail = ? WHERE id = ? AND state = '{SUSPENDED}'
-                """, (dispatch_limits.description(run["next_probe"]), run["id"])).rowcount)
-            other = self._occupied_by(db, run)
+                """, (dispatch_limits.description(shown), run["id"])).rowcount)
+            other = self._occupied_by(db, run) or self._due_first(db, run)
             if other or not self._return_to_queue(db, run):
-                detail = f"Продолжится после {other}." if other else "Продолжится, когда возобновят выдачу прохода."
+                what = "Продолжится" if run["session_id"] or run["previous_run"] else "Работа начнётся"
+                detail = f"{what} после {other}." if other else "Продолжится, когда возобновят выдачу прохода."
                 return bool(db.execute(f"""
                     UPDATE dispatch_runs SET detail = ? WHERE id = ? AND state = '{SUSPENDED}' AND detail IS NOT ?
                 """, (detail, run["id"], detail)).rowcount)
@@ -860,22 +946,33 @@ class Store:
             return True
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         for run in db.execute(f"""
-            SELECT id, task_id, next_probe, limit_scope, session_id FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
+            SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
         """, (str(tasks_dir),)).fetchall():
             task = parse_task(tasks_dir, run["task_id"])
-            if (not (run["next_probe"] and run["limit_scope"]) and Store._may_resume(db, run, task, pipeline)
+            if (not (run["next_probe"] and run["limit_scope"])
+                    and not Store._limit_hold(db, run["harness"], run["id"]) and Store._may_resume(db, run, task, pipeline)
                     and (run["session_id"] or not _start_hold(tasks_dir, task, pipeline, "Работа"))):
                 return True
         return False
 
     @staticmethod
     def _may_resume(db, run, task: dict | None, pipeline: Pipeline) -> bool:
-        """Возврат, который не успел открыть сессию, начинают и с этапа проверки."""
+        """Начатый возврат продолжают и с этапа проверки: карточку он мог не успеть перевести."""
         return _may_continue(task, pipeline) or bool(
-            task and not run["session_id"] and task["meta"].get("status") == _review_status(pipeline)
-            and not stall_of(task["meta"])["paused"]
-            and db.execute("SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'returned'",
-                           (run["id"],)).fetchone())
+            task and task["meta"].get("status") == _review_status(pipeline)
+            and not stall_of(task["meta"])["paused"] and Store._return_begun(db, run))
+
+    @staticmethod
+    def _return_begun(db, run) -> bool:
+        """Исполнитель получил замечания и ещё не сдал доработку."""
+        last = {row["kind"]: row["id"] for row in db.execute("""
+            SELECT kind, MAX(id) AS id FROM dispatch_events
+            WHERE run_id = ? AND kind IN ('returned', 'ready') GROUP BY kind
+        """, (run["id"],))}
+        if "returned" not in last or run["session_id"] and last["returned"] < last.get("ready", 0):
+            return False
+        work = Store._workspace(db, run["tasks_dir"], run["task_id"])
+        return not (run["checks"] and work and work["phase"] == "delivered")
 
     def may_resume(self, run: dict, task: dict | None, pipeline: Pipeline) -> bool:
         with self.connection() as db:
@@ -940,8 +1037,14 @@ class Store:
                 return existing
             if self._holding_queue(db, tasks_dir):
                 raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
-            return self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
-                                 lead_harness=lead_harness, harness=harness)
+            run = self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
+                                lead_harness=lead_harness, harness=harness)
+            hold = None if local else self._limit_hold(db, run["harness"])
+            if hold:
+                run.update(state=SUSPENDED, detail=dispatch_limits.hold_text("Работа начнётся", agent_name(run), hold))
+                db.execute("UPDATE dispatch_runs SET state = ?, detail = ? WHERE id = ?",
+                           (run["state"], run["detail"], run["id"]))
+            return run
 
     @staticmethod
     def _latest(db, tasks_dir: Path, task_id: str):
@@ -1597,7 +1700,13 @@ class Store:
         if run["question_id"]:
             owner, next_step = "human", "Ответьте на открытый вопрос в карточке или ведущем чате."
         elif reason == "limit" and run["next_probe"] and run["state"] == "idle":
-            owner, next_step = "dispatcher", "После восстановления лимита диспетчер продолжит поручение."
+            owner = "dispatcher"
+            if dispatch_limits.waits(run):
+                next_step = "Работа продолжится сама, когда освободится проект."
+            elif "Срок неизвестен" in (run["detail"] or ""):
+                next_step = "Диспетчер раз в 30 минут пробует продолжить одну остановленную задачу."
+            else:
+                next_step = "После восстановления лимита диспетчер продолжит поручение."
         elif reason in {"approval", "input", "limit", "busy", "uncertain", "stopped"}:
             owner = "human"
         elif event["delivery"] == "inbox":
@@ -1636,8 +1745,17 @@ class Store:
             event = db.execute("""
                 SELECT id FROM dispatch_events WHERE run_id = ? AND kind = ? AND request_id = ?
             """, (run["id"], kind, turn_id)).fetchone()
+            wait = None
+            if reason == "limit" and not event:
+                probe = self._failed_probe(db, current, turn_id)
+                wait = self._set_limit(db, current["harness"], reset)
+                if wait.known and not reset:
+                    detail = dispatch_limits.description(wait.until)
             event_id = event["id"] if event else self._event(
                 db, run["id"], kind, detail, request_id=turn_id, details=details if reason == "limit" else None)
+            if wait and probe and not wait.known:
+                # Об этой остановке ведущий уже знает, следующая проба пройдёт без него.
+                db.execute("UPDATE dispatch_lead_delivery SET state = 'expired' WHERE event_id = ?", (event_id,))
             unanswered = bool(current["question_id"])
             if reason == "limit" and unanswered and not event:
                 # Ход с ответом мог оборваться до dispatch resolve. Снимаем только
@@ -1654,9 +1772,8 @@ class Store:
                 # Повторное наблюдение того же хода не переоткрывает отменённое ожидание.
                 if current["recovery_event"] == event_id:
                     return False
-                reset = None
-            if reason != "limit":
-                reset = None
+                wait = None
+            reset = wait.until if wait else None
             if not reset:
                 scope = None
             if (current["recovery_event"], current["state"], current["detail"]) == (event_id, state, detail):
@@ -1666,6 +1783,14 @@ class Store:
                     next_probe = ?, limit_scope = ?, probe_step = 0 WHERE id = ?
             """, (state, turn_id, event_id, detail, reset, scope, run["id"]))
             return True
+
+    @staticmethod
+    def _failed_probe(db, run, turn_id: str) -> bool:
+        """Этот ход Taskmark начал сам, когда срок лимита был неизвестен."""
+        return db.execute("""
+            SELECT 1 FROM dispatch_lead_actions action JOIN dispatch_limits own ON own.harness = ? AND NOT own.known
+            WHERE action.run_id = ? AND action.turn_id = ? AND action.request_id GLOB 'limit:*'
+        """, (run["harness"], run["id"], turn_id)).fetchone() is not None
 
     def seen_lead_event(self, tasks_dir: Path, task_id: str, source: str, event_id: int) -> None:
         with self.connection() as db:
@@ -1709,7 +1834,8 @@ class Store:
         return {
             "id": queue["id"], "mode": queue["mode"], "state": state, "detail": queue["detail"],
             "max_tasks": queue["max_tasks"], "allowed_task_ids": json.loads(queue["task_ids"]),
-            "started": sum(run["state"] != "queued" for run in history), "proposal": proposal,
+            "started": sum(run_started(run) for run in history), "proposal": proposal,
+            "limit": Store._queue_pause(db, queue),
             "current": ({"task_id": current["task_id"], **snapshot(current),
                          "recovery": Store._recovery_view(db, current)} if current else None),
         }
@@ -1724,17 +1850,17 @@ class Store:
     def _awaited_in_queue(db, queue_id: int):
         """Поручение прохода, которое на паузе или ждёт лимита и ещё вернётся в него."""
         return db.execute(f"""
-            SELECT task_id, state, detail FROM dispatch_runs WHERE queue_id = ?
+            SELECT task_id, state, detail, recovery_event FROM dispatch_runs WHERE queue_id = ?
                 AND resolution IS NOT 'queue_invalidated' AND (state = '{SUSPENDED}' OR {WAITS_LIMIT})
             ORDER BY id LIMIT 1
         """, (queue_id,)).fetchone()
 
     @staticmethod
     def _holding_queue(db, tasks_dir: Path):
-        """Проход, которому ещё есть что выдавать. Ждущий только свою задачу проект не держит."""
+        """Проход, из-за которого отдельную задачу сейчас не выдать. Ждущий свою задачу или лимит не мешает."""
         queue = Store._open_queue(db, tasks_dir)
         if (queue and queue["state"] == "active" and queue["current_run"] is None and queue["candidate"] is None
-                and Store._awaited_in_queue(db, queue["id"])):
+                and (Store._awaited_in_queue(db, queue["id"]) or Store._limit_hold(db, queue["lead_harness"]))):
             return None
         return queue
 
@@ -1753,14 +1879,16 @@ class Store:
                                       ("mode", "task_ids", "max_tasks", "request", "context", "constraints")):
                     raise DispatchError("Этот идентификатор уже использован для другого запроса.")
                 return self._queue_view(db, queue)
-            if self._holding_queue(db, tasks_dir):
+            waiting = self._open_queue(db, tasks_dir)
+            # Описание у идущего прохода есть, только когда выдавать нечего и он ждёт свою задачу.
+            if waiting and (self._holding_queue(db, tasks_dir) or not waiting["detail"]
+                            or not self._awaited_in_queue(db, waiting["id"])):
                 raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
             if not enabled(tasks_dir) or not ADAPTERS[lead_harness].trusted(tasks_dir.parent):
                 raise DispatchError("Включите автономность и откройте чат в доверенной папке проекта.")
-            if waiting := self._open_queue(db, tasks_dir):
+            if waiting:
                 task_id = self._awaited_in_queue(db, waiting["id"])["task_id"]
-                self._finish_queue(db, waiting["id"],
-                                   f"Проход завершён, начат новый. {task_id} продолжится отдельным поручением.")
+                self._finish_queue(db, waiting, f"Начат новый проход. {task_id} продолжится отдельным поручением.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
                                              mode, task_ids, max_tasks, request, context, constraints)
@@ -1793,7 +1921,7 @@ class Store:
                     raise DispatchError("Этот идентификатор уже использован для другого запроса.")
                 return self._queue_view(db, queue)
             if queue["state"] == "finished":
-                raise DispatchError("Проход завершён. Для новой выдачи нужно новое поручение.")
+                raise DispatchError("Выдача этого прохода закончена. Для новой выдачи нужно новое поручение.")
             if operation == "approve":
                 if (queue["state"] != "active" or not proposal_id or proposal_id != queue["proposal_id"]
                         or queue["approved"]):
@@ -1825,33 +1953,74 @@ class Store:
             elif operation == "finish":
                 if queue["stop_turn"]:
                     raise DispatchError("Дождитесь подтверждения остановки хода.")
-                self._finish_queue(db, queue_id, "Проход завершён по команде ведущего.")
-                db.execute("""
-                    UPDATE dispatch_runs SET state = 'closed', resolution = 'queue_invalidated'
-                    WHERE id = ? AND state = 'queued' AND previous_run IS NULL
-                """, (queue["current_run"],))
+                self._finish_queue(db, queue, "Причина: команда ведущего.")
             else:
                 raise DispatchError("Неизвестная команда прохода.", 400)
             db.execute("INSERT INTO dispatch_queue_commands VALUES (?, ?, ?)", (queue_id, request_id, command))
             return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?", (queue_id,)).fetchone())
 
     @staticmethod
-    def _finish_queue(db, queue_id: int, detail: str) -> None:
+    def _unaccepted(db, queue_id: int) -> list[str]:
+        """Задачи прохода, которые человек ещё не принял."""
+        return [row["task_id"] for row in db.execute("""
+            SELECT task_id FROM dispatch_runs run WHERE queue_id = ? AND resolution IS NOT 'queue_invalidated'
+                AND state NOT IN ('paused', 'closed')
+                AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
+                                AND event.kind IN ('accepted', 'completed'))
+                AND NOT EXISTS (SELECT 1 FROM dispatch_runs later WHERE later.tasks_dir = run.tasks_dir
+                                AND later.task_id = run.task_id AND later.id > run.id)
+            ORDER BY id
+        """, (queue_id,))]
+
+    @staticmethod
+    def _finish_queue(db, queue, reason: str) -> None:
+        """Закончить выдачу. Проход завершён, только когда приняты все его задачи."""
+        db.execute(f"""
+            UPDATE dispatch_runs SET state = 'closed', resolution = 'queue_invalidated'
+            WHERE queue_id = ? AND previous_run IS NULL AND (
+                (id = ? AND state = 'queued') OR (state = '{SUSPENDED}' AND session_id IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM dispatch_events event WHERE event.run_id = dispatch_runs.id AND event.kind = 'returned')))
+        """, (queue["id"], queue["current_run"]))
+        left = Store._unaccepted(db, queue["id"])
+        detail = (f"Выдача закончена. {reason} Ещё не приняты: {', '.join(left)}." if left
+                  else f"Проход завершён. {reason}")
         db.execute("""
             UPDATE dispatch_queues SET state = 'finished', detail = ?, current_run = NULL,
                 candidate = NULL, proposal_id = NULL, approved = 0 WHERE id = ?
-        """, (detail, queue_id))
-        Store._queue_event(db, queue_id, "queue_finished", detail)
+        """, (detail, queue["id"]))
+        Store._queue_event(db, queue["id"], "queue_issued" if left else "queue_finished", detail)
+
+    def complete_queues(self) -> bool:
+        """Сообщить о проходах, в которых приняли последнюю задачу."""
+        if not self.path.is_file():
+            return False
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            done = [row["id"] for row in db.execute("""
+                SELECT id FROM dispatch_queues queue WHERE state = 'finished' AND mode <> 'once'
+                    AND EXISTS (SELECT 1 FROM dispatch_events WHERE queue_id = queue.id AND kind = 'queue_issued')
+                    AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE queue_id = queue.id AND kind = 'queue_finished')
+            """) if not self._unaccepted(db, row["id"])]
+            for queue_id in done:
+                closed = [run["task_id"] for run in self._queue_history(db, queue_id) if not db.execute("""
+                    SELECT 1 FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+                    WHERE run.tasks_dir = ? AND run.task_id = ? AND event.kind IN ('accepted', 'completed')
+                """, (run["tasks_dir"], run["task_id"])).fetchone()]
+                detail = "Проход завершён. " + (f"Без приёмки закрыты: {', '.join(closed)}." if closed
+                                                else "Все задачи приняты.")
+                db.execute("UPDATE dispatch_queues SET detail = ? WHERE id = ?", (detail, queue_id))
+                self._queue_event(db, queue_id, "queue_finished", detail)
+            return bool(done)
 
     @staticmethod
-    def _end_queue(db, queue, detail: str) -> None:
-        """Завершить проход или дождаться его задачи, которая на паузе или ждёт лимита."""
+    def _end_queue(db, queue, reason: str) -> None:
+        """Закончить выдачу или дождаться задачи прохода, которая на паузе или ждёт лимита."""
         run = Store._awaited_in_queue(db, queue["id"])
         if run is None:
-            Store._finish_queue(db, queue["id"], detail)
+            Store._finish_queue(db, queue, reason)
             return
-        reason = f"она на паузе: {run['detail']}" if run["state"] == SUSPENDED else "исчерпан лимит"
-        waits = f"Проход ждёт {run['task_id']}, {reason}"
+        paused = run["state"] == SUSPENDED and not dispatch_limits.waits(run)
+        waits = f"Проход ждёт {run['task_id']}" + (f", она на паузе: {run['detail']}" if paused else ".")
         if queue["current_run"] or queue["candidate"] or queue["detail"] != waits:
             db.execute("""
                 UPDATE dispatch_queues SET detail = ?, current_run = NULL, candidate = NULL,
@@ -1886,7 +2055,7 @@ class Store:
             if queue["state"] == "paused":
                 return
             if queue["max_tasks"] is not None and len(history) >= queue["max_tasks"]:
-                self._end_queue(db, queue, "Проход завершён. Достигнут предел запусков.")
+                self._end_queue(db, queue, "Достигнут предел запусков.")
                 return
             if current:
                 db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
@@ -1900,7 +2069,12 @@ class Store:
                 return
             candidate = _queue_candidate(db, queue, history)
             if not candidate:
-                self._end_queue(db, queue, "Проход завершён. В To Do нет доступных задач в заданных границах.")
+                self._end_queue(db, queue, "В To Do нет доступных задач в заданных границах.")
+                return
+            if self._limit_hold(db, queue["lead_harness"]):
+                # Предложение и согласие сохраняются, запуск ждёт лимита.
+                if queue["detail"]:
+                    db.execute("UPDATE dispatch_queues SET detail = NULL WHERE id = ?", (queue_id,))
                 return
             task_id, title = candidate
             if queue["mode"] == "confirm":
@@ -2029,8 +2203,10 @@ class Store:
                 if pending["kind"] == kind:
                     return dict(pending)
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
-            if kind in {"resume", "recover"} and (run["state"] in {"ready", "closed", "paused"}
-                                     or stage not in {pipeline.action("start"), pipeline.action("pick")}):
+            if kind in {"resume", "recover"} and (
+                    run["state"] in {"ready", "closed", "paused"}
+                    or stage not in {pipeline.action("start"), pipeline.action("pick")}
+                    and not (stage == _review_status(pipeline) and self._return_begun(db, run))):
                 raise DispatchError("Возобновить можно прерванное или действующее поручение на рабочем этапе.")
             if kind == "refresh" and run["state"] in FINISHED_STATES:
                 raise DispatchError("У завершившего работу исполнителя доступна сохранённая сводка.")
@@ -2189,12 +2365,7 @@ class Store:
             action = self._last_return(db, run["id"])
             if not action or action["state"] != "queued":
                 return None  # Возврат только что отозвали.
-            # В возвратах прежних версий исполнитель записан только у самого возврата.
-            executor = db.execute("""
-                SELECT COALESCE(run.next_executor, item.executor) FROM dispatch_runs run
-                LEFT JOIN dispatch_returns item ON item.action_id = ? AND item.executor IS NOT NULL
-                WHERE run.id = ? LIMIT 1
-            """, (action["id"], run["id"])).fetchone()[0]
+            executor = self._return_executor(db, run, action)
             if run["session_id"] and not executor:
                 db.execute(f"""
                     UPDATE dispatch_runs SET state = 'reconcile', detail = NULL, recovery_event = NULL
@@ -2220,6 +2391,20 @@ class Store:
                            (request, run["id"]))
                 self._fact(db, run["id"], "returned", action["text"], action["id"])
             return None
+
+    def return_executor(self, run: dict) -> str | None:
+        """Среда нового исполнителя ожидающего возврата или None, если прежний остаётся."""
+        with self.connection() as db:
+            return self._return_executor(db, run, self._last_return(db, run["id"]))
+
+    @staticmethod
+    def _return_executor(db, run, action) -> str | None:
+        """Среда нового исполнителя, если его согласовали. В возвратах прежних версий она записана у самого возврата."""
+        return db.execute("""
+            SELECT COALESCE(run.next_executor, item.executor) FROM dispatch_runs run
+            LEFT JOIN dispatch_returns item ON item.action_id = ? AND item.executor IS NOT NULL
+            WHERE run.id = ? LIMIT 1
+        """, (action["id"], run["id"])).fetchone()[0]
 
     def started_by_return(self, run_id: int) -> str:
         """Замечания, с которых началось поручение. Пусто, если его выдали обычным порядком."""
@@ -2454,6 +2639,12 @@ STARTABLE_WORKSPACES = {"working", "ready", "blocked", "delivered", "confirmed"}
 UPDATABLE_WORKSPACES = {"working", "prepared", "publishing", "published", "discard_blocked"}
 
 
+def run_started(run) -> bool:
+    """Запускали ли поручение: в очереди и до восстановления лимита оно ещё не начиналось."""
+    return run["state"] != "queued" and not (
+        run["state"] == SUSPENDED and not run["session_id"] and not run["previous_run"])
+
+
 def snapshot(run: dict | None) -> dict | None:
     if not run:
         return None
@@ -2463,7 +2654,7 @@ def snapshot(run: dict | None) -> dict | None:
     return {"state": state, "run_id": run["id"], **{key: run[key] for key in (
         "harness", "lead_harness", "cwd", "session_id", "source_session_id", "question_id", "question_version", "kind",
         "question", "checks", "detail", "turn_id", "last_probe", "next_probe",
-    )}, "activity": dispatch_activity.view(run)}
+    )}, "waits": dispatch_limits.waits(run), "activity": dispatch_activity.view(run)}
 
 
 def status(tasks_dir: Path, task_id: str) -> dict:
@@ -2834,7 +3025,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         run["integration"] = store.integrations(tasks_dir.resolve()).get(task_id)
         if active:
             run["recovery"] = record["recovery"]
-            if (record["recovery"] or {}).get("reason") == "limit":
+            if (record["recovery"] or {}).get("reason") == "limit" and not run["waits"]:
                 # Срок и управление ожиданием относятся только к панели диспетчера.
                 run.update(detail="Лимит исчерпан.", next_probe=None, last_probe=None)
                 run["recovery"] = {**record["recovery"], "text": run["detail"],
@@ -3580,8 +3771,7 @@ class Worker:
             if (run["state"] == "idle" and run["recovery_kind"] == "recovery_limit"
                     and run["next_probe"] and run["next_probe"] <= time() and run["limit_scope"]
                     and not self.store.active_lead_action(run["id"])):
-                self._check_limit(run)
-                if self.on_change:
+                if self._check_limit(run) and self.on_change:
                     self.on_change()
             elif run["state"] == "queued":
                 self._start(run)
@@ -3600,6 +3790,8 @@ class Worker:
             except (OSError, UnicodeError):
                 # Файлы очереди могли меняться. Другие проекты продолжат работу.
                 continue
+        if self.store.complete_queues() and self.on_change:
+            self.on_change()
         self._deliver_lead_events()
         for work in self.store.idle_workspaces():
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
@@ -3618,16 +3810,29 @@ class Worker:
                 if not task or is_terminal(pipeline, task["meta"].get("status", "")):
                     self._follow_card(run)
                     continue
-                detail = _start_hold(tasks_dir, task, pipeline)
+                heir = self.store.return_executor(run)
+                detail = _start_hold(tasks_dir, task, pipeline) or self._limit_text(
+                    {**run, "harness": heir or run["harness"]}, "Доработка начнётся")
             except (OSError, UnicodeError):
                 continue
             if detail is None:
-                other = self.store.start_return(run)
+                other = self.store.due_first(run) or self.store.start_return(run)
                 detail = f"Доработка начнётся после {other}." if other else None
+                if not other and not heir:  # Нового исполнителя проверит его запуск.
+                    self.store.probe_limit(run)
             if detail and detail != run["detail"]:
                 self.store.update(run["id"], detail=detail)
             if self.on_change and (detail is None or detail != run["detail"]):
                 self.on_change()
+
+    def _limit_text(self, run: dict, what: str) -> str | None:
+        """Причина ждать, если среда исполнителя исчерпала лимит."""
+        hold = self.store.limit_hold(run["harness"], run["id"])
+        if hold and hold["probing"]:
+            with self.store.connection() as db:
+                if self.store._occupied_by(db, run):
+                    return None  # Место занято: точнее назвать задачу, которая его занимает.
+        return dispatch_limits.hold_text(what, agent_name(run), hold) if hold else None
 
     def _follow_card(self, run: dict) -> None:
         """Учесть паузу, её снятие и конец маршрута у поручения без идущего хода."""
@@ -3650,10 +3855,14 @@ class Worker:
         elif paused:
             changed = self.store.suspend(run, paused)
         elif run["state"] == SUSPENDED and not run["session_id"] and (
-                hold := _start_hold(tasks_dir, task, pipeline, "Работа") or self._former_busy(run)):
+                hold := _start_hold(tasks_dir, task, pipeline, "Работа") or self._former_busy(run)
+                or self._limit_text(run, "Работа начнётся")):
             changed = self.store.suspend(run, hold)
         elif run["state"] == SUSPENDED and self.store.may_resume(run, task, pipeline):
-            changed = self.store.unsuspend(run)
+            own_limit = run["next_probe"] and run["limit_scope"]
+            hold = (None if own_limit or run["question_id"] or not run["session_id"]
+                    else self._limit_text(run, "Работа продолжится"))
+            changed = self.store.suspend(run, hold) if hold else self.store.unsuspend(run)
         if changed and self.on_change is not None:
             self.on_change()
 
@@ -3769,6 +3978,12 @@ class Worker:
         # Работу прежнего исполнителя продолжают с её этапа, выбор из To Do к ней не относится.
         from_queue = run["queue_id"] is not None and not run["previous_run"]
         returned = not conflict and not from_queue and self.store.started_by_return(run_id)
+        if hold := self._limit_text(run, "Доработка начнётся" if returned else "Работа начнётся"):
+            changed = (self.store.hold_start(run_id, hold) if run["kind"] == "development"
+                       else hold != run["detail"] and self.store.update(run_id, detail=hold))
+            if changed and self.on_change:
+                self.on_change()
+            return
         if from_queue and not self.store.check_queue_launch(run):
             return
         work = self.store.workspace(tasks_dir, run["task_id"])
@@ -3821,6 +4036,7 @@ class Worker:
                 return
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
+        self.store.probe_limit(run)
         try:
             turn_id = self._agent(run).send(session, _prompt(run) + self.store.handover(run)
                                               + self.store.environment_note(run_id, run["turn_id"]))
@@ -3840,6 +4056,8 @@ class Worker:
             if run["recovery_kind"] == "recovery_unavailable":
                 fields["recovery_event"] = None
         if state == "running":
+            if run.get("recovery_kind") == "recovery_limit":
+                self.store.probe_limit(run, early=True)
             fields["recovery_event"] = None
             fields["limit_scope"] = None
             interrupted = (run.get("recovery_kind") in STOPPED_EVENTS
@@ -3886,51 +4104,61 @@ class Worker:
         if self.store.record_recovery(run, turn_id, reason, state, detail) and self.on_change is not None:
             self.on_change()
 
-    def _check_limit(self, run: dict) -> None:
+    def _check_limit(self, run: dict) -> bool:
+        """Продолжить остановленное лимитом поручение, когда наступил срок. False: ничего не изменилось."""
         tasks = Path(run["tasks_dir"])
 
         def stop(reason):
             self.store.update_limit(run, f"Остановка по лимиту. {reason}")
+            return True
 
+        def wait(until, known, scope):
+            return bool(self.store.update_limit(
+                run, dispatch_limits.description(until if known else None, repeated=True), until, scope))
+
+        hold = self.store.limit_hold(run["harness"], run["id"])
+        if hold and not hold["probing"]:
+            return wait(hold["until"], hold["known"], run["limit_scope"])
         with self.store.connection() as db:
-            if self.store._occupied_by(db, run):
-                return  # Продолжим, когда освободится проект. Проверка срока подождёт.
+            other = self.store._occupied_by(db, run)
+        if other:
+            # Продолжим, когда освободится проект. Проверка лимита подождёт.
+            detail = f"Продолжится после {other}."
+            return detail != run["detail"] and self.store.update(run["id"], detail=detail)
+        if hold:
+            return False
         if run["question_id"] or run["manual_stop_turn"] == run["turn_id"]:
-            stop("Автопродолжение недоступно.")
-            return
+            return stop("Автопродолжение недоступно.")
         available, reset, scope = self._agent(run).check_limit(run["limit_scope"], time())
-        if not available:
-            self.store.update_limit(run, dispatch_limits.description(reset, repeated=True), reset, scope)
-            return
+        # Срока нет, и сведений о лимите тоже: проверить его можно только самой работой.
+        guess = available is None and "Срок неизвестен" in (run["detail"] or "")
+        if not available and not guess:
+            return wait(*self.store.set_limit(run["harness"], reset), scope or run["limit_scope"])
         try:
             snapshot = self._agent(run).read(run["session_id"])
             turn = snapshot.latest
             if (snapshot.session != run["session_id"] or snapshot.cwd != Path(run["cwd"]).resolve()
                     or snapshot.state != "idle" or turn.id != run["turn_id"]
                     or turn.state not in {"failed", "interrupted"}):
-                stop("Сессия занята или исходный ход изменился. Сверьте поручение.")
-                return
+                return stop("Сессия занята или исходный ход изменился. Сверьте поручение.")
             if not snapshot.loaded:
                 self._resume_for_delivery(run, snapshot)
         except (Rejected, Unavailable):
-            stop("Не удалось подтвердить состояние исходной сессии.")
-            return
+            return stop("Не удалось подтвердить состояние исходной сессии.")
         task = parse_task(tasks, run["task_id"])
         pipeline = load_pipeline(config.load_project_config(tasks))
-        if (not task or task["meta"].get("status") not in {pipeline.action("start"), pipeline.action("pick")}
-                or stall_of(task["meta"])["paused"] or self._environment_problem(run)):
-            stop("Сверьте этап задачи и окружение проекта.")
-            return
+        if not self.store.may_resume(run, task, pipeline) or self._environment_problem(run):
+            return stop("Сверьте этап задачи и окружение проекта.")
         action = self.store.claim_limit_resume(run)
         if not action:
-            stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
-            return
+            return stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
+        self.store.probe_limit(run)
         try:
             turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action))
         except SessionBusy:
             self.store.update_lead_action(action, "queued")  # Отправим, когда чат закончит свой ход.
         except Unavailable:
-            return  # verifying продолжит сверку по сохранённому ID без повторной отправки.
+            return True  # verifying продолжит сверку по сохранённому ID без повторной отправки.
         except Rejected as exc:
             self.store.update_lead_action(action, "failed", detail=f"{agent_name(run)} отклонил запрос. {exc}")
             self._update_state(run, "idle", detail=f"{agent_name(run)} отклонил запрос. {exc}",
@@ -3939,6 +4167,7 @@ class Worker:
             self.store.update_lead_action(action, "started", turn_id)
             self._update_state(run, "running", turn_id=turn_id, detail=None)
             self.store.observe_participant(run["session_id"], "working")
+        return True
 
     def _observe(self, run: dict) -> None:
         run_id = run["id"]
@@ -4029,8 +4258,10 @@ class Worker:
         if outcome != "completed" and turn.limit and (
                 is_terminal(pipeline, task["meta"].get("status", "")) or stall_of(task["meta"])["paused"]):
             # Решение человека по карточке важнее ожидания лимита.
-            if self._finish_stopped(run, task["meta"], pipeline, outcome) and self.on_change is not None:
-                self.on_change()
+            if self._finish_stopped(run, task["meta"], pipeline, outcome):
+                self.store.set_limit(run["harness"], self._agent(run).limit(turn, time())[0])
+                if self.on_change is not None:
+                    self.on_change()
             return
         if outcome != "completed" and turn.limit and run["manual_stop_turn"] != turn.id:
             reset, scope, detail = self._agent(run).limit(turn, time())
@@ -4203,7 +4434,8 @@ class Worker:
         task_id = run["task_id"]
         if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
             instruction = (f"Лимит {agent_name(run)} восстановлен. Продолжи в этой сессии с сохранённого шага. "
-                           "Сверь карточку, имеющиеся правки и согласованные границы поручения.")
+                           "Сверь карточку, имеющиеся правки и согласованные границы поручения. "
+                           "Если это доработка по замечаниям и карточка ещё на проверке, начни со скилла fix-task.")
         elif action["kind"] == "integrate":
             instruction = (
                 "Подошла очередь на интеграцию. До сдачи ветку проекта больше никто из исполнителей не меняет. "

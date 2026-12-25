@@ -793,7 +793,10 @@ class DispatchTest(unittest.TestCase):
         inbox = self.command("inbox")["events"]
         self.assertEqual([event["task_id"] for event in inbox if event["kind"] == "ready"],
                          ["TASK-042", "TASK-041"])
-        completed = next(event for event in inbox if event["kind"] == "queue_finished")
+        completed = next(event for event in inbox if event["kind"] == "queue_issued")
+        self.assertIn("Выдача закончена", completed["text"])
+        self.assertIn("Ещё не приняты: TASK-042, TASK-041.", completed["text"])
+        self.assertNotIn("Проход завершён", completed["text"])
         self.command("seen", "queue", "--event-id", str(completed["id"]))
         self.assertNotIn(completed["id"], [event["id"] for event in self.command("inbox")["events"]])
 
@@ -812,6 +815,15 @@ class DispatchTest(unittest.TestCase):
         self.queue_board("TASK-044")
         self.tick_queue()
         self.assertIsNone(self.request_run("status", task_id="TASK-044")["dispatch"])
+
+        def finals():
+            return [event["text"] for event in self.command("inbox")["events"] if event["kind"] == "queue_finished"]
+
+        self.assertEqual(finals(), [])
+        self.request_run("confirm", "Вторую проверил", task_id="TASK-041")
+        self.tick_queue()
+        self.assertEqual(finals(), ["Проход завершён. Все задачи приняты."])
+        self.assertEqual(api.api_dispatch_overview()["projects"][0]["finished"], [])
 
     def test_queue_skips_outside_scope_and_stops_at_limit(self):
         self.task("TASK-043")
@@ -4121,23 +4133,81 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual((self.state()["state"], self.state()["question"]), ("waiting", "Какой цвет?"))
         self.assertEqual(len(self.codex.sent), 1)
 
-    def test_limit_frees_project_and_continues_after_other_task(self):
+    def test_limited_task_continues_before_waiting_ones(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
             session = self.fail_limit()
-            self.request_run(task_id="TASK-041")
-            self.worker.tick()
-            other = self.request_run("status", task_id="TASK-041")["dispatch"]
-            self.assertEqual(other["state"], "running")
+            other = self.request_run(task_id="TASK-041")["dispatch"]
+            self.assertEqual((other["state"], other["waits"]), ("suspended", {"kind": "limit"}))
+            config.save_project_config(self.second, {"autonomy_enabled": True})
+            (self.second / "TASK-051-fixture.md").write_text("---\nid: TASK-051\nstatus: todo\n---\n", encoding="utf-8")
+            api.api_dispatch_request("TASK-051", api.DispatchIn(
+                tasks_dir=str(self.second), session_id="second-lead", operation="start", text="Возьми"), self.request)
+            self.tick_queue()
+            self.assertEqual(len(self.codex.sent), 1)
+            # Лимит ещё действует: ждут все, время новое.
+            clock.return_value = 1200
+            self.windows["secondary"]["resetsAt"] = 1400
+            self.tick_queue()
+            self.assertEqual(len(self.codex.sent), 1)
             self.windows["secondary"]["usedPercent"] = 0
-            clock.return_value = 1500
+            clock.return_value = 1400
+            self.tick_queue()
+            self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+            waiting = self.request_run("status", task_id="TASK-041")["dispatch"]
+            self.assertEqual(waiting["waits"], {"kind": "place", "task_id": "TASK-042"})
+            # Проба прошла, другой проект больше не ждёт.
+            clock.return_value = 1400 + 61
+            self.tick_queue()
+            self.assertEqual(dispatch.store.find(self.second, "TASK-051")["state"], "running")
+            self.task("TASK-042", "done")
+            self.codex.turn(session, self.state()["turn_id"], "completed")
+            self.tick_queue()
+            self.assertEqual(self.request_run("status", task_id="TASK-041")["dispatch"]["state"], "running")
+
+    def test_chosen_task_of_the_pass_waits_for_limit_and_returns(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.queue_board("TASK-042", "TASK-041")
+            plan = self.start_queue(all_tasks=True)
             self.worker.tick()
-            self.assertEqual(len(self.codex.sent), 2)
-            self.task("TASK-041", "done")
-            self.codex.turn(other["session_id"], other["turn_id"], "completed")
-            self.worker.tick()
-            self.worker.tick()
-            self.assertEqual(self.codex.sent[-1][0], session)
+            self.assertEqual(self.state()["state"], "queued")
+            dispatch.store.set_limit("codex", 1200)  # Лимит исчерпал исполнитель другого проекта.
+            self.tick_queue()
+            self.assertEqual((self.state()["state"], self.state()["waits"]), ("suspended", {"kind": "limit"}))
+            self.assertEqual(self.queue_command("status")["started"], 0)
+            self.assertEqual(self.codex.sent, [])
+            clock.return_value = 1200
+            self.tick_queue()
             self.assertEqual(self.state()["state"], "running")
+            self.assertEqual(self.queue_command("status")["current"]["task_id"], "TASK-042")
+            self.assertEqual(len(self.codex.sent), 1)
+            self.assertEqual(self.queue_command("status")["id"], plan["id"])
+
+    def test_approved_launch_waits_for_limit(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.queue_board("TASK-042")
+            plan = self.start_queue("confirm", all_tasks=True)
+            self.tick_queue()
+            proposal = self.queue_command("status")["proposal"]
+            dispatch.store.set_limit("codex", 1200)
+            self.queue_command("approve", queue_id=plan["id"], proposal_id=proposal["id"], request_id="yes")
+            self.tick_queue()
+            self.assertIsNone(self.request_run("status")["dispatch"])
+            clock.return_value = 1200
+            self.tick_queue()
+            self.assertEqual(self.state()["state"], "running")
+
+    def test_paused_card_at_limit_still_holds_other_tasks(self):
+        with patch.object(dispatch, "time", return_value=1000):
+            session = self.launch()
+            self.pause()
+            self.codex.turn(session, "first", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "suspended")
+            self.request_run(task_id="TASK-041")
+            self.tick_queue()
+            self.assertEqual(len(self.codex.sent), 1)
 
     def test_question_after_past_limit_keeps_project_busy(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
@@ -4292,7 +4362,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.tick_queue()
             queue = self.queue_command("status")
             self.assertEqual((queue["state"], queue["current"]), ("active", None))
-            self.assertIn("лимит", queue["detail"])
+            self.assertEqual(queue["detail"], "Проход ждёт TASK-042.")
+            self.assertEqual(queue["limit"], {"until": 1200, "known": True, "task_id": "TASK-042"})
             windows["primary"]["usedPercent"] = 0
             clock.return_value = 1500
             self.tick_queue()
@@ -4378,8 +4449,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             clock.return_value = 1200
             self.worker.tick()
             self.assertIn("Срок неизвестен", self.limit_view()["detail"])
-            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(self.limit_view()["next_probe"], 3000)
             self.assertEqual(len(self.codex.sent), 1)
+            # Сведений о лимите по-прежнему нет: пробуем сами.
+            clock.return_value = 3000
+            self.worker.tick()
+            self.assertEqual(len(self.codex.sent), 2)
 
     def test_limit_direct_reset_and_unavailable(self):
         with patch.object(dispatch, "time", return_value=1000) as clock:
@@ -4396,7 +4471,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 self.worker.tick()
                 read.assert_called_once()
             self.assertIn("Срок неизвестен", self.limit_view()["detail"])
-            self.assertIsNone(self.limit_view()["next_probe"])
+            self.assertEqual(self.limit_view()["next_probe"], 3100)
             self.assertEqual(len(self.codex.sent), 1)
 
     def test_limit_queue_manual_stop(self):
@@ -4416,11 +4491,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(len(self.codex.sent), 1)
 
     def test_limit_missing_reset(self):
-        self.fail_limit(None)
+        with patch.object(dispatch, "time", return_value=1000):
+            self.fail_limit(None)
         event = next(e for e in self.limit_view()["events"] if e["kind"] == "recovery_limit")
         self.assertIn("недельный", event["details"])
         self.assertIn("Срок неизвестен", self.limit_view()["detail"])
-        self.assertIsNone(self.limit_view()["next_probe"])
+        self.assertEqual(self.limit_view()["next_probe"], 2800)
 
     def test_failure_reason(self):
         session = self.launch()
