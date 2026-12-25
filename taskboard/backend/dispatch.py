@@ -33,6 +33,8 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 
 SETTING = "autonomy_enabled"
+# Версия схемы базы поручений.
+SCHEMA = 16
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -56,7 +58,7 @@ LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "r
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
-                "queue_issue_paused", "queue_issue_resumed")
+                "queue_issue_paused", "queue_issue_resumed", "executor_replaced")
 ENVIRONMENT_UPDATED = "environment_updated"
 LEAD_ACTIONS = {"refresh", "resume", "return", "withdraw", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
@@ -146,246 +148,259 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
             db.row_factory = sqlite3.Row
-            db.executescript(f"""
-                CREATE TABLE IF NOT EXISTS dispatch_transfers (
-                    id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
-                    created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), items TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_runs (
-                    id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL,
-                    cwd TEXT NOT NULL, harness TEXT NOT NULL, request TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'queued', session_id TEXT, turn_id TEXT,
-                    question_id TEXT, question TEXT, checks TEXT, detail TEXT
-                );
-                CREATE INDEX IF NOT EXISTS dispatch_task ON dispatch_runs(tasks_dir, task_id, id);
-                CREATE TABLE IF NOT EXISTS dispatch_events (
-                    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
-                    kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
-                    UNIQUE(run_id, kind, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_replies (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
-                    question_id TEXT NOT NULL, question_version INTEGER NOT NULL,
-                    source TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'queued',
-                    UNIQUE(run_id, question_version), UNIQUE(run_id, source, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_messages (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
-                    session_id TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
-                    event_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_events(id),
-                    state TEXT NOT NULL DEFAULT 'queued',
-                    attempt_turn TEXT, delivery_turn TEXT, steered INTEGER NOT NULL DEFAULT 0,
-                    captured INTEGER NOT NULL DEFAULT 0,
-                    UNIQUE(run_id, request_id)
-                );
-                CREATE TRIGGER IF NOT EXISTS dispatch_expire_messages
-                AFTER UPDATE OF state, session_id ON dispatch_runs
-                WHEN NEW.{FINISHED} OR OLD.session_id IS NOT NEW.session_id
-                BEGIN
-                    UPDATE dispatch_messages SET state = 'failed'
-                    WHERE run_id = OLD.id AND state = 'queued';
-                END;
-                CREATE TRIGGER IF NOT EXISTS dispatch_replace_messages
-                AFTER INSERT ON dispatch_runs
-                BEGIN
-                    UPDATE dispatch_messages SET state = 'failed' WHERE state = 'queued' AND run_id IN (
-                        SELECT id FROM dispatch_runs
-                        WHERE tasks_dir = NEW.tasks_dir AND task_id = NEW.task_id AND id < NEW.id
-                    );
-                END;
-                CREATE TABLE IF NOT EXISTS dispatch_workspaces (
-                    tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE,
-                    branch TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
-                    phase TEXT NOT NULL DEFAULT 'working', detail TEXT, review_tree TEXT,
-                    source_commit TEXT, merge_tip TEXT, integration_commit TEXT,
-                    PRIMARY KEY (tasks_dir, task_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_lead_delivery (
-                    event_id INTEGER PRIMARY KEY REFERENCES dispatch_events(id),
-                    state TEXT NOT NULL DEFAULT 'queued'
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_lead_actions (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
-                    kind TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'queued', detail TEXT, prior_state TEXT NOT NULL,
-                    turn_id TEXT,
-                    UNIQUE(run_id, kind, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_returns (
-                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id), request_id TEXT NOT NULL,
-                    action_id TEXT NOT NULL REFERENCES dispatch_lead_actions(id), text TEXT NOT NULL,
-                    stage TEXT NOT NULL, executor TEXT,
-                    PRIMARY KEY (run_id, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_queues (
-                    id INTEGER PRIMARY KEY,
-                    tasks_dir TEXT NOT NULL, source_session_id TEXT NOT NULL, request_id TEXT NOT NULL,
-                    mode TEXT NOT NULL, task_ids TEXT NOT NULL, max_tasks INTEGER,
-                    request TEXT NOT NULL, context TEXT NOT NULL, constraints TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'active', detail TEXT,
-                    candidate TEXT, proposal_id INTEGER, approved INTEGER NOT NULL DEFAULT 0,
-                    current_run INTEGER REFERENCES dispatch_runs(id), stop_turn TEXT,
-                    UNIQUE(tasks_dir, source_session_id, request_id)
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_queue_per_project
-                    ON dispatch_queues(tasks_dir) WHERE state <> 'finished';
-                CREATE TABLE IF NOT EXISTS dispatch_queue_commands (
-                    queue_id INTEGER NOT NULL REFERENCES dispatch_queues(id),
-                    request_id TEXT NOT NULL, command TEXT NOT NULL,
-                    PRIMARY KEY (queue_id, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS dispatch_integrations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
-                    run_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_runs(id),
-                    state TEXT NOT NULL DEFAULT 'waiting', action_id TEXT
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_integration
-                    ON dispatch_integrations(tasks_dir, target) WHERE state <> 'waiting';
-            """)
-            if db.execute("PRAGMA user_version").fetchone()[0] < 15:
-                # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
-                db.execute("BEGIN IMMEDIATE")
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version == 0:
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN source_session_id TEXT")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN context TEXT NOT NULL DEFAULT ''")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN constraints TEXT NOT NULL DEFAULT ''")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN question_version INTEGER")
-                if version < 2:
-                    db.execute("DROP INDEX IF EXISTS dispatch_one_per_cwd")
-                    db.execute(f"""
-                        CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)
-                        WHERE NOT ({FINISHED})
-                    """)
-                if version < 3:
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'development'")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN resolution TEXT")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN prior_turn_id TEXT")
-                if version < 4:
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN queue_id INTEGER REFERENCES dispatch_queues(id)")
-                    db.execute("CREATE INDEX dispatch_runs_queue ON dispatch_runs(queue_id, id)")
-                    db.execute("""
-                        CREATE TABLE dispatch_events_new (
-                            id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES dispatch_runs(id),
-                            kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
-                            queue_id INTEGER REFERENCES dispatch_queues(id), task_id TEXT,
-                            UNIQUE(run_id, kind, request_id),
-                            CHECK ((run_id IS NULL) <> (queue_id IS NULL))
-                        )
-                    """)
-                    db.execute("""
-                        INSERT INTO dispatch_events_new (id, run_id, kind, text, question_id, request_id)
-                        SELECT id, run_id, kind, text, question_id, request_id FROM dispatch_events
-                    """)
-                    db.execute("DROP TABLE dispatch_events")
-                    db.execute("ALTER TABLE dispatch_events_new RENAME TO dispatch_events")
-                if version < 5:
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN recovery_event INTEGER")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN manual_stop_turn TEXT")
-                    db.execute("""
-                        UPDATE dispatch_runs SET manual_stop_turn = (
-                            SELECT stop_turn FROM dispatch_queues WHERE current_run = dispatch_runs.id
-                        ) WHERE id IN (SELECT current_run FROM dispatch_queues WHERE stop_turn IS NOT NULL)
-                    """)
-                if version < 6:
-                    db.execute("ALTER TABLE dispatch_events ADD COLUMN occurred_at TEXT")
-                    db.execute("ALTER TABLE dispatch_runs ADD COLUMN route_status TEXT")
-                    db.execute("""
-                        CREATE TABLE dispatch_participants (
-                            session_id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL,
-                            model TEXT, observed_at TEXT NOT NULL
-                        )
-                    """)
-                    db.execute("""
-                        CREATE INDEX dispatch_event_run ON dispatch_events(run_id, id)
-                    """)
-                    db.execute("""
-                        CREATE INDEX dispatch_dated_events ON dispatch_events(kind, occurred_at)
-                        WHERE occurred_at IS NOT NULL
-                    """)
-                if version < 7:
-                    db.execute("ALTER TABLE dispatch_participants ADD COLUMN chat_name TEXT")
-                if version < 8:
-                    db.execute("ALTER TABLE dispatch_participants ADD COLUMN reasoning_effort TEXT")
-                if version < 9:
-                    columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
-                    if "consultation" not in columns:
-                        db.execute("ALTER TABLE dispatch_messages ADD COLUMN consultation INTEGER NOT NULL DEFAULT 0")
-                    if "detail" not in columns:
-                        db.execute("ALTER TABLE dispatch_messages ADD COLUMN detail TEXT")
-                    db.execute("""
-                        CREATE TABLE IF NOT EXISTS dispatch_consultation_permissions (
-                            run_id INTEGER PRIMARY KEY REFERENCES dispatch_runs(id), permissions TEXT NOT NULL
-                        )
-                    """)
-                if version < 10:
-                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
-                    if "last_probe" not in columns:
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN last_probe REAL")
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN next_probe REAL")
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN probe_step INTEGER NOT NULL DEFAULT 0")
-                    # До появления сверки обрыв после поставки навсегда исключал
-                    # поручение из наблюдения. История отказа остаётся на месте.
-                    db.execute(f"""
-                        UPDATE dispatch_runs AS r SET state = 'reconcile'
-                        WHERE state = 'failed' AND detail = 'Ход Codex прерван.'
-                          AND kind = 'development' AND session_id IS NOT NULL AND turn_id IS NOT NULL
-                          AND checks IS NOT NULL AND manual_stop_turn IS NOT turn_id
-                          AND EXISTS (SELECT 1 FROM dispatch_workspaces w WHERE w.tasks_dir = r.tasks_dir
-                                      AND w.task_id = r.task_id AND w.cwd = r.cwd AND w.phase = 'delivered')
-                          AND NOT EXISTS (SELECT 1 FROM dispatch_runs n WHERE n.tasks_dir = r.tasks_dir
-                                          AND n.task_id = r.task_id AND n.id > r.id)
-                          AND NOT EXISTS (SELECT 1 FROM dispatch_runs WHERE cwd = r.cwd AND NOT ({FINISHED}))
-                    """)
-                if version < 11:
-                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
-                    if "limit_scope" not in columns:
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN limit_scope TEXT")
-                if version < 12:
-                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
-                    if "origin" not in columns:
-                        db.execute("ALTER TABLE dispatch_events ADD COLUMN origin TEXT")
-                    # Отказ запроса записывался вместе с событием без request_id.
-                    db.execute("""
-                        UPDATE dispatch_events SET origin = 'refresh'
-                        WHERE kind = 'blocked' AND request_id IS NULL AND origin IS NULL
-                        AND EXISTS (SELECT 1 FROM dispatch_lead_actions a
-                            WHERE a.run_id = dispatch_events.run_id AND a.kind = 'refresh'
-                            AND a.state = 'failed' AND a.detail = dispatch_events.text)
-                    """)
-                if version < 13:
-                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
-                    if "details" not in columns:
-                        db.execute("ALTER TABLE dispatch_events ADD COLUMN details TEXT")
-                if version < 14:
-                    # До этой версии обе стороны поручения всегда работали в Codex.
-                    for table, column in (("dispatch_runs", "lead_harness"), ("dispatch_queues", "lead_harness"),
-                                          ("dispatch_transfers", "target_harness")):
-                        if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
-                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'codex'")
-                if version < 15:
-                    columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
-                    if "activity" not in columns:
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity TEXT")
-                        db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity_event INTEGER")
-                    # Сведения относятся к одному идущему ходу. Обрыв связи его не заканчивает.
-                    db.execute("""
-                        CREATE TRIGGER IF NOT EXISTS dispatch_forget_activity
-                        AFTER UPDATE OF state, turn_id, session_id ON dispatch_runs
-                        WHEN NEW.state NOT IN ('running', 'reconcile') OR NEW.turn_id IS NOT OLD.turn_id
-                            OR NEW.session_id IS NOT OLD.session_id
-                        BEGIN
-                            UPDATE dispatch_runs SET activity = NULL, activity_event = NULL
-                            WHERE id = NEW.id AND activity IS NOT NULL;
-                        END
-                    """)
-                    db.execute("PRAGMA user_version = 15")
-                db.commit()
+            # Подключений сотни в минуту, поэтому готовую схему не пересоздаём. Новая таблица или столбец
+            # требуют следующей версии, иначе существующая база их не получит.
+            if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA:
+                self._upgrade(db)
             yield db
+
+    @staticmethod
+    def _upgrade(db) -> None:
+        """Создать схему или довести прежнюю до текущей."""
+        db.executescript(f"""
+            CREATE TABLE IF NOT EXISTS dispatch_transfers (
+                id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
+                created TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), items TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_runs (
+                id INTEGER PRIMARY KEY, tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL,
+                cwd TEXT NOT NULL, harness TEXT NOT NULL, request TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued', session_id TEXT, turn_id TEXT,
+                question_id TEXT, question TEXT, checks TEXT, detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS dispatch_task ON dispatch_runs(tasks_dir, task_id, id);
+            CREATE TABLE IF NOT EXISTS dispatch_events (
+                id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
+                UNIQUE(run_id, kind, request_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_replies (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                question_id TEXT NOT NULL, question_version INTEGER NOT NULL,
+                source TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued',
+                UNIQUE(run_id, question_version), UNIQUE(run_id, source, request_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_messages (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                session_id TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
+                event_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_events(id),
+                state TEXT NOT NULL DEFAULT 'queued',
+                attempt_turn TEXT, delivery_turn TEXT, steered INTEGER NOT NULL DEFAULT 0,
+                captured INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(run_id, request_id)
+            );
+            CREATE TRIGGER IF NOT EXISTS dispatch_expire_messages
+            AFTER UPDATE OF state, session_id ON dispatch_runs
+            WHEN NEW.{FINISHED} OR OLD.session_id IS NOT NEW.session_id
+            BEGIN
+                UPDATE dispatch_messages SET state = 'failed'
+                WHERE run_id = OLD.id AND state = 'queued';
+            END;
+            CREATE TRIGGER IF NOT EXISTS dispatch_replace_messages
+            AFTER INSERT ON dispatch_runs
+            BEGIN
+                UPDATE dispatch_messages SET state = 'failed' WHERE state = 'queued' AND run_id IN (
+                    SELECT id FROM dispatch_runs
+                    WHERE tasks_dir = NEW.tasks_dir AND task_id = NEW.task_id AND id < NEW.id
+                );
+            END;
+            CREATE TABLE IF NOT EXISTS dispatch_workspaces (
+                tasks_dir TEXT NOT NULL, task_id TEXT NOT NULL, cwd TEXT NOT NULL UNIQUE,
+                branch TEXT NOT NULL, base TEXT NOT NULL, target TEXT NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'working', detail TEXT, review_tree TEXT,
+                source_commit TEXT, merge_tip TEXT, integration_commit TEXT,
+                PRIMARY KEY (tasks_dir, task_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_lead_delivery (
+                event_id INTEGER PRIMARY KEY REFERENCES dispatch_events(id),
+                state TEXT NOT NULL DEFAULT 'queued'
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_lead_actions (
+                id TEXT PRIMARY KEY NOT NULL,
+                run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                kind TEXT NOT NULL, request_id TEXT NOT NULL, text TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued', detail TEXT, prior_state TEXT NOT NULL,
+                turn_id TEXT,
+                UNIQUE(run_id, kind, request_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_returns (
+                run_id INTEGER NOT NULL REFERENCES dispatch_runs(id), request_id TEXT NOT NULL,
+                action_id TEXT NOT NULL REFERENCES dispatch_lead_actions(id), text TEXT NOT NULL,
+                stage TEXT NOT NULL, executor TEXT,
+                PRIMARY KEY (run_id, request_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_queues (
+                id INTEGER PRIMARY KEY,
+                tasks_dir TEXT NOT NULL, source_session_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                mode TEXT NOT NULL, task_ids TEXT NOT NULL, max_tasks INTEGER,
+                request TEXT NOT NULL, context TEXT NOT NULL, constraints TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active', detail TEXT,
+                candidate TEXT, proposal_id INTEGER, approved INTEGER NOT NULL DEFAULT 0,
+                current_run INTEGER REFERENCES dispatch_runs(id), stop_turn TEXT,
+                UNIQUE(tasks_dir, source_session_id, request_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_queue_per_project
+                ON dispatch_queues(tasks_dir) WHERE state <> 'finished';
+            CREATE TABLE IF NOT EXISTS dispatch_queue_commands (
+                queue_id INTEGER NOT NULL REFERENCES dispatch_queues(id),
+                request_id TEXT NOT NULL, command TEXT NOT NULL,
+                PRIMARY KEY (queue_id, request_id)
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_integrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, tasks_dir TEXT NOT NULL, target TEXT NOT NULL,
+                run_id INTEGER NOT NULL UNIQUE REFERENCES dispatch_runs(id),
+                state TEXT NOT NULL DEFAULT 'waiting', action_id TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS dispatch_one_integration
+                ON dispatch_integrations(tasks_dir, target) WHERE state <> 'waiting';
+        """)
+        # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN source_session_id TEXT")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN context TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN constraints TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN question_version INTEGER")
+        if version < 2:
+            db.execute("DROP INDEX IF EXISTS dispatch_one_per_cwd")
+            db.execute(f"""
+                CREATE UNIQUE INDEX dispatch_one_per_cwd ON dispatch_runs(cwd)
+                WHERE NOT ({FINISHED})
+            """)
+        if version < 3:
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'development'")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN resolution TEXT")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN prior_turn_id TEXT")
+        if version < 4:
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN queue_id INTEGER REFERENCES dispatch_queues(id)")
+            db.execute("CREATE INDEX dispatch_runs_queue ON dispatch_runs(queue_id, id)")
+            db.execute("""
+                CREATE TABLE dispatch_events_new (
+                    id INTEGER PRIMARY KEY, run_id INTEGER REFERENCES dispatch_runs(id),
+                    kind TEXT NOT NULL, text TEXT NOT NULL, question_id TEXT, request_id TEXT,
+                    queue_id INTEGER REFERENCES dispatch_queues(id), task_id TEXT,
+                    UNIQUE(run_id, kind, request_id),
+                    CHECK ((run_id IS NULL) <> (queue_id IS NULL))
+                )
+            """)
+            db.execute("""
+                INSERT INTO dispatch_events_new (id, run_id, kind, text, question_id, request_id)
+                SELECT id, run_id, kind, text, question_id, request_id FROM dispatch_events
+            """)
+            db.execute("DROP TABLE dispatch_events")
+            db.execute("ALTER TABLE dispatch_events_new RENAME TO dispatch_events")
+        if version < 5:
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN recovery_event INTEGER")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN manual_stop_turn TEXT")
+            db.execute("""
+                UPDATE dispatch_runs SET manual_stop_turn = (
+                    SELECT stop_turn FROM dispatch_queues WHERE current_run = dispatch_runs.id
+                ) WHERE id IN (SELECT current_run FROM dispatch_queues WHERE stop_turn IS NOT NULL)
+            """)
+        if version < 6:
+            db.execute("ALTER TABLE dispatch_events ADD COLUMN occurred_at TEXT")
+            db.execute("ALTER TABLE dispatch_runs ADD COLUMN route_status TEXT")
+            db.execute("""
+                CREATE TABLE dispatch_participants (
+                    session_id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL,
+                    model TEXT, observed_at TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE INDEX dispatch_event_run ON dispatch_events(run_id, id)
+            """)
+            db.execute("""
+                CREATE INDEX dispatch_dated_events ON dispatch_events(kind, occurred_at)
+                WHERE occurred_at IS NOT NULL
+            """)
+        if version < 7:
+            db.execute("ALTER TABLE dispatch_participants ADD COLUMN chat_name TEXT")
+        if version < 8:
+            db.execute("ALTER TABLE dispatch_participants ADD COLUMN reasoning_effort TEXT")
+        if version < 9:
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
+            if "consultation" not in columns:
+                db.execute("ALTER TABLE dispatch_messages ADD COLUMN consultation INTEGER NOT NULL DEFAULT 0")
+            if "detail" not in columns:
+                db.execute("ALTER TABLE dispatch_messages ADD COLUMN detail TEXT")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_consultation_permissions (
+                    run_id INTEGER PRIMARY KEY REFERENCES dispatch_runs(id), permissions TEXT NOT NULL
+                )
+            """)
+        if version < 10:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            if "last_probe" not in columns:
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN last_probe REAL")
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN next_probe REAL")
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN probe_step INTEGER NOT NULL DEFAULT 0")
+            # До появления сверки обрыв после поставки навсегда исключал
+            # поручение из наблюдения. История отказа остаётся на месте.
+            db.execute(f"""
+                UPDATE dispatch_runs AS r SET state = 'reconcile'
+                WHERE state = 'failed' AND detail = 'Ход Codex прерван.'
+                  AND kind = 'development' AND session_id IS NOT NULL AND turn_id IS NOT NULL
+                  AND checks IS NOT NULL AND manual_stop_turn IS NOT turn_id
+                  AND EXISTS (SELECT 1 FROM dispatch_workspaces w WHERE w.tasks_dir = r.tasks_dir
+                              AND w.task_id = r.task_id AND w.cwd = r.cwd AND w.phase = 'delivered')
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_runs n WHERE n.tasks_dir = r.tasks_dir
+                                  AND n.task_id = r.task_id AND n.id > r.id)
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_runs WHERE cwd = r.cwd AND NOT ({FINISHED}))
+            """)
+        if version < 11:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            if "limit_scope" not in columns:
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN limit_scope TEXT")
+        if version < 12:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
+            if "origin" not in columns:
+                db.execute("ALTER TABLE dispatch_events ADD COLUMN origin TEXT")
+            # Отказ запроса записывался вместе с событием без request_id.
+            db.execute("""
+                UPDATE dispatch_events SET origin = 'refresh'
+                WHERE kind = 'blocked' AND request_id IS NULL AND origin IS NULL
+                AND EXISTS (SELECT 1 FROM dispatch_lead_actions a
+                    WHERE a.run_id = dispatch_events.run_id AND a.kind = 'refresh'
+                    AND a.state = 'failed' AND a.detail = dispatch_events.text)
+            """)
+        if version < 13:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_events)")}
+            if "details" not in columns:
+                db.execute("ALTER TABLE dispatch_events ADD COLUMN details TEXT")
+        if version < 14:
+            # До этой версии обе стороны поручения всегда работали в Codex.
+            for table, column in (("dispatch_runs", "lead_harness"), ("dispatch_queues", "lead_harness"),
+                                  ("dispatch_transfers", "target_harness")):
+                if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT 'codex'")
+        if version < 15:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            if "activity" not in columns:
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity TEXT")
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN activity_event INTEGER")
+            # Сведения относятся к одному идущему ходу. Обрыв связи его не заканчивает.
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS dispatch_forget_activity
+                AFTER UPDATE OF state, turn_id, session_id ON dispatch_runs
+                WHEN NEW.state NOT IN ('running', 'reconcile') OR NEW.turn_id IS NOT OLD.turn_id
+                    OR NEW.session_id IS NOT OLD.session_id
+                BEGIN
+                    UPDATE dispatch_runs SET activity = NULL, activity_event = NULL
+                    WHERE id = NEW.id AND activity IS NOT NULL;
+                END
+            """)
+        if version < 16:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            if "previous_run" not in columns:
+                # Чью работу продолжает поручение и кому достанется доработка сданной.
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN previous_run INTEGER")
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN next_executor TEXT")
+            db.execute(f"PRAGMA user_version = {SCHEMA}")
+        db.commit()
 
     def find(self, tasks_dir: Path, task_id: str, *, with_events: bool = False) -> dict | None:
         if not self.path.is_file():
@@ -435,7 +450,8 @@ class Store:
             run = db.execute("""
                 SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? AND id = ?
             """, (str(tasks_dir), task_id, run_id)).fetchone()
-            if not run or run["session_id"] != session_id or run["harness"] not in ADAPTERS:
+            # У нового исполнителя сессия ещё не открыта, а вопрос прежнего уже ждёт ответа.
+            if not run or (run["session_id"] or "") != session_id or run["harness"] not in ADAPTERS:
                 raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
             previous = db.execute("""
                 SELECT * FROM dispatch_replies WHERE run_id = ? AND source = ? AND request_id = ?
@@ -808,6 +824,11 @@ class Store:
                 return bool(db.execute(f"""
                     UPDATE dispatch_runs SET detail = ? WHERE id = ? AND state = '{SUSPENDED}' AND detail IS NOT ?
                 """, (detail, run["id"], detail)).rowcount)
+            if not run["session_id"]:
+                # Замена исполнителя. Сессию откроет обычный запуск, вопрос прежнего ждёт в поручении.
+                return bool(db.execute(f"""
+                    UPDATE dispatch_runs SET state = 'queued', detail = NULL WHERE id = ? AND state = '{SUSPENDED}'
+                """, (run["id"],)).rowcount)
             state = "idle" if run["question_id"] else "reconcile"
             changed = db.execute(f"""
                 UPDATE dispatch_runs SET state = ?, detail = NULL, recovery_event = NULL, limit_scope = NULL,
@@ -837,10 +858,11 @@ class Store:
             return True
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         for run in db.execute(f"""
-            SELECT task_id, next_probe, limit_scope FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
+            SELECT task_id, next_probe, limit_scope, session_id FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
         """, (str(tasks_dir),)).fetchall():
-            if not (run["next_probe"] and run["limit_scope"]) and _may_continue(
-                    parse_task(tasks_dir, run["task_id"]), pipeline):
+            task = parse_task(tasks_dir, run["task_id"])
+            if (not (run["next_probe"] and run["limit_scope"]) and _may_continue(task, pipeline)
+                    and (run["session_id"] or not _start_hold(tasks_dir, task, pipeline, "Работа"))):
                 return True
         return False
 
@@ -907,19 +929,89 @@ class Store:
                                  lead_harness=lead_harness, harness=harness)
 
     @staticmethod
+    def _latest(db, tasks_dir: Path, task_id: str):
+        return db.execute("""
+            SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+        """, (str(tasks_dir), task_id)).fetchone()
+
+    @staticmethod
     def _enqueue(db, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                  constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None,
-                 lead_harness: str, harness: str = "") -> dict:
+                 lead_harness: str, harness: str = "", previous_run: int | None = None) -> dict:
+        latest = Store._latest(db, tasks_dir, task_id)
+        if not local and latest and latest["state"] == "failed" and latest["previous_run"] and not latest["session_id"]:
+            previous_run = previous_run or latest["id"]  # Замена не запустилась, работа прежнего ещё не принята.
         # Исполнитель по умолчанию работает в той же среде, что и ведущий.
         item = db.execute("""
             INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
-                                       request, context, constraints, state, session_id, kind, queue_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       request, context, constraints, state, session_id, kind, queue_id, previous_run)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (str(tasks_dir), task_id, work["cwd"], harness or lead_harness, lead_harness, source, text, context, constraints,
               "running" if local else "queued", source if local else None,
-              "local" if local else "development", queue_id))
+              "local" if local else "development", queue_id, previous_run))
         Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
         return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
+
+    @staticmethod
+    def _replaced_event(db, run, new, key: str) -> None:
+        Store._fact(db, new["id"], "executor_replaced",
+                    f"Исполнитель сменился: {agent_name(run)} ({run['session_id'] or 'сессия не открывалась'}) → "
+                    f"{agent_name(new)}. Рабочая папка прежняя.", key)
+
+    @staticmethod
+    def _predecessors(db, run) -> list[dict]:
+        """Поручения прежних исполнителей этой работы, от первого к последнему."""
+        chain = []
+        while run["previous_run"]:
+            run = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run["previous_run"],)).fetchone()
+            chain.insert(0, dict(run))
+        return chain
+
+    def former_session(self, run: dict) -> dict | None:
+        """Последний из прежних исполнителей, который успел открыть сессию."""
+        if not run["previous_run"]:
+            return None
+        with self.connection() as db:
+            return next((item for item in reversed(self._predecessors(db, run)) if item["session_id"]), None)
+
+    def handover(self, run: dict) -> str:
+        """Что новый исполнитель должен знать о работе прежнего."""
+        if not run["previous_run"]:
+            return ""
+        with self.connection() as db:
+            chain = self._predecessors(db, run)
+            text = (
+                f"\n\nТы продолжаешь эту задачу вместо прежнего исполнителя {agent_name(chain[-1])}. Его переписка тебе "
+                "недоступна. Рабочая папка и ветка прежние, в папке могут быть незакоммиченные правки. Прочитай карточку "
+                "с комментариями, сверь git status и git diff, сохрани сделанное и продолжай с того места, где работа "
+                "остановилась. Если карточка уже в рабочем статусе, повторно её не бери.")
+            marks = ", ".join("?" * len(chain))
+            ids = [item["id"] for item in chain]
+            orders = [row["text"] for row in db.execute(f"""
+                SELECT text FROM dispatch_events WHERE run_id IN ({marks}) AND kind = 'returned'
+                AND id > COALESCE((SELECT MAX(id) FROM dispatch_events WHERE run_id IN ({marks}) AND kind = 'ready'), 0)
+                ORDER BY id
+            """, (*ids, *ids))]
+            orders += [row["text"] for row in db.execute(f"""
+                SELECT text FROM dispatch_lead_actions WHERE run_id IN ({marks}) AND kind IN ('resume', 'recover')
+                AND text <> '' ORDER BY rowid
+            """, ids)]
+            orders = [order for order in dict.fromkeys(orders) if order not in run["request"]]
+            if orders:
+                text += "\n\nУказания, которые прежний исполнитель мог не выполнить:\n" + "\n\n".join(orders)
+            answers = [f"Вопрос: {row['question']}\nОтвет: {row['text']}" for row in db.execute(f"""
+                SELECT reply.text, COALESCE(question.text, '') AS question FROM dispatch_replies reply
+                LEFT JOIN dispatch_events question ON question.id = reply.question_version
+                WHERE reply.run_id IN ({marks}) AND reply.state <> 'superseded' ORDER BY reply.question_version
+            """, ids)]
+            if answers:
+                text += "\n\nОтветы пользователя прежнему исполнителю:\n" + "\n\n".join(answers)
+            if run["question"]:
+                text += (
+                    f"\n\nОткрытый вопрос прежнего исполнителя перешёл к тебе и уже сохранён:\n{run['question']}\n"
+                    "Второй раз его не задавай. Изучи работу, сделай то, что от ответа не зависит, и заверши ход: "
+                    "ответ придёт отдельным сообщением в эту сессию.")
+            return text
 
     @staticmethod
     def _workspace(db, tasks_dir: Path, task_id: str) -> dict | None:
@@ -1712,7 +1804,7 @@ class Store:
                 self._finish_queue(db, queue_id, "Проход завершён по команде ведущего.")
                 db.execute("""
                     UPDATE dispatch_runs SET state = 'closed', resolution = 'queue_invalidated'
-                    WHERE id = ? AND state = 'queued'
+                    WHERE id = ? AND state = 'queued' AND previous_run IS NULL
                 """, (queue["current_run"],))
             else:
                 raise DispatchError("Неизвестная команда прохода.", 400)
@@ -1976,9 +2068,8 @@ class Store:
                 raise DispatchError("Поручение изменилось. Сверьте его состояние.")
             last = self._last_return(db, run["id"])
             failed = last and last["state"] == "failed" and latest["state"] == "ready"
-            if executor and not failed:
-                raise DispatchError("Нового исполнителя назначают, когда исходная сессия не открывается "
-                                    "и возврат не удался.")
+            if executor:
+                db.execute("UPDATE dispatch_runs SET next_executor = ? WHERE id = ?", (executor, run["id"]))
             if last and last["state"] == "queued" and latest["state"] in {RETURNING, "queued", "reconcile"}:
                 if not text:
                     raise DispatchError("Укажите текст замечаний.", 400)
@@ -2064,8 +2155,12 @@ class Store:
             action = self._last_return(db, run["id"])
             if not action or action["state"] != "queued":
                 return None  # Возврат только что отозвали.
-            executor = db.execute("SELECT executor FROM dispatch_returns WHERE action_id = ? AND executor IS NOT NULL",
-                                  (action["id"],)).fetchone()
+            # В возвратах прежних версий исполнитель записан только у самого возврата.
+            executor = db.execute("""
+                SELECT COALESCE(run.next_executor, item.executor) FROM dispatch_runs run
+                LEFT JOIN dispatch_returns item ON item.action_id = ? AND item.executor IS NOT NULL
+                WHERE run.id = ? LIMIT 1
+            """, (action["id"], run["id"])).fetchone()[0]
             if run["session_id"] and not executor:
                 db.execute(f"""
                     UPDATE dispatch_runs SET state = 'reconcile', detail = NULL, recovery_event = NULL
@@ -2082,7 +2177,8 @@ class Store:
                 db.execute("UPDATE dispatch_runs SET state = 'ready', detail = NULL WHERE id = ?", (run["id"],))
                 new = self._enqueue(db, Path(run["tasks_dir"]), run["task_id"], run["source_session_id"], request,
                                     run["context"], run["constraints"], run, lead_harness=run["lead_harness"],
-                                    harness=executor["executor"])
+                                    harness=executor, previous_run=run["id"])
+                self._replaced_event(db, run, new, action["id"])
                 # По записи видно, что поручение начато возвратом, а замечания остаются в его событиях.
                 self._fact(db, new["id"], "returned", action["text"], action["id"])
             else:
@@ -2319,7 +2415,7 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     events = [{key: value for key, value in event.items() if key != "request_id"}
               for event in run["events"] if event["kind"] not in DIALOGUE_EVENTS]
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
-        "request", "context", "constraints", "replies", "lead_action", "recovery",
+        "request", "context", "constraints", "replies", "lead_action", "recovery", "next_executor",
     )}, "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
         "result": next((event for event in reversed(events) if event["kind"] == "ready"), None)}}
 
@@ -2371,13 +2467,13 @@ def lead_payload(event: dict) -> dict:
     return payload
 
 
-def _return_hold(tasks_dir: Path, task: dict, pipeline: Pipeline) -> str | None:
-    """Чего, кроме свободного исполнителя, ждёт возврат."""
+def _start_hold(tasks_dir: Path, task: dict, pipeline: Pipeline, what: str = "Доработка") -> str | None:
+    """Чего, кроме свободного проекта, ждёт возврат или замена исполнителя."""
     if paused := stall_of(task["meta"])["paused"]:
-        return f"Доработка начнётся после паузы: {paused}"
+        return f"{what} начнётся после паузы: {paused}"
     stalled = stall_details(tasks_dir, task["meta"], pipeline)
     if stalled["stalled"] and not stalled["stale"]:
-        return f"Доработка ждёт {', '.join(stalled['blocked_by'])}."
+        return f"{what} ждёт {', '.join(stalled['blocked_by'])}."
     if task["meta"].get("status") not in {pipeline.action("start"), pipeline.action("pick"), _review_status(pipeline)}:
         return "Доработка начнётся, когда карточка вернётся на проверку или в работу."
     return None
@@ -2389,7 +2485,7 @@ def _check_waiting_returns(tasks_dir: Path, task_id: str) -> None:
     for run in store.waiting_returns(tasks_dir):
         pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
         task = parse_task(tasks_dir, run["task_id"])
-        if run["task_id"] != task_id and task and not _return_hold(tasks_dir, task, pipeline):
+        if run["task_id"] != task_id and task and not _start_hold(tasks_dir, task, pipeline):
             raise DispatchError(f"Сначала исполнитель доработает {run['task_id']}: этот возврат уже ждёт. "
                                 "Повторите поручение после него.")
 
@@ -2502,6 +2598,14 @@ def check_return_lead(run: dict | None, task_id: str, source: str) -> None:
             "Папка и правки останутся прежними.")
     if not run or run["source_session_id"] != source or run["kind"] != "development":
         raise DispatchError("Команда доступна в текущем ведущем чате поручения.", 403)
+
+
+def wake() -> None:
+    """Разбудить диспетчер. Запрос уже сохранён и дождётся его, если запуск не удался."""
+    try:
+        process.ensure()
+    except OSError:
+        pass
 
 
 def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
@@ -2628,9 +2732,9 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
 
 def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, phase: str | None = None) -> dict:
     # Ответ на вопрос сохраняется и во время паузы, исполнитель получит его после.
-    answers = bool(task and run["harness"] in ADAPTERS and run["session_id"]
+    answers = bool(task and run["harness"] in ADAPTERS
                    and not is_terminal(pipeline, task["meta"].get("status", "")))
-    allowed = answers and not stall_of(task["meta"])["paused"] and run["state"] != SUSPENDED
+    allowed = answers and run["session_id"] and not stall_of(task["meta"])["paused"] and run["state"] != SUSPENDED
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
     available_kind = run["kind"] in {"development", "local"}
     consultation = (allowed and ADAPTERS[run["harness"]].consultations and available_kind and review and run["state"] == "ready"
@@ -2691,8 +2795,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
 
 def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: str,
                question_id: str, version: int | None, source: str, request_id: str, text: str, lead: str = "") -> dict:
-    if not (run_id and session_id and question_id and version):
-        raise DispatchError("Укажите поручение, сессию и актуальную версию вопроса.", 400)
+    if not (run_id and question_id and version):
+        raise DispatchError("Укажите поручение и актуальную версию вопроса.", 400)
     if not (request_id.strip() and text.strip()) or source not in {"board", "lead", "telegram"}:
         raise DispatchError("Укажите текст, источник и идентификатор запроса.", 400)
     refusal = None
@@ -2941,7 +3045,8 @@ def check_former_lead(run: dict | None, source: str) -> None:
         return
     with store.connection() as db:
         rows = db.execute("SELECT items FROM dispatch_transfers WHERE tasks_dir = ?", (run["tasks_dir"],))
-        if any(item["source"] == source and any(r["id"] == run["id"] for r in item["runs"])
+        ids = {run["id"], *(item["id"] for item in Store._predecessors(db, run))}
+        if any(item["source"] == source and any(r["id"] in ids for r in item["runs"])
                for row in rows for item in json.loads(row["items"])):
             raise DispatchError("Управление передано другому ведущему.", 403)
 
@@ -3452,7 +3557,7 @@ class Worker:
                 if not task or is_terminal(pipeline, task["meta"].get("status", "")):
                     self._follow_card(run)
                     continue
-                detail = _return_hold(tasks_dir, task, pipeline)
+                detail = _start_hold(tasks_dir, task, pipeline)
             except (OSError, UnicodeError):
                 continue
             if detail is None:
@@ -3483,6 +3588,9 @@ class Worker:
                 run["id"], "closed", f"Состояние задачи: {pipeline.label_of(task['meta'].get('status', ''))}.")
         elif paused:
             changed = self.store.suspend(run, paused)
+        elif run["state"] == SUSPENDED and not run["session_id"] and (
+                hold := _start_hold(tasks_dir, task, pipeline, "Работа") or self._former_busy(run)):
+            changed = self.store.suspend(run, hold)
         elif run["state"] == SUSPENDED and _may_continue(task, pipeline):
             changed = self.store.unsuspend(run)
         if changed and self.on_change is not None:
@@ -3554,6 +3662,18 @@ class Worker:
         if (changed or queued) and self.on_change is not None:
             self.on_change()
 
+    def _former_busy(self, run: dict) -> str | None:
+        """Прежнюю сессию мог открыть и продолжить сам человек. Двое одну папку не правят."""
+        former = self.store.former_session(run)
+        if not former or former["harness"] not in self.agents:
+            return None
+        try:
+            active = self._agent(former).read(former["session_id"], turns=False).active
+        except (OSError, Rejected, Unavailable):
+            return None  # Недоступная сессия и есть обычная причина замены.
+        return (f"Прежний исполнитель {agent_name(former)} ещё работает. Новый начнёт, когда закончится его ход."
+                if active else None)
+
     def _environment_problem(self, run: dict, *, returning: bool = False) -> str | None:
         """Сверить окружение перед ходом. Отставшие файлы начатой работы обновляются здесь же."""
         tasks = Path(run["tasks_dir"])
@@ -3585,7 +3705,8 @@ class Worker:
         cwd = Path(run["cwd"])
         tasks_dir = Path(run["tasks_dir"])
         conflict = run["kind"] == "conflict"
-        from_queue = run["queue_id"] is not None
+        # Работу прежнего исполнителя продолжают с её этапа, выбор из To Do к ней не относится.
+        from_queue = run["queue_id"] is not None and not run["previous_run"]
         returned = not conflict and not from_queue and self.store.started_by_return(run_id)
         if from_queue and not self.store.check_queue_launch(run):
             return
@@ -3593,7 +3714,7 @@ class Worker:
         try:
             if not registry.find_project(tasks_dir) or not self._agent(run).trusted(tasks_dir.parent):
                 raise DispatchError(f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}.")
-            if from_queue or returned:
+            if from_queue or returned or run["previous_run"]:
                 self.store.prepare_workspace(tasks_dir, run["task_id"])
             problem = self._environment_problem(run)
             if problem:
@@ -3614,7 +3735,7 @@ class Worker:
             else:
                 session = self._agent(run).start_session(cwd)
         except OSError as exc:
-            if not from_queue and not returned:
+            if not from_queue and not returned and not run["previous_run"]:
                 raise
             self._fail(run, str(exc))
             return
@@ -3640,7 +3761,8 @@ class Worker:
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
-            turn_id = self._agent(run).send(session, _prompt(run) + self.store.environment_note(run_id, run["turn_id"]))
+            turn_id = self._agent(run).send(session, _prompt(run) + self.store.handover(run)
+                                              + self.store.environment_note(run_id, run["turn_id"]))
         except Rejected:
             self._fail(run, f"{agent_name(run)} отклонил запуск хода.")
         except Unavailable:

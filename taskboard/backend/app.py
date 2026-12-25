@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.agents import HARNESS_NAMES, Rejected, Unavailable
-from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, dispatch_transfer, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, dispatch_replace, dispatch_transfer, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -1160,7 +1160,7 @@ class DispatchIn(DispatchCaller):
     session_id: str = Field(default="", max_length=128)
     operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
                        "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
-                       "cleanup_report", "inbox", "seen", "refresh", "resume", "return", "withdraw",
+                       "cleanup_report", "inbox", "seen", "refresh", "resume", "return", "withdraw", "replace",
                        "summary", "result", "blocked"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
@@ -1171,7 +1171,7 @@ class DispatchIn(DispatchCaller):
     executor_session_id: str = Field(default="", max_length=128)
     reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
-    executor_harness: Literal["", "codex", "claude", "opencode"] = ""
+    executor_harness: Literal["", "codex", "claude", "opencode", "same"] = ""
     new_executor: bool = False
     no_other_chat: bool = False
     context: str = Field(default="", max_length=4000)
@@ -1187,6 +1187,7 @@ class DispatchMessageIn(BaseModel):
 
 
 class DispatchReplyIn(DispatchMessageIn):
+    session_id: str = Field(default="", max_length=128)  # У нового исполнителя сессия ещё не открыта.
     question_id: str = Field(min_length=1, max_length=128)
     question_version: int = Field(gt=0)
 
@@ -1231,6 +1232,7 @@ class TransferIn(DispatchCaller):
     operation: Literal["transfer", "outgoing"] = "transfer"
     items: list[str] | None = None
     confirm: str = ""
+    executor_choice: Literal["", "same", "codex", "claude"] = ""
 
 
 @app.post("/api/dispatch/transfer")
@@ -1268,7 +1270,8 @@ def api_dispatch_transfer(body: TransferIn, request: Request) -> dict:
             dispatch.attach_lead(body.harness, target, tasks_dir)
         with dispatch._delivery_lock:
             result = dispatch_transfer.transfer(tasks_dir, target, body.items, body.confirm,
-                                                outgoing=body.operation == "outgoing", harness=body.harness)
+                                                outgoing=body.operation == "outgoing", harness=body.harness,
+                                                executor=body.executor_choice)
     except dispatch_transfer.InvalidTarget as exc:
         raise HTTPException(exc.status, {"code": "transfer_target", "message": str(exc)}) from exc
     except dispatch.DispatchError as exc:
@@ -1414,6 +1417,15 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
     try:
         if body.executor:
             dispatch.check_executor(dispatch.store.find(tasks_dir, task_id), body.harness, body.session_id, operation)
+        if body.executor_harness == "same" and operation != "replace":
+            raise dispatch.DispatchError("Прежнего исполнителя выбирают при передаче управления или замене.", 400)
+        if operation == "replace":
+            if body.executor_harness == "opencode":
+                raise dispatch.DispatchError("Исполнитель OpenCode пока недоступен.", 403)
+            result = dispatch_replace.replace_command(tasks_dir, task_id, body.session_id, body.executor_harness,
+                                                      body.request_id)
+            watcher.send("changed")
+            return result
         if body.operation == "start":
             result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
                                      local=body.local, context=body.context, constraints=body.constraints,

@@ -644,13 +644,13 @@ class ClaudeDispatchTest(unittest.TestCase):
     def codex_script(self, *args, source="sender"):
         return json.loads(self.run_script("dispatch", *args, source=source))
 
-    def take_over(self, call):
+    def take_over(self, call, *options):
         """Показать состав и принять его после согласия человека."""
         preview = call("transfer")
         keys = ",".join(item["key"] for item in preview["items"])
         self.assertTrue(keys, "передавать нечего")
         preview = call("transfer", "--items", keys)
-        self.assertTrue(call("transfer", "--items", keys, "--confirm", preview["token"])["transferred"])
+        self.assertTrue(call("transfer", "--items", keys, "--confirm", preview["token"], *options)["transferred"])
 
     def test_control_moves_between_harnesses_and_back(self):
         chat = self.lead()
@@ -669,7 +669,7 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.hook("event", "Stop", prompt_id="p0")
         self.worker.tick()  # Событие выдано чату, но показать его он не успел.
         self.assertEqual(self.delivery()[-1][1], "verifying")
-        self.take_over(self.codex_script)
+        self.take_over(self.codex_script, "--executor", "same")
         run = self.state()
         self.assertEqual((run["source_session_id"], run["lead_harness"], run["session_id"]),
                          ("sender", "codex", session))

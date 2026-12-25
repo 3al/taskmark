@@ -3809,10 +3809,13 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
         parser.add_argument("--items", help="Ключи поручений и проходов через запятую")
         parser.add_argument("--confirm", default="", help="Код проверенного состава после согласия человека")
+        parser.add_argument("--executor", choices=("same", "codex", "claude"), default="",
+                            help="исполнитель, которого назвал человек: same — прежний, иначе среда нового")
         args = parser.parse_args(argv[1:])
         return _dispatch_http(args.tasks_dir.resolve(), "transfer", {
             "operation": "transfer", **_dispatch_caller(),
             "items": args.items.split(",") if args.items else None, "confirm": args.confirm,
+            "executor_choice": args.executor,
         })
     if argv[:1] == ["queue"]:
         return _dispatch_queue(argv[1:])
@@ -3821,7 +3824,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                                               "accept", "reconciled", "recheck", "prepare",
                                               "integrate", "delivered", "confirm", "cleanup", "gate",
                                               "cleanup_report", "inbox", "seen", "refresh", "resume",
-                                              "return", "withdraw", "summary", "result", "blocked"))
+                                              "return", "withdraw", "replace", "summary", "result", "blocked"))
     parser.add_argument("task_id", nargs="?")
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--question-id", default="")
@@ -3833,10 +3836,10 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
     parser.add_argument("--harness", choices=("codex", "claude", "opencode"),
                         help="среда, из которой запрошен запуск задачи")
-    parser.add_argument("--executor", choices=("codex", "claude"), default="",
-                        help="среда исполнителя, по умолчанию та же, что у ведущего")
+    parser.add_argument("--executor", choices=("codex", "claude", "same"), default="",
+                        help="среда исполнителя, по умолчанию та же, что у ведущего; same отменяет замену")
     parser.add_argument("--new-executor", action="store_true",
-                        help="после согласия человека передать неудавшийся возврат новому исполнителю")
+                        help="после согласия человека передать возврат новому исполнителю")
     parser.add_argument("--no-other-chat", action="store_true",
                         help="человек подтвердил, что над возвращаемой задачей не работает другой чат")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
