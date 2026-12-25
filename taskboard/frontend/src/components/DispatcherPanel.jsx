@@ -529,11 +529,12 @@ function History({ run, stage, onShowAll }) {
                 : <span className="dispatcher-code">Без даты</span>}
               <div className="dispatcher-event-body">
                 <small>
-                  {[event.source || 'Источник неизвестен', event.channel,
+                  {[event.source || 'Источник неизвестен',
                     run.stages.find(step => step.id === event.stage)?.label].filter(Boolean).join(' · ')}
                 </small>
                 {event.important && <strong>Препятствие</strong>}
                 <span>{event.text}</span>
+                {event.decision && <p className="dispatcher-decision">Решение: {event.decision}</p>}
                 {event.action && <p>{event.action}</p>}
                 {event.details && <details><summary>Подробности</summary>{event.details}</details>}
               </div>

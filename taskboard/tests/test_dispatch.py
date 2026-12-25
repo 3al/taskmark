@@ -393,7 +393,8 @@ class DispatchTest(unittest.TestCase):
                     dispatch.Store._event(db, target["run_id"], "returned", "Исправить")
         events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
         [answer] = [e for e in events if e["kind"] == "reply"]
-        self.assertEqual((answer["source"], answer["channel"], answer["stage"]), ("Пользователь", "С доски", "work"))
+        self.assertEqual((answer["source"], answer["text"], answer["stage"]),
+                         ("Диспетчер", "Получен ответ с доски.", "work"))
         self.assertNotIn("Берём синий", str(events))
         reports = [e for e in events if "Сборка готова" in e["text"]]
         self.assertEqual(len(reports), 3)
@@ -425,6 +426,159 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual([e["source"] for e in obstacles()],
                          ["Диспетчер", "Источник неизвестен", "Источник неизвестен"])
 
+    def feed(self):
+        return [(e["source"], e["text"], e.get("decision")) for e in self.dispatch_history()["events"]]
+
+    def test_dispatcher_signs_every_service_event(self):
+        session = self.launch()
+        run = self.state()["run_id"]
+        with dispatch.store.connection() as db:
+            for kind in ("launch", "work_started", "resumed", "executor_replaced", "environment_updated", "paused",
+                         "closed", "failed", "interruption", "recovery_limit", "recovery_stopped", "turn_silent",
+                         "queue_issue_paused", "queue_issue_resumed", "accepted", "completed", "return_withdrawn"):
+                dispatch.Store._event(db, run, kind, "Служебное " + kind)
+            for kind in ("reply", "lead_reply", "telegram_reply"):
+                dispatch.Store._event(db, run, kind, "Служебное")
+            # Старый отказ без ID и автора: исполнитель без ID записать его не может.
+            dispatch.Store._event(db, run, "blocked", "Служебное blocked")
+            first = db.execute("SELECT MAX(id) FROM dispatch_events").fetchone()[0]
+        events = [e for e in self.dispatch_history()["events"]
+                  if e["text"].startswith(("Служебное", "Получен ответ"))]
+        self.assertEqual(len(events), 21)
+        self.assertEqual({(e["role"], e["source"]) for e in events}, {("service", "Диспетчер")})
+        self.assertIn("Получен ответ через Telegram.", [e["text"] for e in events])
+
+        with dispatch.store.connection() as db:
+            dispatch.Store._event(db, run, "return_queued", "Возврат ждёт исполнителя.\nИсправь цвет")
+            dispatch.Store._event(db, run, "return_added", "Замечания к возврату дополнены.\nИ размер")
+            dispatch.Store._event(db, run, "ready", "Проверено на доске")
+        self.request_run("blocked", "Нет доступа", session, request_id="own")
+        added = [e for e in self.dispatch_history()["events"] if int(str(e["id"]).split("-")[0]) > first]
+        self.assertEqual([(e["source"], e["text"]) for e in added], [
+            ("Диспетчер", "Возврат ждёт исполнителя."), ("Ведущий", "Исправь цвет"),
+            ("Диспетчер", "Замечания к возврату дополнены."), ("Ведущий", "И размер"),
+            ("Диспетчер", "Передано на проверку."), ("Исполнитель", "Проверено на доске"),
+            ("Исполнитель", "Нет доступа")])
+        self.assertEqual(len({e["id"] for e in added}), 7)
+
+    def decide(self, session, target, decision, *, signed=True):
+        self.run_script("TASK-042", "--note", decision, "--agent", "A", *(["--from-user"] if signed else []),
+                        source=session)
+        self.request_run("resolve", decision, session, question_id=target["question_id"],
+                         question_version=target["question_version"])
+
+    def test_decision_is_shown_once_with_its_answer(self):
+        session = self.launch()
+        target = self.open_reply_target(session)
+        self.send_reply(target, text="да")
+        self.run_script("TASK-042", "--note", "Пока жду, сверил цвета", "--agent", "A", source=session)
+        self.decide(session, target, "Согласован синий фон")
+        self.assertEqual(self.feed()[-2:], [
+            ("Диспетчер", "Получен ответ с доски.", "Согласован синий фон"),
+            ("Исполнитель", "Пока жду, сверил цвета", None)])
+
+        # Дословная копия ответа смысла решения не подтверждает.
+        target = self.open_reply_target(session, "Продолжать?", "q2")
+        self.send_reply(target, "reply-2", "да")
+        self.decide(session, target, "да", signed=False)
+        self.assertEqual(self.feed()[-1], ("Диспетчер", "Получен ответ с доски.", None))
+
+        # Решение из чата исполнителя: ответа через Taskmark не было.
+        target = self.open_reply_target(session, "Какой размер?", "q3")
+        self.decide(session, target, "Размер прежний")
+        self.assertEqual(self.feed()[-1], ("Исполнитель", "Решение пользователя: Размер прежний", None))
+        with self.assertRaises(HTTPException):
+            self.decide(session, target, "Другой размер")
+
+    def test_old_repeated_answer_is_hidden_only_next_to_it(self):
+        session = self.launch()
+        target = self.open_reply_target(session)
+        self.send_reply(target, text="да")
+        run = target["run_id"]
+        with dispatch.store.connection() as db:
+            add = lambda kind, text: dispatch.Store._event(db, run, kind, text)
+            add("recovery_limit", "Лимит исчерпан.")
+            add("resumed", "Поручение возобновлено.")
+            add("executor_note", "да")
+            add("executor_note", "Сборка готова")
+            add("executor_note", "Да")
+            add("ready", "Проверено")
+            add("returned", "Исправить")
+            add("executor_note", "да")
+        self.assertEqual([text for source, text, _ in self.feed() if source == "Исполнитель"],
+                         ["Какой цвет?", "Сборка готова", "Да", "Проверено", "да"])
+
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_events SET text = 'Решение пользователя: согласован синий' "
+                       "WHERE id = (SELECT MIN(id) FROM dispatch_events WHERE run_id = ? AND text = 'да' "
+                       "AND kind = 'executor_note')", (run,))
+        feed = self.feed()
+        self.assertIn(("Диспетчер", "Получен ответ с доски.", "согласован синий"), feed)
+        self.assertNotIn("Решение пользователя", str(feed))
+
+    def test_return_to_handoff_reads_in_order_through_limit(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session = self.launch()
+            self.task("TASK-042", "testing")
+            self.request_run("checked", "Проверено", source=session)
+            self.codex.turn(session, "first", "completed")
+            self.worker.tick()
+            self.request_run("return", "Исправь цвет", request_id="return-1")
+            self.worker.tick()
+            self.task("TASK-042", "development")
+            target = self.open_reply_target(session)
+            self.codex.turn(session, self.state()["turn_id"], "completed")
+            self.worker.tick()
+            self.send_reply(target, text="да")
+            self.worker.tick()
+            self.worker.tick()
+            self.codex.rate_limits = lambda: {"rateLimits": {"primary": {"usedPercent": 0}}}
+            self.codex.turn(session, self.state()["turn_id"], "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.worker.tick()
+            clock.return_value = 1300
+            self.worker.tick()
+            self.assertEqual(self.state()["state"], "running")
+            self.decide(session, target, "Согласован синий фон")
+            self.run_script("TASK-042", "--note", "Цвет исправлен", "--agent", "A", source=session)
+            self.request_run("checked", "Повторно проверено", source=session)
+            self.request_run("result", "Фон синий", source=session)
+            self.task("TASK-042", "testing")
+            self.codex.turn(session, self.state()["turn_id"], "completed")
+            self.worker.tick()
+        events = self.dispatch_history()["events"]
+        start = next(i for i, e in enumerate(events) if e["kind"] == "returned")
+        self.assertEqual([e["kind"] for e in events[start:]], [
+            "returned", "question", "reply", "recovery_limit", "resumed", "executor_note", "checked", "result",
+            "ready"])
+        self.assertEqual(events[start + 2]["decision"], "Согласован синий фон")
+        self.assertEqual(sorted(e["occurred_at"] for e in events), [e["occurred_at"] for e in events])
+
+    def test_run_started_by_return_has_no_empty_work_stage(self):
+        self.launch()
+        run = self.state()["run_id"]
+        with dispatch.store.connection() as db:
+            db.execute("DELETE FROM dispatch_events WHERE run_id = ? AND kind = 'work_started'", (run,))
+            dispatch.Store._event(db, run, "executor_replaced", "Исполнитель сменился")
+            dispatch.Store._event(db, run, "returned", "Исправить")
+            dispatch.Store._event(db, run, "work_started", "Исполнитель начал работу.")
+
+        def stages():
+            return [s["label"] for s in api.api_dispatch_overview()["projects"][0]["runs"][0]["stages"]]
+
+        self.assertEqual(stages(), ["Запуск", "Доработка", "Повторная проверка", "Принято"])
+        with dispatch.store.connection() as db:
+            dispatch.Store._event(db, run, "ready", "Проверено")
+        self.assertEqual(stages(), ["Запуск", "Доработка", "Повторная проверка", "Принято"])
+
+        # В старом поручении начало работы не записано, но до возврата его сдавали.
+        with dispatch.store.connection() as db:
+            db.execute("DELETE FROM dispatch_events WHERE run_id = ? AND kind <> 'launch'", (run,))
+            dispatch.Store._event(db, run, "ready", "Проверено")
+            dispatch.Store._event(db, run, "returned", "Исправить")
+        self.assertEqual(stages(), ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
+
     def test_progress_after_observing_resumed_turn(self):
         session = self.launch()
         self.task("TASK-042", "development")
@@ -455,7 +609,8 @@ class DispatchTest(unittest.TestCase):
         def answer():
             events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
             [reply] = [e for e in events if e["kind"] == "lead_reply"]
-            self.assertEqual((reply["role"], reply["channel"]), ("user", "Через ведущего"))
+            self.assertEqual((reply["role"], reply["source"], reply["text"]),
+                             ("service", "Диспетчер", "Получен ответ через ведущего."))
             self.assertEqual(reply["stage"], events[-2]["stage"])
             return reply
 

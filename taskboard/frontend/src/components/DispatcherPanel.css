@@ -582,7 +582,6 @@
 }
 .dispatcher-events li[data-role="executor"] { --event-color: #83baff; }
 .dispatcher-events li[data-role="lead"] { --event-color: #c4a0ff; }
-.dispatcher-events li[data-role="user"] { --event-color: #71d7c6; }
 .dispatcher-event-body {
   border-left: 2px solid var(--event-color, #555568);
   padding-left: 10px;
@@ -611,6 +610,7 @@
   font-size: 12px;
 }
 .dispatcher-event-body p { margin-top: 4px; }
+.dispatcher-event-body .dispatcher-decision { font-size: 13px; color: #d4d4de; }
 .dispatcher-event-body details { margin-top: 5px; font-size: 12px; color: #b7b7c8; }
 .dispatcher-event-body summary { cursor: pointer; color: #cad5ed; }
 .dispatcher-events time { padding-top: 2px; font: 12px monospace; color: #9999ac; }
