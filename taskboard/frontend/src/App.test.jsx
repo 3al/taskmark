@@ -298,7 +298,7 @@ test('смена ведущего разделяет проходы и пору�
   const { dashboard } = mockDispatcher()
   const items = [
     { key: 'q13', source: 'lead-1', queue: 13, runs: [{ task: 'TASK-007', id: 7 }] },
-    { key: 'r9', source: 'lead-1', task: 'TASK-009' },
+    { key: 'r9', runs: [{ task: 'TASK-009', id: 9 }], source: 'lead-1', task: 'TASK-009' },
     { key: 'r4', source: 'other', task: 'TASK-004' },
   ]
   dashboard.projects[0].transfer = { items, history: [] }
@@ -316,17 +316,23 @@ test('смена ведущего разделяет проходы и пору�
   expect(dialog.queryByText(/TASK-004/)).toBeNull()
   fireEvent.change(dialog.getByLabelText('ID нового чата'), { target: { value: 'new' } })
   fireEvent.click(dialog.getByRole('checkbox', { name: /Проход №13/ }))
-  const preview = { items: [items[0]], token: 'token', target: 'new' }
+  fireEvent.click(dialog.getByRole('checkbox', { name: /TASK-009/ }))
+  const named = (item, text) => ({ ...item, runs: item.runs.map(run => ({ ...run, executor: { text } })) })
+  const preview = { token: 'token', target: 'new', items: [
+    named(items[0], 'Работу продолжит прежний исполнитель Codex.'),
+    named(items[1], 'Если вернёте на доработку, её сделает новый исполнитель Claude Code.'),
+  ] }
   fetch.mockResolvedValueOnce(jsonResponse(preview))
   fireEvent.click(dialog.getByText('Предпросмотр'))
   expect(await dialog.findByText('Новый ведущий')).toBeTruthy()
   expect(JSON.parse(fetch.mock.calls.find(([url]) => url.includes('/dispatch/transfer'))[1].body).confirm).toBe('')
   expect(dialog.getAllByText('План работ')).toHaveLength(1)
-  expect(dialog.queryByText(/TASK-009/)).toBeNull()
+  expect(dialog.getByText('TASK-007: Работу продолжит прежний исполнитель Codex.')).toBeTruthy()
+  expect(dialog.getByText('Если вернёте на доработку, её сделает новый исполнитель Claude Code.')).toBeTruthy()
   fetch.mockResolvedValueOnce(jsonResponse({ ...preview, transferred: true }))
   fireEvent.click(dialog.getByRole('button', { name: 'Сменить ведущего' }))
   expect(await screen.findByText('Управление передано')).toBeTruthy()
-  expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13'])
+  expect(JSON.parse(fetch.mock.calls.find(([, opts]) => opts?.body?.includes('"confirm":"token"'))[1].body).items).toEqual(['q13', 'r9'])
 })
 
 test('для чата Claude Code окно смены ведущего даёт фразу вместо поля ID', async () => {

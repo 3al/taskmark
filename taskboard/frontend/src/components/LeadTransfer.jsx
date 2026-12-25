@@ -67,7 +67,7 @@ function taskLabel(task, titles) {
   return title && title !== task ? task + ' · ' + title : task
 }
 
-function Item({ item, titles, composition, checked, onChange, expanded, onExpand }) {
+function Item({ item, titles, composition, checked, onChange, expanded, onExpand, executors }) {
   const title = item.queue ? 'Проход №' + item.queue : taskLabel(item.task, titles)
   return <div className="transfer-item">
     {onChange ? <label>
@@ -78,6 +78,11 @@ function Item({ item, titles, composition, checked, onChange, expanded, onExpand
       ? <QueueComposition composition={composition} expanded={expanded} onExpand={onExpand} />
       : item.runs.map(run =>
         <div className="transfer-child" key={run.id}>{taskLabel(run.task, titles)}</div>))}
+    {/* Кто продолжит работу. Для прохода с раскрытым составом задачу называем в строке */}
+    {executors && item.runs?.map(run => run.executor &&
+      <div className="transfer-child" key={'executor-' + run.id}>
+        {item.queue ? run.task + ': ' + run.executor.text : run.executor.text}
+      </div>)}
   </div>
 }
 
@@ -233,11 +238,11 @@ export default function LeadTransfer({ group, onClose }) {
           <section>
             <h3>Что перейдёт новому ведущему</h3>
             <div className="transfer-box">
-              {preview.items.map(item => <Item key={item.key} item={item} titles={titles}
+              {preview.items.map(item => <Item key={item.key} item={item} titles={titles} executors
                 composition={project.queue?.composition} expanded={expanded} onExpand={setExpanded} />)}
             </div>
           </section>
-          <p>Новый ведущий получит открытые вопросы и непрочитанные события. Прежний потеряет управление выбранными поручениями. Исполнители продолжат работу в тех же сессиях.</p>
+          <p>Новый ведущий получит открытые вопросы и непрочитанные события. Прежний потеряет управление выбранными поручениями. Папки и правки останутся прежними.</p>
         </> : <fieldset disabled={busy}>
           {section(true, 'Активные проходы', 'Проход передаётся целиком. Новый ведущий получит открытые поручения и будущие задачи по правилам прохода. Принятые задачи останутся в истории.')}
           {section(false, 'Отдельные поручения', 'Можно выбрать каждое по отдельности.')}

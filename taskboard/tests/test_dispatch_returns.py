@@ -233,7 +233,6 @@ class DispatchReturnTest(unittest.TestCase):
         session = self.deliver("TASK-041", integrate=True)
         other = self.deliver("TASK-042")
         cwd = self.run_of("TASK-041")["cwd"]
-        self.assertIn("не открывается", self.refuse("return", "Рано", "TASK-041", request_id="r0", new_executor=True))
         thread = self.codex.threads.pop(session)
         self.give_back("TASK-041", "Замечание", "r1")
         self.give_back("TASK-042", "Другое", "r2")

@@ -57,7 +57,7 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
     try {
       const address = {
         run_id: run.run_id,
-        session_id: run.session_id,
+        session_id: run.session_id || '',
         text: answer,
         request_id: attempts.current.get(key),
       }

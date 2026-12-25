@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from backend import config, dispatch
+from backend import config, dispatch, dispatch_replace
 from backend.agents import Rejected, Unavailable
 from backend.statuses import load_pipeline
 from backend.task_parser import parse_task
@@ -74,6 +74,17 @@ def _withdraw(db, path, items):
             pass  # Прежний чат увидит лишнее уведомление, но управлять уже не сможет.
 
 
+def _executors(db, items, harness, choice=""):
+    """Назвать для каждого поручения, кто продолжит работу после передачи."""
+    named = []
+    for item in items:
+        runs = [{**run, "executor": dispatch_replace.plan(
+            db, db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run["id"],)).fetchone(), harness, choice)}
+            for run in item["runs"]]
+        named.append({**item, "runs": runs})
+    return named
+
+
 def _apply(db, path, items, target, harness):
     _withdraw(db, path, items)
     for item in items:
@@ -95,12 +106,13 @@ def _apply(db, path, items, target, harness):
                 WHERE event_id IN (SELECT id FROM dispatch_events WHERE run_id = ?)
                   AND (state <> 'seen' OR event_id IN (SELECT question_version FROM dispatch_runs WHERE id = ?))
             """, (run["id"], run["id"]))
+            dispatch_replace.apply(db, run["id"], run["executor"])
     db.execute("INSERT INTO dispatch_transfers(tasks_dir, target, target_harness, items) VALUES (?, ?, ?, ?)",
                (path, target, harness, json.dumps(items, ensure_ascii=False)))
 
 
 def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False,
-             harness=dispatch.DEFAULT_HARNESS):
+             harness=dispatch.DEFAULT_HARNESS, executor=""):
     if not dispatch.enabled(tasks_dir):
         raise dispatch.DispatchError("Автономный режим выключен.", 403)
     if not target and not dispatch.store.path.is_file():
@@ -125,12 +137,22 @@ def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=Fals
         ).fetchone():
             raise InvalidTarget("Укажите ID ведущего чата вместо ID исполнителя.")
         version = history[0]["id"] if history else 0
+        if target:
+            items = _executors(db, items, harness)
         token = hashlib.sha256(json.dumps([path, version, target, items], sort_keys=True).encode()).hexdigest()
+        shown = items
+        if executor and target:
+            # Другой вариант человек называет в ответе на показанный состав, поэтому код состава прежний.
+            shown = _executors(db, items, harness, executor)
         if confirm:
             if not target or not items or not keys or set(keys) != {i["key"] for i in items} or token != confirm:
-                raise dispatch.DispatchError("Состав или ведущий изменился. Проверьте передачу заново.")
+                raise dispatch.DispatchError("Состав, ведущий или состояние работы изменились. "
+                                             "Проверьте передачу заново.")
+            for item in shown:
+                for run in item["runs"]:
+                    dispatch_replace.check_trust(run["executor"], tasks_dir)
             try:
-                _apply(db, path, items, target, harness)
+                _apply(db, path, shown, target, harness)
             except sqlite3.IntegrityError as exc:
                 raise dispatch.DispatchError("Этот чат уже запускал проход с таким идентификатором.") from exc
-        return dict(items=items, history=history, target=target, token=token, transferred=bool(confirm))
+        return dict(items=shown, history=history, target=target, token=token, transferred=bool(confirm))
