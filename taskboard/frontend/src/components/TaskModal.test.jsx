@@ -537,6 +537,21 @@ test('при подтверждённом лимите виден срок бе�
   expect(screen.queryByText(/Следующая попытка/)).toBeNull()
 })
 
+test.each([
+  ['Ждёт лимита', { kind: 'limit' }, 'Доработка начнётся после восстановления лимита Claude Code, ожидается 25.12.2026 22:50.'],
+  ['Ждёт TASK-414', { kind: 'place', task_id: 'TASK-414' }, 'Продолжится после TASK-414.'],
+])('карточка называет, чего ждёт поручение: %s', async (heading, waits, detail) => {
+  const dispatch = { state: 'suspended', harness: 'claude', detail, waits,
+    recovery: waits.kind === 'place' ? { reason: 'limit', text: detail } : null }
+  fetch.mockImplementation(async url => ({
+    ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+  }))
+  open()
+  expect(await screen.findByText(heading)).toBeTruthy()
+  expect(screen.getByText(detail)).toBeTruthy()
+  expect(screen.queryByText('Лимит исчерпан')).toBeNull()
+})
+
 test('при потере связи видны сроки сверки для любого исполнителя', async () => {
   const dispatch = { state: 'reconcile', harness: 'opencode', last_probe: 1000, next_probe: 1300 }
   fetch.mockImplementation(async url => ({

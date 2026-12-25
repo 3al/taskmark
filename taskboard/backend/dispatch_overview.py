@@ -140,6 +140,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             else:
                 queues[row["tasks_dir"]] = dict(row)
         for queue in [*queues.values(), *(item for items in finished.values() for item in items)]:
+            queue["pause"] = dispatch.Store._queue_pause(db, queue)
             occupant = dispatch.Store._occupant(db, Path(queue["tasks_dir"]))
             queue["occupant"] = occupant and {"run_id": occupant["id"], "task_id": occupant["task_id"]}
             queue["history"] = dispatch.Store._queue_history(db, queue["id"])
@@ -200,18 +201,25 @@ def _composition(tasks_dir, pipeline, current, tasks):
         members.append(dict(id=task_id, title=meta.get("title") or entry.get("title"),
                             state=state, detail=detail, run_id=run["id"] if run else None))
     return dict(id=current["id"], all_tasks=not allowed, max_tasks=current["max_tasks"],
-                started=sum(run["state"] != "queued" for run in history), counts=counts, members=members)
+                started=sum(dispatch.run_started(run) for run in history), counts=counts, members=members)
 
 
 def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list) -> dict:
     """Проход для панели: состав, состояние и то, чего он ждёт. Без прохода поля пустые."""
     if not current:
-        return dict.fromkeys(("composition", "mode", "candidate", "request", "occupant", "lead", "detail"),
+        return dict.fromkeys(("composition", "mode", "candidate", "request", "occupant", "lead", "detail", "pause"),
                              None) | {"state": "idle"}
     state = current["state"]
     if state == "active" and current["proposal_id"]:
         state = "approved" if current["approved"] else "confirming"
-    return {"composition": _composition(tasks_dir, pipeline, current, tasks), "state": state, "mode": current["mode"],
+    composition = _composition(tasks_dir, pipeline, current, tasks)
+    pause = current["pause"]
+    if pause:
+        # После остановленной задачи начнутся новые, если проходу есть что выдать.
+        free = {task["id"] for task in tasks if not task.get("stalled")}
+        pause = {**pause, "more": (current["max_tasks"] is None or len(current["history"]) < current["max_tasks"])
+                 and any(task["state"] == "waiting" and task["id"] in free for task in composition["members"])}
+    return {"composition": composition, "pause": pause, "state": state, "mode": current["mode"],
             "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
             "request": current["request"], "occupant": current["occupant"], "lead": current["source_session_id"],
             "detail": current["detail"]}
@@ -254,6 +262,8 @@ _EXECUTOR_DETAILS = {
     "interrupted": "Ход прервался, поручение ждёт продолжения",
     "stopped": "Ход остановлен по команде пользователя",
     "limit": "Лимит исчерпан",
+    "limit_wait": "Ждёт восстановления лимита",
+    "place": "Ждёт, когда освободится проект",
     "ready": "Передал результат на проверку",
 }
 _WORK_ACTIONS = {
@@ -285,6 +295,8 @@ def _state(run: dict) -> str:
     if run["question"]:
         return "question"
     reason = (run["recovery"] or {}).get("reason")
+    if waits := dispatch.dispatch_limits.waits(run):
+        return "limit_wait" if waits["kind"] == "limit" else "place"
     if _interrupted(run):
         return "interrupted"
     if reason == "stopped":

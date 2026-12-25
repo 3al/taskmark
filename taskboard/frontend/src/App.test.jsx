@@ -632,6 +632,32 @@ test('проход держит взятые задачи внутри, оста
   expect(numbers(todoOf(panel))).toEqual(['020'])
 })
 
+test('во время лимита проход называет, что и когда продолжится', async () => {
+  const until = new Date()
+  until.setHours(23, 59, 0, 0)
+  const pause = { until: until.getTime() / 1000, known: true, task_id: 'TASK-007', more: true }
+  const { p, changed } = mockPass({ pause })
+  Object.assign(p.runs[0], { state: 'idle', display_state: 'limit', question: null })
+  const panel = await openDispatcher()
+  const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
+  const shows = async (change, text) => {
+    p.queue.pause = { ...pause, ...change }
+    await act(async () => changed())
+    expect(await pass.findByText(text)).toBeTruthy()
+  }
+  await shows({}, 'В 23:59 продолжится TASK-007, затем новые задачи')
+  await shows({ more: false }, 'В 23:59 продолжится TASK-007')
+  await shows({ known: false }, 'В 23:59 попробуем продолжить TASK-007, затем новые задачи')
+  await shows({ task_id: null }, 'В 23:59 начнутся новые задачи')
+  await shows({ until: new Date(2100, 0, 2, 3, 4).getTime() / 1000 }, '02.01 в 03:04 продолжится TASK-007, затем новые задачи')
+
+  p.queue.pause = null
+  Object.assign(p.runs[0], { display_state: 'place', waits: { kind: 'place', task_id: 'TASK-009' } })
+  await act(async () => changed())
+  expect(await pass.findByText('Ждёт TASK-009')).toBeTruthy()
+  expect(pass.queryByText('Лимит исчерпан')).toBeNull()
+})
+
 test('деления полосы называют состояние задачи при наведении и с клавиатуры', async () => {
   const { p } = mockPass()
   p.queue.composition.members[2].id = 'TASK-009'
@@ -701,7 +727,12 @@ test('законченный проход остаётся до приёмки �
   p.queue = { total: 1, available: 1, stalled: 0, state: 'idle', tasks: [{ id: 'TASK-020', title: 'Чужая первая' }] }
   Object.assign(p.runs[1], { state: 'running', display_state: 'running' })
   await act(async () => changed())
-  expect(await old.findByText('Проход завершён, новые задачи не начнутся')).toBeTruthy()
+  expect(await old.findByText('Выдача закончена. В работе TASK-009')).toBeTruthy()
+  Object.assign(p.runs[1], { state: 'returning', display_state: 'limit_wait' })
+  await act(async () => changed())
+  expect(await old.findByText('Выдача закончена. Ждёт доработки TASK-009')).toBeTruthy()
+  expect(old.getByText('Ждёт лимита')).toBeTruthy()
+  expect(panel.queryByText(/Проход завершён/)).toBeNull()
   expect(names()).toEqual(['Проход №19'])
   expect(panel.queryByRole('button', { name: 'Только задачи прохода' })).toBeNull()
   expect(numbers(todoOf(panel))).toEqual(['020'])

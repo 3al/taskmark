@@ -218,8 +218,7 @@ class ClaudeDispatchTest(unittest.TestCase):
                     self.worker.tick()
                 folder = self.root / run["session_id"] / "messages"
                 self.assertEqual(len(list(folder.glob("*/[0-9]*"))), 1)
-                with dispatch.store.connection() as db:
-                    db.execute("UPDATE dispatch_runs SET state = 'closed'")
+                self.close_all()
 
     def test_missing_command_stops_assignment(self):
         self.worker.agents["claude"] = ClaudeExecutor(Claude(self.root, ["нет-такой-команды"]))
@@ -455,6 +454,12 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.script("confirm", "TASK-042", "Проверил")
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
 
+    def close_all(self):
+        """Следующий случай начинается без прежних поручений и лимитов."""
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET state = 'closed'")
+            db.execute("DELETE FROM dispatch_limits")
+
     def limit(self, **info):
         """Пока файл на месте, каждый ход подставного Claude Code упирается в лимит."""
         (self.fake / "limit").write_text(json.dumps(info), encoding="utf-8")
@@ -547,11 +552,10 @@ class ClaudeDispatchTest(unittest.TestCase):
                 self.ticks()
                 clock.stop()
                 self.assertEqual(len(self.transcript()), 1)
-                with dispatch.store.connection() as db:
-                    db.execute("UPDATE dispatch_runs SET state = 'closed'")
+                self.close_all()
                 self.task("TASK-042")
 
-    def test_limit_without_reset_waits_for_user(self):
+    def test_limit_without_reset_is_probed_every_half_hour(self):
         for info in ({}, {"resetsAt": int(time.time()) - 60}):
             with self.subTest(info):
                 self.limit(**info)
@@ -559,14 +563,100 @@ class ClaudeDispatchTest(unittest.TestCase):
                 self.until(lambda run: run["recovery"])
                 self.task("TASK-042", "development")
                 self.assertIn("Срок неизвестен", self.panel()["detail"])
-                self.assertIsNone(self.panel()["next_probe"])
-                clock = self.at(time.time() + 9000)
-                self.ticks()
-                clock.stop()
-                self.assertEqual(len(self.transcript()), 1)
-                with dispatch.store.connection() as db:
-                    db.execute("UPDATE dispatch_runs SET state = 'closed'")
+                self.assertIn("раз в 30 минут", self.panel()["recovery"]["next_step"])
+                for sent in (2, 3):
+                    due = self.panel()["next_probe"]
+                    clock = self.at(due - 1)
+                    self.ticks()
+                    clock.stop()
+                    self.assertEqual(len(self.transcript()), sent - 1)
+                    if sent == 3:
+                        (self.fake / "limit").unlink()
+                    clock = self.at(due)
+                    self.until(lambda run: len(self.transcript()) == sent
+                               and (run["state"] == "idle" and bool(run["recovery"]) == (sent == 2)))
+                    clock.stop()
+                    if sent == 2:
+                        self.assertEqual(self.panel()["next_probe"], due + 1800)
+                # Ведущего зовут один раз, неудачная проба ему не нужна.
+                stops = [item for item in self.delivery() if item[0] == "recovery_limit"]
+                self.assertEqual([state == "expired" for _, state in stops][-2:], [False, True])
+                self.close_all()
                 self.task("TASK-042")
+
+    def test_limit_stops_the_pass_but_not_the_other_harness(self):
+        self.lead()
+        self.queue_board("TASK-042", "TASK-041")
+        self.task("TASK-043")
+        reset = int(time.time()) + 3600
+        self.limit(resetsAt=reset)
+        self.script("queue", "start", "Разбери", "--mode", "automatic", "--all", "--request-id", "q1")
+        first = self.until(lambda run: run["recovery"])
+        self.task("TASK-042", "development")
+        self.ticks()
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        queue = api.api_dispatch_overview()["projects"][0]["queue"]
+        due = self.panel()["next_probe"]
+        self.assertEqual(queue["pause"], {"until": due, "known": True, "task_id": "TASK-042", "more": True})
+        self.assertEqual(queue["composition"]["started"], 1)
+
+        self.request_run(task_id="TASK-043", source="codex-lead")
+        self.worker.tick()
+        other = self.request_run("status", task_id="TASK-043")["dispatch"]
+        self.assertEqual((other["harness"], other["state"]), ("codex", "running"))
+
+        (self.fake / "limit").unlink()
+        self.at(due)
+        self.ticks()
+        waiting = next(run for run in api.api_dispatch_overview()["projects"][0]["runs"] if run["task_id"] == "TASK-042")
+        self.assertEqual((waiting["display_state"], waiting["waits"], waiting["detail"]),
+                         ("place", {"kind": "place", "task_id": "TASK-043"}, "Продолжится после TASK-043."))
+        self.assertNotIn("Лимит исчерпан", str(self.state()))
+        self.assertIsNone(api.api_dispatch_overview()["projects"][0]["queue"]["pause"])
+        self.task("TASK-043", "done")
+        self.codex.turn(other["session_id"], other["turn_id"], "completed")
+        self.address, self.home = type("Address", (), {"session": first["session_id"]}), self.fake
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+        self.ticks()
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+
+    def test_return_waits_for_limit_and_continues_from_review(self):
+        session = self.launch()
+        self.until(lambda run: run["state"] == "idle")
+        self.task("TASK-042", "development")
+        (Path(self.state()["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""),
+                                ("delivered", "Доска запущена")):
+            self.request_run(operation, text, session)
+        self.task("TASK-042", "testing")
+        self.until(lambda run: run["state"] == "ready")
+        reset = int(time.time()) + 3600
+        dispatch.store.set_limit("claude", reset)
+        self.request_run("return", "Исправь отступ", request_id="r1")
+        self.ticks()
+        run = self.state()
+        self.assertEqual((run["state"], run["waits"], self.panel()["display_state"]),
+                         ("returning", {"kind": "limit"}, "limit_wait"))
+        self.assertIn("Доработка начнётся после восстановления лимита Claude Code, ожидается "
+                      + time.strftime("%d.%m.%Y %H:%M", time.localtime(reset)), run["detail"])
+        self.assertEqual(len(self.transcript()), 1)
+        # Доработка началась и сразу упёрлась в лимит, карточка осталась на проверке.
+        self.limit(resetsAt=reset + 3600)
+        clock = self.at(reset)
+        self.until(lambda run: len(self.transcript()) == 2 and run["recovery"])
+        clock.stop()
+        (self.fake / "limit").unlink()
+        self.at(self.panel()["next_probe"])
+        self.until(lambda run: len(self.transcript()) == 3)
+        self.assertIn("Лимит Claude Code восстановлен", self.transcript()[2]["text"])
+
+    def test_limit_does_not_restart_work_that_was_handed_over(self):
+        self.limited(int(time.time()) + 3600)
+        self.task("TASK-042", "testing")
+        (self.fake / "limit").unlink()
+        self.at(self.panel()["next_probe"])
+        self.ticks()
+        self.assertEqual(len(self.transcript()), 1)
 
     def test_limit_waits_for_a_chat_that_became_busy(self):
         reset = int(time.time()) + 3600

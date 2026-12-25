@@ -248,7 +248,7 @@ class CodexAgent:
             detail += f" Время по данным Codex — {hint}."
         return reset, scope, detail
 
-    def check_limit(self, scope: str, now: float) -> tuple[bool, float | None, str | None]:
+    def check_limit(self, scope: str, now: float) -> tuple[bool | None, float | None, str | None]:
         """Доступность, новый срок и область следующей проверки."""
         # В версии 11 после списка окон также сохраняли сообщение Codex.
         key, required = json.loads(scope)[:2]
