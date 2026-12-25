@@ -1194,7 +1194,7 @@ test('этапы фильтруют историю, диалог отвечае�
 
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   expect(dialog.getByText('Покажи пример')).toBeTruthy()
-  expect(dialog.getByText('Ожидает доставки')).toBeTruthy()
+  expect(dialog.getByText('ожидает доставки')).toBeTruthy()
   fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
   fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' }))
   await act(async () => {})
@@ -1353,10 +1353,10 @@ test('в пустом диалоге диспетчера можно напис�
   fireEvent.change(field, { target: { value: 'С чего начать проверку?' } })
   fireEvent.click(dialog.getByRole('button', { name: 'Отправить сообщение' }))
   expect(await dialog.findByText('С чего начать проверку?')).toBeTruthy()
-  expect(dialog.getByText('Ожидает доставки')).toBeTruthy()
+  expect(dialog.getByText('ожидает доставки')).toBeTruthy()
 })
 
-test('диспетчер показывает цветные блоки реплик и безопасный Markdown', async () => {
+test('диспетчер показывает реплики без подложек и безопасный Markdown', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
   run.dialogue.push({ kind: 'agent', id: 'markdown', text:
@@ -1370,11 +1370,8 @@ test('диспетчер показывает цветные блоки репл
   const thread = dialog.getByRole('list', { name: 'Диалог с исполнителем' })
   const userEntry = within(thread).getByText('Вы').closest('li')
   const agentEntry = within(thread).getByText('Общий диалог.').closest('li').parentElement.closest('li')
-  expect(thread.closest('.dispatcher-thread').classList.contains('bg-[#0b0b0b]')).toBe(true)
-  expect(userEntry.classList.contains('bg-[#122536]')).toBe(true)
-  expect(agentEntry.classList.contains('bg-[#191919]')).toBe(true)
-  expect(userEntry.classList.contains('rounded-md')).toBe(true)
-  expect(agentEntry.classList.contains('rounded-md')).toBe(true)
+  expect(userEntry.className).toBe('thread-entry role-user')
+  expect(agentEntry.className).toBe('thread-entry role-executor')
   expect(agentEntry.querySelector('.dispatch-entry-text').classList.contains('whitespace-pre-wrap')).toBe(false)
   expect(agentEntry.querySelector('p + ol')?.children).toHaveLength(2)
   expect(agentEntry.querySelector('pre code')?.textContent).toBe('шаг 1\n  шаг 2\n')
@@ -1396,13 +1393,31 @@ test('диалог подписывает ответы с доски, от ве�
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   const thread = within(dialog.getByRole('list', { name: 'Диалог с исполнителем' }))
   const header = text => thread.getByText(text).closest('li').firstElementChild
-  expect(header('Подтверждаете правку?').textContent).toBe('Агент')
+  expect(header('Подтверждаете правку?').textContent).toBe('Исполнительвопрос')
   expect(header('Ответ с доски').textContent).toBe('Вы')
   expect(header('Ответ из чата').textContent).toBe('ВыИз Telegram')
   for (const text of ['Ответ ведущего', 'Вопрос ведущего']) {
     expect(header(text).textContent).toBe('Ведущий')
-    expect(header(text).firstElementChild.classList.contains('text-[#c4a0ff]')).toBe(true)
+    expect(thread.getByText(text).closest('li').className).toBe('thread-entry role-lead')
   }
+})
+
+test('в диалоге диспетчера видны время, день и цвета меню те же, что в карточке', async () => {
+  const { dashboard } = mockDispatcher()
+  const [run] = dashboard.projects[0].runs
+  const at = new Date(new Date().getFullYear(), 2, 5, 23, 26)
+  run.dialogue[0].occurred_at = at.toISOString()
+  const dialog = await openDispatcher()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const thread = within(dialog.getByRole('list', { name: 'Диалог с исполнителем' }))
+  expect(thread.getByText('5 марта')).toBeTruthy()
+  expect(thread.getByText('23:26').title).toContain(`5 марта ${at.getFullYear()}`)
+  fireEvent.click(dialog.getByRole('button', { name: 'Действия с сообщением' }))
+  expect(dialog.getByRole('button', { name: 'Отправить без закрытия вопроса' }).className).not.toContain('amber')
+  expect(dialog.getByRole('button', { name: 'Ответить на вопрос' }).className).toContain('amber')
+  // Панель не перекрашивает кнопки формы поверх общего вида
+  const css = readFileSync('src/components/DispatcherPanel.css', 'utf-8')
+  expect(css).not.toMatch(/\.dispatcher-dialogue form/)
 })
 
 test('подсказки диспетчера используют SVG, шапка скрывает отчёт, сохраняя вопрос и причину остановки', async () => {

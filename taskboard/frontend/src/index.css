@@ -102,21 +102,54 @@ select option {
 .md-body th { @apply bg-zinc-800/60 text-zinc-300 font-semibold text-left; }
 .md-body tbody tr:nth-child(even) { @apply bg-zinc-800/20; }
 
-.md-body.dispatch-entry-text :is(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, code, th, td, a) { color: inherit; }
+/* Цвета ролей: одни и те же в диалоге поручения и в комментариях карточки */
+.role-executor { --role: #83baff; }
+.role-lead { --role: #c4a0ff; }
+.role-user { --role: #fafafa; }
+.role-system { --role: #8d8d99; }
+.role-unknown { --role: #c4c4cc; }
+.role-name { color: var(--role); font-weight: 600; }
+.entry-time { color: #7f7f8a; font-size: 11px; font-variant-numeric: tabular-nums; }
+.entry-mark { font-size: 11.5px; }
+
+/* Разделители ленты: новый день и смена автономного режима */
+.day-divider, .mode-divider { display: flex; align-items: center; gap: 10px; }
+.day-divider { padding: 8px 14px 4px; color: #7f7f8a; font-size: 11px; }
+.mode-divider { padding: 6px 0; color: #a1a1aa; font-size: 12px; }
+.day-divider::before, .day-divider::after,
+.mode-divider::before, .mode-divider::after { content: ''; flex: 1; border-top: 1px solid #2b2b32; }
+.mode-divider::before, .mode-divider::after { border-top: 1px dashed #3a3a43; }
+
+/* Реплики поручения: единый фон без подложек, свои чуть светлее */
+.thread-entry { padding: 5px 14px 7px; }
+.thread-entry.role-user { background: #17171c; }
+.md-body.dispatch-entry-text > * { max-width: 100%; }
+.md-body.dispatch-entry-text :is(h1, h2, h3, h4, h5, h6, p, ul, ol, blockquote, th, td, a, pre code) { color: inherit; }
+.md-body.dispatch-entry-text :is(p, ul, ol) { margin-block: 3px; line-height: inherit; }
+.md-body.dispatch-entry-text code { font-size: inherit; }
+.md-body.dispatch-entry-text :not(pre) > code { padding-block: 0; background: #26262c; }
 /* Сохраняем переносы внутри абзацев. Переносы между элементами Markdown схлопываются. */
 .dispatch-entry-text p { white-space: pre-wrap; }
 .dispatch-entry-text a { text-decoration: underline; }
 .dispatch-entry-text > :first-child { margin-top: 0; }
 .dispatch-entry-text > :last-child { margin-bottom: 0; }
 
-/* Метка заметки агента (дата, время, модель) — служебная шапка строки:
-   приглушаем, чтобы взгляд шёл по сути, а не по одинаковым префиксам */
-.md-body .note-meta { @apply text-zinc-400 font-normal; }
-
-/* Перевод статуса в хронологии — событие, а не мысль агента. Отличается формой,
-   а не только текстом: без маркера списка и с отбивкой слева, чтобы взгляд
-   отделял «что случилось» от «что выяснилось», не читая строку */
-.md-body li.status-move { @apply list-none -ml-4 pl-3 border-l-2 border-zinc-700/70; }
+/* Комментарии: цветом выделена только подпись роли, текст у всех одинаковый */
+.md-body ul.notes { @apply list-none pl-0; }
+.md-body ul.notes > li:not([class]) { @apply list-disc ml-5; }
+.md-body .notes > li[class] { @apply my-0; }
+.md-body .notes > .day-divider { padding: 6px 0; }
+.md-body .note { padding: 5px 0 7px; }
+.md-body .note-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; font-size: 12.5px; }
+.md-body .note-detail { color: #8f8f99; }
+.md-body .note > p { margin: 1px 0 0; color: #dcdce2; }
+.md-body .note > p ~ p { margin-top: 6px; }
+/* Решение пользователя отмечено полосой, она стоит в поле слева от текста */
+.md-body .note.role-user { border-left: 2px solid #fafafa; padding-left: 10px; margin-left: -12px; }
+/* Действие скрипта и переход статуса — событие, а не мысль агента: одна строка */
+.md-body .note-line { display: flex; align-items: baseline; column-gap: 10px; }
+.md-body .note-line > .note-head { flex: none; }
+.md-body .note-line > p { flex: 1; min-width: 0; margin: 0; color: #a1a1aa; }
 .md-body .status-chip { @apply font-medium; }
 
 /* Сценарий КОГДА/ТОГДА — блок с полосой слева в indigo: этот тон не занят ни

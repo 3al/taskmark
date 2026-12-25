@@ -3412,6 +3412,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         replacement = self.state()
         self.assertNotEqual(replacement["session_id"], session)
         self.assertEqual(replacement["previous_dialogue"][0]["state"], "failed")
+        self.assertTrue(replacement["previous_dialogue"][0]["occurred_at"])
         self.assertEqual(self.codex.steered, [])
         self.assertEqual(len(self.codex.sent), 2)
 
@@ -3461,7 +3462,9 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             db.execute("PRAGMA user_version = 8")
 
         self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
-        self.assertEqual(self.state()["dialogue"], [accepted])
+        [entry] = self.state()["dialogue"]
+        self.assertTrue(entry.pop("occurred_at"))
+        self.assertEqual(entry, accepted)
         self.worker.tick()
         self.worker.tick()
         self.assertEqual(self.send_message(target, text=accepted["text"])["state"], "delivered")
@@ -3604,6 +3607,27 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
         for dialogue in (self.state()["dialogue"], panel["dialogue"]):
             self.assertEqual([(entry["kind"], entry.get("source")) for entry in dialogue], expected)
+
+    def test_dialogue_reports_the_known_time_of_every_entry(self):
+        session = self.launch()
+        self.send_message(self.state())
+        self.send_reply(self.open_reply_target(session))
+
+        def times():
+            panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+            card = self.state()["dialogue"]
+            self.assertEqual(panel["dialogue"], card)
+            return {entry["kind"]: entry.get("occurred_at") for entry in card}
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            stored = dict(db.execute("SELECT kind, occurred_at FROM dispatch_events"))
+        self.assertEqual(times(), {kind: stored[kind] for kind in ("message", "question", "reply")})
+        self.assertTrue(all(times().values()))
+
+        # Записи прежних версий хранились без времени.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE dispatch_events SET occurred_at = NULL")
+        self.assertEqual(times(), {"message": None, "question": None, "reply": None})
 
     def test_executor_is_told_to_record_the_decision_instead_of_a_copy(self):
         self.launch()
