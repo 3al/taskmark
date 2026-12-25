@@ -47,7 +47,7 @@ def _load_history(db, runs, *, dialogue=False):
                 run_by_id[message["run_id"]]["messages"].append(dict(message))
 
 
-ACCEPTED_PHASES = ("confirmed", "cleaning", "integrated")
+ACCEPTED_PHASES = dispatch.ACCEPTED_PHASES
 _CURRENT_RUNS = """
     SELECT run.* FROM dispatch_runs run
     WHERE run.id IN (
@@ -110,31 +110,37 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
             returned = dispatch.Store._last_return(db, run["id"])
             run["return_state"] = returned and returned["state"]
-            run["earlier"] = dispatch.Store._predecessors(db, run)
+            run["earlier"] = dispatch.Store._earlier(db, run)
         _load_history(db, runs, dialogue=True)
         _load_history(db, [former for run in runs for former in run["earlier"]])
         workspaces = [dict(row) for row in db.execute(f"""
-            SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
+            SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, work.retired, (
                 SELECT MAX(event.occurred_at) FROM dispatch_events event
                 JOIN dispatch_runs owner ON owner.id = event.run_id
-                WHERE owner.tasks_dir = work.tasks_dir AND owner.task_id = work.task_id
+                WHERE owner.tasks_dir = work.tasks_dir AND owner.task_id = work.task_id AND owner.cwd = work.cwd
                   AND event.kind = 'accepted'
             ) AS accepted_at
-            FROM dispatch_workspaces work
+            FROM (SELECT tasks_dir, task_id, cwd, detail, phase, 0 AS retired FROM dispatch_workspaces
+                  UNION ALL SELECT tasks_dir, task_id, cwd, detail, phase, 1 FROM dispatch_retired_workspaces) work
             WHERE work.phase IN {ACCEPTED_PHASES}
             ORDER BY accepted_at, work.tasks_dir, work.task_id
         """)]
         # Законченный проход остаётся на экране, пока не приняты все взятые в нём задачи.
+        # Возвращённая после приёмки задача держит на экране проход, о завершении которого ещё не сообщали.
+        returned = [row["id"] for row in db.execute("""
+            SELECT id FROM dispatch_queues queue WHERE state = 'finished' AND mode <> 'once' AND NOT EXISTS (
+                SELECT 1 FROM dispatch_events WHERE queue_id = queue.id AND kind = 'queue_finished')
+        """) if dispatch.Store._returned_to_work(db, row["id"])]
         queues, finished = {}, defaultdict(list)
-        for row in db.execute("""
+        for row in db.execute(f"""
             SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, source_session_id, mode, state, detail, candidate,
                    proposal_id, approved, current_run, request
-            FROM dispatch_queues queue WHERE state <> 'finished' OR (mode <> 'once' AND EXISTS (
+            FROM dispatch_queues queue WHERE state <> 'finished' OR id IN ({','.join('?' * len(returned))}) OR (mode <> 'once' AND EXISTS (
                 SELECT 1 FROM dispatch_runs run WHERE run.queue_id = queue.id AND run.state NOT IN ('paused', 'closed')
                 AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
                                 AND event.kind IN ('accepted', 'completed'))))
             ORDER BY id DESC
-        """):
+        """, returned):
             if row["state"] == "finished":
                 finished[row["tasks_dir"]].append(dict(row))
             else:
@@ -144,10 +150,10 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             occupant = dispatch.Store._occupant(db, Path(queue["tasks_dir"]))
             queue["occupant"] = occupant and {"run_id": occupant["id"], "task_id": occupant["task_id"]}
             queue["history"] = dispatch.Store._queue_history(db, queue["id"])
-            queue["accepted"] = {row[0] for row in db.execute("""
-                SELECT run.id FROM dispatch_runs run JOIN dispatch_events event ON event.run_id = run.id
-                WHERE run.queue_id = ? AND event.kind = 'accepted'
-            """, (queue["id"],))}
+            # После возврата принятой задачи её состояние в проходе задаёт новое поручение.
+            queue["taken"] = [dispatch.Store._reopened(db, run) or run for run in queue["history"]]
+            queue["accepted"] = {run["id"] for run in queue["taken"] if db.execute(
+                "SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'accepted'", (run["id"],)).fetchone()}
         observations = {row["session_id"]: dict(row) for row in db.execute("""
             SELECT session_id, state, model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
@@ -158,7 +164,7 @@ def _composition(tasks_dir, pipeline, current, tasks):
     """Состав прохода для обзора и передачи. Запуск и приёмка учитываются отдельно."""
     allowed = json.loads(current["task_ids"])
     history = current["history"]
-    runs = {run["task_id"]: run for run in history}
+    runs = {run["task_id"]: run for run in current["taken"]}
     todo = {task["id"]: task for task in tasks}
     finished = current["state"] == "finished"
     # Вся To Do меняется. Показываем её текущий срез и выданные поручения.
@@ -516,6 +522,9 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
         when = event["occurred_at"]
         if kind == "launch":
             stages[0]["occurred_at"] = stages[0]["occurred_at"] or when
+            if stages[-1]["id"].startswith("accepted"):  # Принятую задачу вернули, дату поставит начало доработки.
+                stages[-1]["qualifier"] = "Вернули на доработку"
+                stage(f"revision-{event['id']}", "Доработка")
         elif kind == "work_started":
             work_stage()
             if stages[-1]["id"] not in dated:  # Новый исполнитель продолжает начатый этап.
@@ -539,7 +548,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             if not stages[-1]["id"].startswith("revision-") or stages[-1]["id"] in dated:
                 stage(f"revision-{event['id']}", "Доработка", when)
         elif kind == "accepted":
-            stage("accepted", "Принято", when)
+            stage(f"accepted-{event['id']}", "Принято", when)
         elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or owner["turn_id"]):
             work_stage()
         if kind == "result":
@@ -597,7 +606,7 @@ def overview() -> dict:
     by_project = defaultdict(list)
     for run in runs:
         by_project[run["tasks_dir"]].append(run)
-    accepted = {(work["tasks_dir"], work["task_id"]) for work in workspaces}
+    accepted = {(work["tasks_dir"], work["task_id"]) for work in workspaces if not work["retired"]}
     registered = {p["tasks_dir"]: p["name"] for p in registry.list_projects().get("projects", [])}
     for path, name in registered.items():
         tasks_dir = Path(path)
@@ -655,7 +664,7 @@ def overview() -> dict:
         transfers.update(titles=titles, leaders=leaders)
         shown = {run["run_id"] for run in assignments}
         listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
-                                [item for item in finished[path] if any(run["id"] in shown for run in item["history"])],
+                                [item for item in finished[path] if any(run["id"] in shown for run in item["taken"])],
                                 {run["task_id"] for run in assignments})
         projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
                          "runs": assignments, "queue": listed, "finished": passes})
@@ -704,6 +713,11 @@ def statistics(start: str, end: str) -> dict:
                     SELECT DISTINCT event.kind, run.tasks_dir, run.task_id
                     FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
                     WHERE event.kind IN {_STATISTICS} AND event.occurred_at >= ? AND event.occurred_at < ?
+                      -- Приёмку, которую отменил возврат, заменит следующая.
+                      AND (event.kind = 'ready' OR NOT EXISTS (
+                          SELECT 1 FROM dispatch_reopened back JOIN dispatch_runs later ON later.id = back.run_id
+                          WHERE back.withdrawn = 0 AND later.tasks_dir = run.tasks_dir
+                            AND later.task_id = run.task_id AND later.id > run.id))
                 ) GROUP BY kind
             """, (beginning, ending)))
     return counts

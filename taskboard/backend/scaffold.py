@@ -218,19 +218,19 @@ def strip_optional_blocks(text: str, features) -> str:
     cut = {spec["marker"] for spec in OPTIONAL_BLOCKS if spec["key"] not in enabled}
     if not cut:
         return text
-    starts = {_block_markers(m)[0] for m in cut}
-    ends = {_block_markers(m)[1] for m in cut}
+    ends = dict(_block_markers(m) for m in cut)
 
     out: list[str] = []
-    skip = False
+    # Конец своего блока: внутри может лежать блок другой выключенной возможности
+    skip = None
     removed_steps: list[int] = []
     for line in text.splitlines():
         marker = line.strip()
-        if not skip and marker in starts:
-            skip = True
+        if not skip and marker in ends:
+            skip = ends[marker]
             continue
-        if skip and marker in ends:
-            skip = False
+        if skip and marker == skip:
+            skip = None
             continue
         if skip:
             # Вырезанный полушаг («Шаг 4.5») места в целой нумерации не занимал
