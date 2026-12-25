@@ -795,8 +795,17 @@ class DispatchTest(unittest.TestCase):
         completed = next(event for event in inbox if event["kind"] == "queue_finished")
         self.command("seen", "queue", "--event-id", str(completed["id"]))
         self.assertNotIn(completed["id"], [event["id"] for event in self.command("inbox")["events"]])
+
+        def passes():
+            project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+            self.assertIsNone(project["queue"]["composition"])
+            return [(item["state"], item["lead"], {row["id"]: row["state"] for row in item["composition"]["members"]})
+                    for item in project["finished"]]
+
+        self.assertEqual(passes(), [("finished", "sender", {"TASK-042": "open", "TASK-041": "open"})])
         self.request_run("confirm", "Первую проверил")
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
+        self.assertEqual(passes(), [("finished", "sender", {"TASK-042": "accepted", "TASK-041": "open"})])
         self.assertEqual(self.request_run("status", task_id="TASK-041")["workspace"]["phase"], "delivered")
         self.task("TASK-044")
         self.queue_board("TASK-044")
@@ -4742,15 +4751,22 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         for task_id in ids[2:]:
             self.task(task_id, extra="blocked_by: TASK-042\n" if task_id == "TASK-043" else "")
         self.queue_board(*ids)
-        self.start_queue(allowed_task_ids=ids)
+        plan = self.start_queue(allowed_task_ids=ids)
         self.tick_queue()
+
+        def project():
+            return next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+
+        # Поручение уже выдано, а карточка ещё лежит в To Do
+        queue = project()["queue"]
+        self.assertEqual([task["id"] for task in queue["tasks"]], ids[1:])
+        self.assertEqual((queue["total"], queue["available"], queue["stalled"]), (14, 13, 1))
         session, _ = self.queue_handoff(ids[0], "first.txt")
         self.codex.turn(session, "first", "completed")
         self.tick_queue()
 
         def composition():
-            project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
-            return project["queue"]["composition"]
+            return project()["queue"]["composition"]
 
         self.assertEqual(composition()["counts"]["accepted"], 0)
         self.request_run("confirm", "Проверил", task_id=ids[0])
@@ -4760,6 +4776,11 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual({row["id"] for row in view["members"]}, set(ids))
         self.assertIn("TASK-042", next(row for row in view["members"] if row["id"] == "TASK-043")["detail"])
         self.assertEqual(self.command("transfer", source="new")["items"][0]["runs"][0]["task"], "TASK-042")
+        self.queue_command("finish", queue_id=plan["id"], request_id="finish")
+        [finished] = project()["finished"]
+        self.assertEqual({row["id"]: row["state"] for row in finished["composition"]["members"]},
+                         {ids[0]: "accepted", ids[1]: "open"})
+        self.assertNotIn(ids[1], [task["id"] for task in project()["queue"]["tasks"]])
 
     def test_transfer_live_composition(self):
         self.queue_board("TASK-041")

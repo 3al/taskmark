@@ -419,6 +419,7 @@ test('полный состав прохода раскрывается без �
   const { dashboard } = mockDispatcher()
   const p = dashboard.projects[0]
   p.transfer = { items: [{ key: 'q13', source: 'lead-1', queue: 13, runs: [{ task: 'TASK-007', id: 7 }] }] }
+  p.queue.lead = 'lead-1'
   p.queue.composition = {
     id: 13, all_tasks: false, started: 2, counts: { accepted: 1, open: 1, waiting: 13 },
     members: Array.from({ length: 15 }, (_, i) => ({
@@ -427,8 +428,8 @@ test('полный состав прохода раскрывается без �
   }
   const panel = await openDispatcher()
   fireEvent.click(panel.getByText('По ведущим'))
-  const summary = panel.getByText(/Проход №13 · 1 из 15/).closest('summary')
-  expect(within(summary).getByText('План работ')).toBeTruthy()
+  const group = panel.getByText('План работ', { selector: 'summary strong' }).closest('details')
+  expect(within(within(group).getByRole('region', { name: 'Проход №13' })).getByText('Принято 1 из 15')).toBeTruthy()
   expect(panel.getAllByText('План работ', { selector: 'summary strong' })).toHaveLength(1)
   fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
   const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
@@ -449,14 +450,15 @@ test('проход без поручений доступен в обычной 
   const p = dashboard.projects[0]
   p.runs = []
   p.transfer = { items: [{ key: 'q13', source: 'lead-1', queue: 13, runs: [] }] }
-  Object.assign(p.queue, { state: 'confirming', candidate: 'TASK-383',
+  Object.assign(p.queue, { mode: 'confirm', state: 'confirming', candidate: 'TASK-383', lead: 'lead-1',
     composition: { id: 13, all_tasks: false, started: 0, counts: { accepted: 0, waiting: 1 },
       members: [{ id: 'TASK-383', detail: 'Ждёт подтверждения' }] } })
   const panel = await openDispatcher()
   fireEvent.click(panel.getByText('По ведущим'))
   expect(panel.queryByText('Другие передачи')).toBeNull()
-  expect(panel.getByText(/Проход №13 · 0 из 1/)).toBeTruthy()
-  expect(panel.getByText(/Ожидает подтверждения TASK-383/)).toBeTruthy()
+  expect(within(panel.getByRole('region', { name: 'Проход №13' })).getByText(/Следующая TASK-383/)).toBeTruthy()
+  fireEvent.click(panel.getByText('0 исполнителей'))
+  expect(await panel.findByText('Проход №13 · 0 из 1 принято · Ожидает подтверждения TASK-383')).toBeTruthy()
   fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
   expect(screen.getByRole('dialog', { name: 'Сменить ведущего' })).toBeTruthy()
 })
@@ -623,15 +625,102 @@ test('проход держит взятые задачи внутри, оста
   expect(within(accepted.closest('details')).getByRole('button', { name: 'Открыть TASK-003' })).toBeTruthy()
   expect(within(pass.getByText('Вне To Do: 1').closest('details')).getByText('Cancelled')).toBeTruthy()
 
-  fireEvent.click(panel.getByText('По ведущим'))
-  expect(pass.queryByRole('button', { name: /Проверить руководство/ })).toBeNull()
-  fireEvent.click(panel.getByText('По задачам'))
-
   p.queue = { total: 1, available: 1, stalled: 0, state: 'idle', tasks: [{ id: 'TASK-020', title: 'Чужая первая' }] }
   await act(async () => changed())
   expect(await panel.findByText('Режим: отдельные поручения')).toBeTruthy()
   expect(panel.queryByText(/Проход №20|Отдельные поручения|Только задачи прохода/)).toBeNull()
   expect(numbers(todoOf(panel))).toEqual(['020'])
+})
+
+test('деления полосы называют состояние задачи при наведении и с клавиатуры', async () => {
+  const { p } = mockPass()
+  p.queue.composition.members[2].id = 'TASK-009'
+  p.queue.composition.members.push({ id: 'TASK-007', title: 'Проверить руководство', state: 'open', run_id: 7 })
+  Object.assign(p.runs[0], { state: 'idle', display_state: 'limit', question: null })
+  const panel = await openDispatcher()
+  const bar = within(panel.getByRole('group', { name: 'Состояния задач прохода' }))
+  const steps = bar.getAllByRole('button')
+  expect(steps.map(step => step.getAttribute('aria-label'))).toEqual([
+    'TASK-003: Принята', 'TASK-009: На проверке', 'TASK-007: Лимит исчерпан',
+    'TASK-012: Не взята', 'TASK-011: Не взята', 'TASK-004: Cancelled',
+  ])
+  fireEvent.pointerEnter(steps[1], mouse)
+  expect(hintText()).toBe('TASK-009 · На проверке')
+  fireEvent.pointerLeave(steps[1], mouse)
+  act(() => steps[2].focus())
+  expect(hintText()).toBe('TASK-007 · Лимит исчерпан')
+})
+
+test('законченный проход остаётся до приёмки и стоит ниже нового', async () => {
+  const { p, changed } = mockPass()
+  const finished = structuredClone(p.queue)
+  Object.assign(finished, { state: 'finished', detail: 'Проход завершён.' })
+  Object.assign(finished.composition, { id: 19, counts: { accepted: 1 }, members: [
+    { id: 'TASK-009', title: 'Другой этап работы', state: 'open', run_id: 9 },
+    { id: 'TASK-002', title: 'Прежняя', state: 'accepted', run_id: 2 },
+  ] })
+  p.finished = [finished]
+  const panel = await openDispatcher()
+  const names = () => panel.queryAllByRole('region', { name: /^Проход №/ }).map(item => item.getAttribute('aria-label'))
+  expect(names()).toEqual(['Проход №20', 'Проход №19'])
+  const old = within(panel.getByRole('region', { name: 'Проход №19' }))
+  expect(old.getByText('Все задачи сданы, ждут вашей проверки')).toBeTruthy()
+  expect(old.getByText('Принято 1 из 2')).toBeTruthy()
+  expect(old.getByRole('button', { name: /Другой этап работы/ })).toBeTruthy()
+  expect(old.queryByRole('button', { name: /To Do/ })).toBeNull()
+  expect(panel.getAllByRole('button', { name: /Другой этап работы/ })).toHaveLength(1)
+
+  // Проход завершили командой, взятая задача ещё в работе
+  p.queue = { total: 1, available: 1, stalled: 0, state: 'idle', tasks: [{ id: 'TASK-020', title: 'Чужая первая' }] }
+  Object.assign(p.runs[1], { state: 'running', display_state: 'running' })
+  await act(async () => changed())
+  expect(await old.findByText('Проход завершён, новые задачи не начнутся')).toBeTruthy()
+  expect(names()).toEqual(['Проход №19'])
+  expect(panel.queryByRole('button', { name: 'Только задачи прохода' })).toBeNull()
+  expect(numbers(todoOf(panel))).toEqual(['020'])
+
+  p.finished = []
+  await act(async () => changed())
+  await waitFor(() => expect(names()).toEqual([]))
+})
+
+test('по ведущим: проект, его ведущие с проходом и поручениями, затем общая To Do', async () => {
+  const { dashboard, p } = mockPass({ lead: 'lead-1' })
+  const own = { ...p.runs[1], run_id: 11, task_id: 'TASK-031', title: 'Вне прохода' }
+  const other = { ...own, run_id: 12, task_id: 'TASK-032', title: 'Чужое поручение', source_session_id: 'lead-2',
+    participants: [{ role: 'lead', session_id: 'lead-2', chat_name: 'Второй чат', state: 'idle' }, own.participants[1]] }
+  p.runs = [p.runs[0], own, other]
+  p.transfer = { items: [{ key: 'q20', source: 'lead-1', queue: 20, runs: [] }, { key: 'r12', source: 'lead-2', task: 'TASK-032' }] }
+  dashboard.projects.push({ name: 'Второй', tasks_dir: '/second', queue: { total: 0, state: 'idle', tasks: [] },
+    runs: [{ ...own, run_id: 21, task_id: 'TASK-041', title: 'В другом проекте' }],
+    transfer: { items: [{ key: 'r21', source: 'lead-1', task: 'TASK-041' }] } })
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  const section = name => panel.getByRole('heading', { name, level: 4 }).closest('section')
+  const leads = name => [...section(name).querySelectorAll('summary strong')].map(item => item.textContent)
+  expect(leads(project.name)).toEqual(['План работ', 'Второй чат'])
+  expect(leads('Второй')).toEqual(['План работ'])
+
+  const first = within(section(project.name))
+  const group = first.getByText('План работ').closest('details')
+  const pass = within(within(group).getByRole('region', { name: 'Проход №20' }))
+  expect(pass.getByRole('button', { name: /Проверить руководство/ })).toBeTruthy()
+  const heading = within(group).getByRole('heading', { name: 'Отдельные поручения' })
+  expect(heading.nextElementSibling.textContent).toContain('TASK-031')
+  expect(within(group).queryByText('Чужое поручение')).toBeNull()
+  expect(panel.getAllByRole('region', { name: 'Проход №20' })).toHaveLength(1)
+  expect(section(project.name).lastElementChild).toBe(first.getByText('To Do', { selector: 'summary' }).parentElement)
+  expect(within(section('Второй')).getByRole('button', { name: /В другом проекте/ })).toBeTruthy()
+
+  // Строка прохода под именем нужна, только когда блока не видно
+  expect(group.open).toBe(true)
+  expect(first.queryByText(/Проход №20 · 1 из 5 принято/)).toBeNull()
+  fireEvent.click(first.getByText('План работ'))
+  expect(await first.findByText('Проход №20 · 1 из 5 принято')).toBeTruthy()
+
+  fireEvent.click(within(section('Второй')).getByRole('button', { name: 'Сменить ведущего · План работ' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
+  expect(dialog.getByLabelText('Проект').selectedOptions[0].textContent).toBe('Второй')
 })
 
 test('задачи прохода стоят в To Do под скобкой, фильтр переживает обновление', async () => {
