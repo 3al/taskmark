@@ -454,6 +454,17 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.script("confirm", "TASK-042", "Проверил")
         self.assertEqual(self.request_run("status")["workspace"]["phase"], "confirmed")
 
+        # Принятую задачу дорабатывает новый исполнитель в новой папке.
+        self.queue_board("TASK-042")
+        self.script("return", "TASK-042", "Поправь цвет", "--request-id", "r2")
+        fresh = self.until(lambda run: run["session_id"] and run["session_id"] != session)
+        self.assertEqual((fresh["harness"], fresh["lead_harness"]), ("claude", "claude"))
+        self.assertNotEqual(fresh["cwd"], run["cwd"])
+        self.address = type("Address", (), {"session": fresh["session_id"]})
+        self.until(lambda run: len(self.transcript()) == 1)
+        self.assertIn("Поправь цвет", self.transcript()[0]["text"])
+        self.assertEqual((Path(fresh["cwd"]) / "message.txt").read_text(encoding="utf-8"), "правка\n")
+
     def close_all(self):
         """Следующий случай начинается без прежних поручений и лимитов."""
         with dispatch.store.connection() as db:

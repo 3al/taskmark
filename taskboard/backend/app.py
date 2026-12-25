@@ -1174,6 +1174,7 @@ class DispatchIn(DispatchCaller):
     executor_harness: Literal["", "codex", "claude", "opencode", "same"] = ""
     new_executor: bool = False
     no_other_chat: bool = False
+    from_release: bool = False
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
@@ -1440,7 +1441,8 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             result = dispatch.return_command(tasks_dir, task_id, body.session_id, operation, body.text,
                                              body.request_id, harness=body.harness,
                                              executor_harness=body.executor_harness,
-                                             new_executor=body.new_executor, no_other_chat=body.no_other_chat)
+                                             new_executor=body.new_executor, no_other_chat=body.no_other_chat,
+                                             from_release=body.from_release)
             watcher.send("changed")
             return result
         if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:

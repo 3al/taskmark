@@ -104,6 +104,13 @@ class StripOptionalBlocksTest(unittest.TestCase):
         self.assertIn("Текст форжа", text)
         self.assertNotIn("Текст волта", text)
 
+    def test_nested_blocks_are_cut_together(self) -> None:
+        text = "до\n<!-- vault -->\nволт\n<!-- forge -->\nфорж\n<!-- /forge -->\nхвост\n<!-- /vault -->\nпосле\n"
+        with mock.patch.object(scaffold, "OPTIONAL_BLOCKS", DEMO_BLOCKS):
+            self.assertEqual(strip_optional_blocks(text, ()), "до\nпосле\n")
+            self.assertNotIn("форж", strip_optional_blocks(text, ("vault",)))
+            self.assertIn("хвост", strip_optional_blocks(text, ("vault",)))
+
     def test_step_numbering_survives_two_cuts(self) -> None:
         """Два вырезанных блока сдвигают шаги на два, а не на один."""
         text = strip_optional_blocks(TEXT, set())

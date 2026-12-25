@@ -1107,6 +1107,40 @@ test('после смены исполнителя в «Событиях» до�
     .findIndex(part => text.includes(part)))).toEqual([0, 1, 2, 3, 4])
 })
 
+test('возвращённая после приёмки задача показывает прежнюю приёмку, доработку и новую приёмку впереди', async () => {
+  const { dashboard } = mockDispatcher()
+  Object.assign(dashboard.projects[0].runs[0], {
+    question: null, run_id: 84,
+    stages: [
+      { id: 'launch', label: 'Запуск', status: 'done' },
+      { id: 'work', label: 'Работа', status: 'done' },
+      { id: 'review-1', label: 'Проверка', status: 'done' },
+      { id: 'accepted-5', label: 'Принято', status: 'done', qualifier: 'Вернули на доработку' },
+      { id: 'revision-9', label: 'Доработка', status: 'working' },
+      { id: 'review-2', label: 'Повторная проверка', status: 'future' },
+      { id: 'accepted', label: 'Принято', status: 'future' },
+    ],
+    events: [
+      { id: 5, run_id: 66, stage: 'accepted-5', source: 'Диспетчер', text: 'Человек подтвердил приёмку.', occurred_at: '2026-12-22T11:00:00Z' },
+      { id: 10, run_id: 84, stage: 'revision-9', source: 'Диспетчер', text: 'Замечания переданы.', occurred_at: '2026-12-25T11:16:00Z' },
+    ],
+  })
+  const dialog = await openDispatcher()
+  const steps = within(dialog.getByRole('region', { name: 'Ход поручения' }))
+  const history = within(dialog.getByRole('region', { name: 'События поручения' }))
+  expect(steps.getByRole('button', { name: /Доработка/ }).closest('li').getAttribute('aria-current')).toBe('step')
+  expect(steps.getByRole('button', { name: /Принято/ }).disabled).toBe(true)
+  expect(history.getAllByRole('listitem').map(row => row.textContent).join()).toContain('Замечания переданы')
+  // Пройденные этапы длинного хода лежат в стопке и открываются кольцом.
+  const stack = steps.getByRole('button', { name: /Все этапы, скрыто 3/ })
+  fireEvent.click(stack)
+  fireEvent.click(within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+    .getByRole('button', { name: 'Этап 4, Принято, Вернули на доработку' }))
+  expect(within(stack).getByText('Вернули на доработку')).toBeTruthy()
+  expect(history.getAllByRole('listitem')).toHaveLength(1)
+  expect(history.getByText('Человек подтвердил приёмку.')).toBeTruthy()
+})
+
 test('номер выбранного поручения виден в шапке и копируется без смены выбора', async () => {
   mockDispatcher()
   const writeText = vi.fn().mockResolvedValue(undefined)
