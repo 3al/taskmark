@@ -2,6 +2,7 @@
 // Подменяется только сеть (fetch): тело задачи — в том виде, в каком его
 // пишет скилл scenarios, остальные запросы окна получают пустой ответ
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import TaskModal from './TaskModal'
 
@@ -285,7 +286,7 @@ test('на проверке отчёт и диалог сворачиваютс�
   const readyBlock = await screen.findByRole('region', { name: 'Готово к проверке' })
   const dialogue = screen.getByRole('region', { name: 'Диалог с исполнителем' })
   expect(readyBlock.nextElementSibling).toBe(dialogue)
-  expect([...readyBlock.parentElement.classList]).toEqual(expect.arrayContaining(['max-w-[44rem]', 'grid-cols-1']))
+  expect([...readyBlock.parentElement.classList]).toEqual(expect.arrayContaining(['w-0', 'min-w-full', 'grid-cols-1']))
   expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
   for (const text of [dispatch.result, dispatch.checks, workspace.detail]) {
     expect(within(readyBlock).getByText(text)).toBeTruthy()
@@ -736,4 +737,41 @@ test('карточка не наращивает время хода, когда
   open()
   expect(await screen.findByText('Работает 10 мин, последнее действие 1 мин назад')).toBeTruthy()
   expect(screen.getByText(/Сведения на .*диспетчер их не обновляет/)).toBeTruthy()
+})
+
+test('текст, диалог и правка раздела идут во всю ширину карточки, окно растёт только под таблицу', async () => {
+  // Раскладку jsdom не считает, но каскад применяет: берём настоящие правила
+  // ширины, директивы @apply браузерному разбору не мешают
+  const style = document.createElement('style')
+  style.textContent = readFileSync('src/index.css', 'utf8').replace(/@(tailwind|import|apply)[^;]*;/g, '')
+  document.head.append(style)
+  const dispatch = { state: 'running', harness: 'codex', session_id: 'session-local', can_message: true,
+                     dialogue: [{ kind: 'agent', id: 1, text: 'Ответ исполнителя.' }] }
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({
+      ...serve(url), dispatch, dispatch_enabled: true,
+      sections: [{ key: 'description', heading: '## Описание', text: 'Текст задачи.' }],
+    }),
+  }))
+  const width = (el) => {
+    const { width: own, minWidth, maxWidth } = getComputedStyle(el)
+    return [own, minWidth, maxWidth]
+  }
+  const fill = ['0px', '100%', '100%']
+  try {
+    open()
+    const heading = await screen.findByRole('heading', { name: /^Сценарий:/ })
+    for (const el of [
+      heading.closest('.md-scenario'),
+      screen.getByText('обычный комментарий').closest('ul'),
+      screen.getByText('Ответ исполнителя.'),
+    ]) expect(width(el)).toEqual(fill)
+    expect(getComputedStyle(heading.closest('.md-block')).maxWidth).toBe('100%')
+    // Таблица просит ширину по содержимому: под неё окно и растягивается
+    expect(width(screen.getByRole('table').parentElement)).toEqual(['max-content', '', '100%'])
+    fireEvent.click(screen.getByTitle('Изменить текст'))
+    expect(width(document.querySelector('.md-block textarea'))).toEqual(fill)
+  } finally {
+    style.remove()
+  }
 })

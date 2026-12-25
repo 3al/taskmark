@@ -44,7 +44,8 @@ select option {
 .md-body h5, .md-body h6 { @apply text-xs uppercase tracking-wide text-zinc-400 mt-3 mb-1; }
 /* Первый заголовок не отрывается от верха контейнера */
 .md-body > :first-child { @apply mt-0; }
-/* Текст живёт в колонке фиксированной ширины, и окно от него не растёт.
+/* Текст живёт в колонке фиксированной ширины, и окно от него не растёт
+   (карточка задачи снимает предел сама, см. .task-content ниже).
    Ширина окна считается по содержимому, а «естественная» ширина абзаца —
    это вся его строка без переносов: без этого предела любая длинная заметка
    раздвигала бы окно во весь экран. Предел снят только с широких блоков
@@ -56,6 +57,14 @@ select option {
 .md-body > .md-block > * { max-width: 44rem; }
 .md-body > .md-block > .md-scroll-x { max-width: 100%; }
 .md-body > .md-block:first-child > :first-child { @apply mt-0; }
+/* В карточке задачи текст занимает всю ширину окна. Нулевая ширина с минимумом
+   в 100% заполняет окно, но в расчёт его ширины по содержимому не входит:
+   растягивают окно только таблицы. Правило действует и на вложенный md-body —
+   реплики диалога и предпросмотр правки */
+.task-content .md-body > .md-block { max-width: 100%; }
+.task-content .md-body > :not(.md-block):not(.md-scroll-x),
+.task-content .md-block > :not(.md-scroll-x) { width: 0; min-width: 100%; max-width: 100%; }
+.task-content .md-body :is(h1, h2, h3, h4, h5, h6) { @apply break-words; }
 /* Длинный путь или URL переносится, а не вылезает из колонки */
 .md-body p, .md-body li { @apply break-words; }
 .md-body p { @apply my-2 text-zinc-300/80 leading-relaxed; }

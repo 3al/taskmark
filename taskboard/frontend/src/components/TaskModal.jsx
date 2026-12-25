@@ -709,16 +709,17 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
       // сюда не доходит — его клик забирает собственная подложка
       onClick={() => { if (!editSection) onClose() }}
     >
-      {/* Ширина по содержимому: обычная задача остаётся привычных 48rem, а
+      {/* Ширина по содержимому: обычная задача остаётся стандартной ширины, а
           широкая таблица раздвигает окно до края экрана вместо того, чтобы
-          уезжать за него вместе со всем текстом */}
+          уезжать за него вместе со всем текстом. Шапка, блоки поручения и текст
+          в расчёт не входят (w-0 min-w-full, .task-content), поэтому ширина
+          обычного окна не зависит от названия и длины строк */}
       <div
-        className="bg-zinc-900 border border-zinc-700 rounded-2xl w-fit min-w-[min(48rem,92vw)] max-w-[92vw] max-h-[85vh] flex flex-col shadow-2xl overflow-hidden"
+        className="bg-zinc-900 border border-zinc-700 rounded-2xl w-fit min-w-[min(55.1875rem,92vw)] max-w-[92vw] max-h-[85vh] flex flex-col shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className={`flex items-start gap-3 px-5 py-4 border-b ${style.modalHeader}`}>
-          {/* Тот же предел, что и у текста в теле: длинное название — не повод
-              растягивать окно, оно переносится по словам */}
+        <div className={`flex w-0 min-w-full items-start gap-3 px-5 py-4 border-b ${style.modalHeader}`}>
+          {/* Длинное название переносится по словам и не доходит до кнопок */}
           <div className="min-w-0 flex-1 max-w-[44rem]">
             {/* Рамка правки рисуется вплотную над строкой номера — на время
                 правки уводим её на пару пикселей вверх. Это transform: в поток
@@ -1309,11 +1310,13 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
           </button>
         </div>
 
-        <BrainstormActivity key={`${project}:${taskId}`} taskId={taskId} project={project}
-                            result={brainstormResult} onOpenLog={onOpenLog} />
-        <div className="min-h-0 overflow-y-auto px-5 py-4 text-sm">
+        <div className="w-0 min-w-full shrink-0">
+          <BrainstormActivity key={`${project}:${taskId}`} taskId={taskId} project={project}
+                              result={brainstormResult} onOpenLog={onOpenLog} />
+        </div>
+        <div className="task-content min-h-0 overflow-y-auto px-5 py-4 text-sm">
           <div key={`${project}:${taskId}`}
-               className="mb-4 grid max-w-[44rem] grid-cols-1 gap-3 empty:hidden">
+               className="mb-4 grid w-0 min-w-full grid-cols-1 gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
               reviewWorkspace={reviewWorkspace} taskId={taskId} project={project} />
             {task?.workspace && !reviewWorkspace && (
@@ -1329,8 +1332,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                 {block.type === 'section' && editSection === block.key ? (
                   <>
                     <SectionHeading heading={block.heading} />
-                    {/* Ширина поля — та же колонка, в которой текст читается:
-                        раздвигать под правку окно незачем, вырастает только высота */}
+                    {/* Поле той же ширины, что и текст: раздвигать под правку
+                        окно незачем, вырастает только высота */}
                     <MarkdownEditor
                       value={sectionText}
                       onChange={setSectionText}
