@@ -179,10 +179,12 @@ export function rehypeNotes() {
     const visit = (node) => {
       for (const child of node.children || []) {
         if (child.type !== 'element' || child.tagName === 'li') continue
-        // Разделители считаются внутри своей секции
-        if (child.tagName === 'h2') [day, mode] = [null, null]
+        // Смена режима считается внутри своей секции
+        if (child.tagName === 'h2') mode = null
         const notes = child.tagName === 'ul' ? child.children.map(readNote) : []
         if (notes.some(Boolean)) {
+          // Дата закрепляется в пределах своего списка, поэтому у каждого она своя
+          day = null
           child.properties = { ...child.properties, className: ['notes'] }
           child.children = child.children.flatMap((item, i) => (notes[i] ? row(notes[i]) : [item]))
         } else {

@@ -107,7 +107,7 @@ select option {
 .role-lead { --role: #c4a0ff; }
 .role-user { --role: #fafafa; }
 .role-system { --role: #8d8d99; }
-.role-unknown { --role: #c4c4cc; }
+.role-unknown { --role: #e4e4e7; }
 .role-name { color: var(--role); font-weight: 600; }
 .role-icon { flex: none; color: var(--role); }
 .entry-time { color: #7f7f8a; font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -115,7 +115,12 @@ select option {
 
 /* Разделители ленты: новый день и смена автономного режима */
 .day-divider, .mode-divider { display: flex; align-items: center; gap: 10px; }
-.day-divider { padding: 8px 14px 4px; color: #7f7f8a; font-size: 11px; }
+/* День закреплён вверху области прокрутки: виден день тех записей, что на экране.
+   Следующий разделитель наезжает на прежний, поэтому фон непрозрачный */
+.day-divider {
+  position: sticky; top: 0; z-index: 1;
+  padding: 8px 14px 4px; background-color: #0b0b0d; color: #7f7f8a; font-size: 11px;
+}
 .mode-divider { padding: 6px 0; color: #a1a1aa; font-size: 12px; }
 .day-divider::before, .day-divider::after,
 .mode-divider::before, .mode-divider::after { content: ''; flex: 1; border-top: 1px solid #2b2b32; }
@@ -135,15 +140,18 @@ select option {
 .dispatch-entry-text > :first-child { margin-top: 0; }
 .dispatch-entry-text > :last-child { margin-bottom: 0; }
 
-/* Комментарии: цветом выделена только подпись роли, текст у всех одинаковый */
+/* Комментарии: цветом выделена только подпись роли, текст у всех одинаковый и приглушён */
 .md-body ul.notes { @apply list-none pl-0; }
 .md-body ul.notes > li:not([class]) { @apply list-disc ml-5; }
 .md-body .notes > li[class] { @apply my-0; }
-.md-body .notes > .day-divider { padding: 6px 0; }
+/* Полоса закрывает и поля карточки: в левом стоит черта решения пользователя */
+.md-body .notes > .day-divider { top: -1rem; margin-inline: -1.25rem; padding: 6px 1.25rem; background-color: #18181b; }
 .md-body .note { padding: 5px 0 7px; }
 .md-body .note-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; font-size: 12.5px; }
 .md-body .note-detail { color: #8f8f99; }
-.md-body .note > p { margin: 1px 0 0; color: #dcdce2; }
+/* Текст тише подписи. Код, ссылки и жирный сохраняют свой вид */
+.md-body .note :is(p, ul, ol, blockquote) { color: #a9a9b3; font-weight: 400; }
+.md-body .note > p { margin: 1px 0 0; }
 .md-body .note > p ~ p { margin-top: 6px; }
 /* Решение пользователя отмечено полосой, она стоит в поле слева от текста */
 .md-body .note.role-user { border-left: 2px solid #fafafa; padding-left: 10px; margin-left: -12px; }

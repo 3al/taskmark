@@ -145,7 +145,7 @@ function DialogueEntries({ entries, agent, openQuestion, label = 'Диалог �
 
   let day = null
   return (
-    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto py-1">
+    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto pb-1">
       {entries.map((entry) => {
         const author = entryAuthor(entry)
         const state = (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
