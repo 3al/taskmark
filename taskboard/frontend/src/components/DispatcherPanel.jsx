@@ -259,6 +259,25 @@ function projectPasses({ queue, finished = [], runs }) {
   })
 }
 
+// Порядок в блоке прохода: работа, вопросы к человеку, сбои, прочее ожидание, сданные
+const PASS_ORDER = [
+  ['running', 'starting', 'integration_active'],
+  ['question', 'input'],
+  ['failed', 'return_failed', 'interrupted', 'stopped'],
+]
+
+function inPassOrder(runs) {
+  const rank = run => {
+    const state = badgeState(run)
+    const index = PASS_ORDER.findIndex(states => states.includes(state))
+    return state === 'ready' ? PASS_ORDER.length + 1 : index < 0 ? PASS_ORDER.length : index
+  }
+  // Сданная раньше стоит выше. Время последней сдачи хранит этап проверки
+  const handed = run => Date.parse(run.stages
+    .filter(step => step.id.startsWith('review-') && step.status !== 'future').at(-1)?.occurred_at) || 0
+  return [...runs].sort((a, b) => rank(a) - rank(b) || (badgeState(a) === 'ready' ? handed(a) - handed(b) : 0))
+}
+
 const leadOf = run => run.participants.find(person => person.role === 'lead')
 
 function ProjectSection({ project, grouping, transfers, onTransfer, selected, onSelect, onAnswer, onOpenTask }) {
@@ -293,7 +312,7 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
         const taken = pass.taken.filter(run => shownRuns.includes(run))
         return (
           <QueuePass key={pass.composition.id} pass={pass} runs={runs} onOpen={open} onShowQueue={showQueue}>
-            {taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(taken)}</div>}
+            {taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(inPassOrder(taken))}</div>}
           </QueuePass>
         )
       })}
@@ -346,18 +365,20 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
   )
 }
 
-function RunNumber({ id }) {
-  const [copied, copy] = useCopy(String(id))
+function CopyNumber({ text, title, children }) {
+  const [copied, copy] = useCopy(text)
   return (
     <>
-      <button type="button" className="dispatcher-run-number" title="Скопировать номер поручения" onClick={copy}>
-        Поручение №{id}
-      </button>
+      <button type="button" className="dispatcher-run-number" title={title} onClick={copy}>{children}</button>
       <span role="status" className="dispatcher-run-copied">
         {copied && <><span aria-hidden="true">✓ </span><span>Скопировано</span></>}
       </span>
     </>
   )
+}
+
+function RunNumber({ id }) {
+  return <CopyNumber text={String(id)} title="Скопировать номер поручения">Поручение №{id}</CopyNumber>
 }
 
 // Кнопка выбора лежит поверх строки: плашка вопроса — самостоятельная кнопка, вложить её нельзя
@@ -795,7 +816,10 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
     <article className="dispatcher-task">
       <header className="dispatcher-task-header">
         <div>
-          <span className="dispatcher-code">{project} · {run.task_id} · <RunNumber id={run.run_id} /></span>
+          <span className="dispatcher-code">
+            {project} · <CopyNumber key={run.task_id} text={run.task_id} title="Скопировать номер задачи">{run.task_id}</CopyNumber>
+            {' · '}<RunNumber id={run.run_id} />
+          </span>
           <h3>{run.title}</h3>
         </div>
         <button type="button" className="dispatcher-control" onClick={() => onOpenTask(project, run.task_id)}>
