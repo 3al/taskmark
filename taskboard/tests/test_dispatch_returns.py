@@ -151,12 +151,20 @@ class DispatchReturnTest(unittest.TestCase):
         self.tick_queue()
         proposal = self.queue_command("status")["proposal"]
         self.assertEqual(proposal["task_id"], "TASK-042")
+
+        def shown():
+            queue = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")["queue"]
+            return queue["state"], queue["candidate"], (queue["occupant"] or {}).get("task_id"), queue["request"]
+
+        self.assertEqual(shown(), ("confirming", "TASK-042", None, "Разбери очередь"))
         self.give_back("TASK-041", "Замечание", "r1")
         self.worker.tick()
         self.assertEqual(self.run_of("TASK-041")["state"], "running")
         self.assertEqual(self.queue_command("status")["proposal"], proposal)
+        self.assertEqual(shown()[:3], ("confirming", "TASK-042", "TASK-041"))
         self.queue_command("approve", queue_id=plan["id"], proposal_id=proposal["id"], request_id="yes")
         self.tick_queue()
+        self.assertEqual(shown()[:3], ("approved", "TASK-042", "TASK-041"))
         self.assertIsNone(self.run_of("TASK-042"))
         self.redeliver("TASK-041")
         self.tick_queue()

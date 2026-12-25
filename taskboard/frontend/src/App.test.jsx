@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -570,12 +570,145 @@ test('диспетчер обновляет живую очередь и объ�
   await act(async () => changed())
   expect(await dialog.findByText('Режим: автоматическая очередь')).toBeTruthy()
   expect(dialog.getByText('Ведущий · lead-1')).toBeTruthy()
+})
 
-  dashboard.projects[0].queue.state = 'confirming'
-  dashboard.projects[0].queue.mode = 'confirm'
+function mockPass(queue = {}, composition = {}) {
+  const network = mockDispatcher()
+  const p = network.dashboard.projects[0]
+  p.queue = {
+    total: 4, available: 3, stalled: 1, mode: 'automatic', state: 'active', request: 'Разбери пять задач',
+    occupant: null, candidate: null,
+    tasks: [
+      { id: 'TASK-020', title: 'Чужая первая' },
+      { id: 'TASK-012', title: 'Своя первая', stalled: true, blocked_by: ['TASK-005'] },
+      { id: 'TASK-021', title: 'Чужая между' },
+      { id: 'TASK-011', title: 'Своя вторая' },
+    ],
+    composition: {
+      id: 20, all_tasks: false, started: 2, max_tasks: null, counts: { accepted: 1, open: 1, waiting: 2, other: 1 },
+      members: [
+        { id: 'TASK-012', title: 'Своя первая', state: 'waiting', detail: 'Ждёт TASK-005' },
+        { id: 'TASK-011', title: 'Своя вторая', state: 'waiting', detail: 'Ожидает запуска' },
+        { id: 'TASK-007', title: 'Проверить руководство', state: 'open', detail: 'В работе' },
+        { id: 'TASK-003', title: 'Готовая', state: 'accepted', detail: 'Принята' },
+        { id: 'TASK-004', title: 'Лишняя', state: 'other', detail: 'Cancelled' },
+      ],
+      ...composition,
+    },
+    ...queue,
+  }
+  return { ...network, p }
+}
+const todoOf = panel => within(panel.getByText('To Do', { selector: 'summary' }).closest('details'))
+const numbers = scope => scope.getAllByRole('button', { name: /^Открыть TASK/ }).map(item => item.textContent)
+
+test('проход держит взятые задачи внутри, остальные поручения стоят отдельно', async () => {
+  const { p, changed } = mockPass()
+  const panel = await openDispatcher()
+  const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
+  expect(pass.getByText('автоматический')).toBeTruthy()
+  expect(pass.getByText('Принято 1 из 5')).toBeTruthy()
+  expect(panel.queryByText(/Активен/)).toBeNull()
+  expect(pass.getByRole('button', { name: /Проверить руководство/ })).toBeTruthy()
+  expect(pass.queryByRole('button', { name: /Другой этап работы/ })).toBeNull()
+  const heading = panel.getByRole('heading', { name: 'Отдельные поручения' })
+  expect(heading.nextElementSibling.textContent).toContain('TASK-009')
+  const info = pass.getByRole('button', { name: 'О проходе' })
+  fireEvent.focus(info)
+  expect(screen.getByRole('tooltip').textContent).toContain('Разбери пять задач')
+  fireEvent.blur(info)
+
+  const accepted = pass.getByText('✓ Принятые: 1')
+  expect(accepted.closest('details').open).toBe(false)
+  expect(within(accepted.closest('details')).getByRole('button', { name: 'Открыть TASK-003' })).toBeTruthy()
+  expect(within(pass.getByText('Вне To Do: 1').closest('details')).getByText('Cancelled')).toBeTruthy()
+
+  fireEvent.click(panel.getByText('По ведущим'))
+  expect(pass.queryByRole('button', { name: /Проверить руководство/ })).toBeNull()
+  fireEvent.click(panel.getByText('По задачам'))
+
+  p.queue = { total: 1, available: 1, stalled: 0, state: 'idle', tasks: [{ id: 'TASK-020', title: 'Чужая первая' }] }
   await act(async () => changed())
-  expect(await dialog.findByText('Ждёт подтверждения следующей задачи')).toBeTruthy()
-  expect(dialog.getByText('Режим: очередь с подтверждением')).toBeTruthy()
+  expect(await panel.findByText('Режим: отдельные поручения')).toBeTruthy()
+  expect(panel.queryByText(/Проход №20|Отдельные поручения|Только задачи прохода/)).toBeNull()
+  expect(numbers(todoOf(panel))).toEqual(['020'])
+})
+
+test('задачи прохода стоят в To Do под скобкой, фильтр переживает обновление', async () => {
+  const { p, changed } = mockPass()
+  const panel = await openDispatcher()
+  const todo = todoOf(panel)
+  const scroll = vi.fn()
+  Element.prototype.scrollIntoView = scroll
+  try {
+    fireEvent.click(panel.getByRole('button', { name: /Ещё 2 в To Do/ }))
+  } finally {
+    delete Element.prototype.scrollIntoView
+  }
+  const bracket = todo.getByRole('group', { name: 'Проход №20 в To Do' })
+  expect(bracket.closest('details').open).toBe(true)
+  expect(scroll.mock.contexts).toEqual([bracket])
+  expect(numbers(within(bracket))).toEqual(['012', '011'])
+  expect(within(bracket).getByRole('button', { name: 'Блокировка' })).toBeTruthy()
+  expect(numbers(todo)).toEqual(['012', '011', '020', '021'])
+
+  fireEvent.click(todo.getByRole('button', { name: 'Только задачи прохода' }))
+  expect(numbers(todo)).toEqual(['012', '011'])
+  expect(todo.queryByRole('group', { name: /в To Do$/ })).toBeNull()
+
+  p.queue.tasks.reverse()
+  await act(async () => changed())
+  await waitFor(() => expect(numbers(todo)).toEqual(['011', '012']))
+  p.queue.tasks = p.queue.tasks.filter(task => task.title.startsWith('Чужая'))
+  p.queue.composition.members.splice(0, 2)
+  await act(async () => changed())
+  expect(await todo.findByText('В To Do нет задач прохода')).toBeTruthy()
+  expect(panel.queryByRole('button', { name: /Ещё/ })).toBeNull()
+  fireEvent.click(todo.getByRole('button', { name: 'Вся очередь' }))
+  expect(numbers(todo)).toEqual(['021', '020'])
+})
+
+test('проход по всей очереди показывает запуски и лимит без скобки и фильтра', async () => {
+  const { p, changed } = mockPass({}, { all_tasks: true, max_tasks: 4 })
+  const panel = await openDispatcher()
+  const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
+  expect(pass.getByText('Вся очередь · запусков 2 из 4')).toBeTruthy()
+  expect(pass.getByRole('button', { name: /Очередь To Do/ })).toBeTruthy()
+  expect(panel.queryByRole('button', { name: 'Только задачи прохода' })).toBeNull()
+  expect(numbers(todoOf(panel))).toEqual(['020', '012', '021', '011'])
+  p.queue.composition.max_tasks = null
+  await act(async () => changed())
+  expect(await pass.findByText('Вся очередь · запусков 2')).toBeTruthy()
+  Object.assign(p.queue.composition, { all_tasks: false, max_tasks: 4 })
+  await act(async () => changed())
+  expect(await pass.findByText('Принято 1 из 5 · запусков 2 из 4')).toBeTruthy()
+})
+
+test('проход называет согласие, занявшую проект задачу и паузу', async () => {
+  const { p, changed } = mockPass({ mode: 'confirm', state: 'confirming', candidate: 'TASK-011',
+    occupant: { run_id: 9, task_id: 'TASK-009' } })
+  p.runs[1].stages = [{ id: 'launch', label: 'Запуск', status: 'done' },
+    { id: 'revision-4', label: 'Доработка', status: 'working' }]
+  const panel = await openDispatcher()
+  const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
+  const show = async (text, queue) => {
+    Object.assign(p.queue, queue)
+    await act(async () => changed())
+    expect(await pass.findByText(text)).toBeTruthy()
+  }
+  const next = () => todoOf(panel).getAllByRole('listitem').filter(item => item.dataset.next).map(item => item.textContent)
+  expect(pass.getByText('с подтверждением')).toBeTruthy()
+  await show('Следующая TASK-011, нужно ваше согласие. Сейчас дорабатывается TASK-009', {})
+  expect(next()).toEqual(['011Своя вторая'])
+  await show('Запуск TASK-011 подтверждён. Ожидается завершение TASK-009', { state: 'approved' })
+  await show('Следующая TASK-012, нужно ваше согласие', { state: 'confirming', candidate: 'TASK-012', occupant: null })
+  expect(pass.queryByText(/подтверждён/)).toBeNull()
+  expect(next()[0]).toContain('012')
+  await show('Следующая начнётся после TASK-009',
+    { state: 'active', candidate: null, occupant: { run_id: 9, task_id: 'TASK-009' } })
+  await show('Приостановлен. Текущая задача завершится, новые не начнутся', { state: 'paused' })
+  await show('Приостановлен. TASK-007 ждёт решения ведущего.',
+    { detail: 'Выдача приостановлена. TASK-007 ждёт решения ведущего.' })
 })
 
 test('разовая задача остаётся отдельным поручением, режим объясняет управление через ведущего', async () => {

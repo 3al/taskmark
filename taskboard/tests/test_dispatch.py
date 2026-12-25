@@ -838,6 +838,8 @@ class DispatchTest(unittest.TestCase):
         proposal = self.queue_command("status")["proposal"]
         self.assertEqual(proposal["task_id"], "TASK-041")
         self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        shown = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")["queue"]
+        self.assertEqual((shown["state"], shown["candidate"]), ("confirming", "TASK-041"))
         other = api.api_dispatch_request("TASK-051", api.DispatchIn(
             tasks_dir=str(self.second), operation="status",
         ), self.request)
