@@ -716,11 +716,84 @@ test('разовая задача остаётся отдельным поруч
   Object.assign(dashboard.projects[0].queue, { mode: 'once', state: 'active' })
   dashboard.projects[0].runs[0].participants[0].reasoning_effort = 'high'
   const dialog = await openDispatcher()
-  const mode = dialog.getByRole('button', { name: 'Режим: отдельные поручения' })
+  const mode = dialog.getByRole('button', { name: 'О режиме запуска' })
   fireEvent.focus(mode)
   expect(screen.getByRole('tooltip').textContent).toMatch(/ведущего/)
   expect(dialog.getByText('Модель ведущего · High')).toBeTruthy()
   expect(dialog.queryByRole('combobox')).toBeNull()
+})
+
+// В jsdom нет PointerEvent, без него теряется вид указателя
+window.PointerEvent ??= class extends window.MouseEvent {
+  constructor(type, init = {}) {
+    super(type, init)
+    this.pointerType = init.pointerType || ''
+  }
+}
+const mouse = { pointerType: 'mouse' }
+const touch = { pointerType: 'touch' }
+const hintText = () => screen.queryByRole('tooltip')?.textContent
+
+test('пояснение режима открывает наведение на значок, а не на строку', async () => {
+  const { dashboard } = mockDispatcher()
+  dashboard.projects[0].queue.mode = 'once'
+  const dialog = await openDispatcher()
+  const caption = dialog.getByText('Режим: отдельные поручения')
+  for (const element of [caption, caption.parentElement]) {
+    fireEvent.pointerEnter(element, mouse)
+    expect(hintText()).toBeUndefined()
+    fireEvent.pointerLeave(element, mouse)
+  }
+  const icon = dialog.getByRole('button', { name: 'О режиме запуска' })
+  fireEvent.pointerEnter(icon, mouse)
+  expect(hintText()).toMatch(/Каждую задачу вы поручаете отдельно/)
+  fireEvent.pointerLeave(icon, mouse)
+  fireEvent.pointerEnter(caption, mouse)
+  await waitFor(() => expect(hintText()).toBeUndefined())
+})
+
+test('пояснение доступно с клавиатуры и касанием', async () => {
+  mockDispatcher()
+  const dialog = await openDispatcher()
+  const icon = dialog.getByRole('button', { name: 'О режиме запуска' })
+  act(() => icon.focus())
+  expect(hintText()).toMatch(/Диспетчер запускает/)
+  // Указатель, прошедший по значку, не отбирает пояснение у клавиатуры
+  fireEvent.pointerEnter(icon, mouse)
+  fireEvent.pointerLeave(icon, mouse)
+  await act(() => new Promise(resolve => setTimeout(resolve, 150)))
+  expect(hintText()).toMatch(/Диспетчер запускает/)
+  act(() => icon.blur())
+  expect(hintText()).toBeUndefined()
+
+  const tap = () => {
+    fireEvent.pointerDown(icon, touch)
+    act(() => icon.focus())
+    fireEvent.click(icon)
+  }
+  tap()
+  expect(hintText()).toMatch(/Диспетчер запускает/)
+  tap()
+  expect(hintText()).toBeUndefined()
+  tap()
+  fireEvent.pointerDown(dialog.getByText('Режим: автоматическая очередь'), touch)
+  expect(hintText()).toBeUndefined()
+})
+
+test.each([
+  ['наведением', icon => fireEvent.pointerEnter(icon, mouse)],
+  ['с клавиатуры', icon => act(() => icon.focus())],
+  ['касанием', icon => { fireEvent.pointerDown(icon, touch); fireEvent.click(icon) }],
+])('Escape закрывает пояснение, открытое %s, затем панель', async (_, open) => {
+  mockDispatcher()
+  const dialog = await openDispatcher()
+  open(dialog.getByRole('button', { name: 'Кого учитывает счётчик' }))
+  expect(hintText()).toMatch(/Каждый чат/)
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(hintText()).toBeUndefined()
+  expect(screen.getByRole('button', { name: 'Свернуть диспетчер' })).toBeTruthy()
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(screen.getByRole('button', { name: 'Диспетчер' })).toBeTruthy()
 })
 
 test('после приёмки папки свёрнуты, счётчик раскрывает их, сводка сворачивает', async () => {
@@ -1130,7 +1203,7 @@ test('подсказки диспетчера используют SVG, шапк
   dashboard.projects[0].runs.push({ ...first, run_id: 12, title: 'Остановка', question: null,
     display_state: 'interrupted', detail: 'Прервалась связь' })
   const panel = await openDispatcher()
-  for (const name of ['Кого учитывает счётчик', 'Режим: автоматическая очередь', 'О событиях поручения']) {
+  for (const name of ['Кого учитывает счётчик', 'О режиме запуска', 'О событиях поручения']) {
     expect(panel.getByRole('button', { name }).querySelector('svg')).toBeTruthy()
   }
   expect(panel.getByText('Подтверждаете правку?')).toBeTruthy()
