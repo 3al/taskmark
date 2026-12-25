@@ -316,7 +316,7 @@ def warnings(root: Path = ROOT) -> list[str]:
     except (subprocess.CalledProcessError, FileNotFoundError):
         return []
     listed = listed_commits(root / "tasks")
-    out = []
+    out = full_run_warning(root)
     for sha in pending:
         if any(sha.startswith(short) for short in listed):
             continue
@@ -324,6 +324,20 @@ def warnings(root: Path = ROOT) -> list[str]:
         out.append(f"коммит {sha[:7]} «{subject}» не записан ни в одну задачу — "
                    f"в выпуск он не попадёт")
     return out
+
+
+def full_run_warning(root: Path) -> list[str]:
+    """Выпускать без полного прогона тестов на текущем коде нельзя: у задач проверено только затронутое."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import background_tests
+    finally:
+        sys.path.pop(0)
+    shared = background_tests.shared_folder(root)
+    if shared is None:
+        return []
+    text, passed = background_tests.describe(root, shared)
+    return [] if passed else [f"{text} Перед выпуском полный прогон обязателен"]
 
 
 def check(bump: str | None = None, root: Path = ROOT) -> dict:

@@ -1,12 +1,14 @@
-"""Полный прогон автотестов частями, со сторожем времени.
+"""Прогон автотестов частями: тесты для правки, весь набор, сторож времени.
 
-    py tools/run_tests.py                  # набор по изменённым файлам
-    py tools/run_tests.py --all            # полный набор, обязателен перед выпуском
+    py tools/run_tests.py                  # тесты, которые нужны правке
+    py tools/run_tests.py --all            # полный набор
     py tools/run_tests.py test_registry    # только тесты, в имени которых есть эта строка
 
-Тесты диспетчера занимают больше половины времени: он на каждый шаг запускает
-настоящий Git. Поэтому они идут, только если задача меняет диспетчер, его
-скрипты или правила. О пропуске и его причине прогон пишет сам.
+Каждую изменённую строку проверяют несколько уже существующих тестов, которые
+через неё проходят, сколько именно — `SEVERAL` в `run_select.py`. Вместе с ними
+идут новые и изменённые тесты и те, чья связь с кодом неизвестна. Какой тест что
+выполняет, записывает полный прогон. Сколько тестов пропущено и почему, прогон
+пишет сам. Весь набор после сдачи проходит в фоне: `tools/background_tests.py`.
 
 Набор делится на части по классам и раздаётся нескольким процессам. Прогон
 проваливают:
@@ -33,7 +35,7 @@ import importlib.util
 import json
 import multiprocessing
 import os
-import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,54 +45,93 @@ import unittest
 from collections import Counter, deque
 from multiprocessing.connection import wait
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
+
+import run_select
+import run_trace
+from run_shared import Presence, shared_folder, tests_running
 
 ROOT = Path(__file__).resolve().parents[1]
 SLOW = 15.0     # секунд на тест вместе с подготовкой, меньшее из двух измерений
 HANG = 120.0    # секунд до обрыва зависшего теста
-BUDGET = 120.0  # секунд на обычный прогон
-FULL_BUDGET = 240.0  # секунд на прогон вместе с тестами диспетчера
+BUDGET = 120.0  # секунд на прогон по правке
+FULL_BUDGET = 240.0  # секунд на полный набор, в фоне только предупреждение
 # Замер на 16 ядрах: при 12 и 16 процессах тесты замедляют друг друга, больше их уходит
 # на повтор в одиночку, и весь прогон выходит дольше
 JOBS = 8
+# Полному набору хватает сил на большее: он длинный, и хвост из дорогих тестов ждать меньше
+FULL_JOBS = 10
 PART = 6        # тестов в части: дорогой класс не должен достаться одному процессу
 CONFIRM = 10    # столько подтверждённых долгих тестов достаточно для провала
+REPEAT = 50     # столько упавших тестов фоновый прогон повторяет в одиночку
 GRACE = 2.0     # сколько ждать стек после срока зависания
-
-DISPATCH_TESTS = ("tests.test_dispatch", "tests.test_dispatch_claude", "tests.test_dispatch_activity",
-                  "tests.test_dispatch_returns", "tests.test_integration_queue")
-# Файлы, любая правка которых запускает тесты диспетчера: он сам, его среда и эти тесты
-DISPATCH_FILES = re.compile(
-    r"taskboard/backend/(dispatch\w*|chat_open|proc)\.py|taskboard/backend/agents/.*"
-    r"|taskboard/templates/.*/hooks/(dispatch-\w+|codex_approval)\.py|taskboard/requirements\.txt|tools/run_tests\.py"
-    r"|taskboard/tests/(__init__|test_dispatch\w*|test_integration_queue|test_claude_agent|fake_claude|git_sample)\.py")
-# В остальном коде и поставляемых правилах решает, говорит ли изменённое место о диспетчере
-SHARED_FILES = re.compile(r"taskboard/(backend|templates)/.*")
-DISPATCH_WORDS = re.compile(r"dispatch|autonomy|диспетчер|поручени|автономн", re.IGNORECASE)
 
 
 # --- Процесс, который выполняет тесты -------------------------------------
 
 
-class Result(unittest.TestResult):
-    """Отправляет ведущему процессу начало, время и исход каждого теста."""
+class Links:
+    """Что выполнил и прочитал тест, вместе с подготовкой его модуля и класса."""
 
-    def __init__(self, conn, watch) -> None:
+    def __init__(self, root: str, folder: str) -> None:
+        run_trace.install(folder, root)
+        self.folder, self.number = folder, 0
+        self.next()
+        self.tracer = run_trace.Tracer(root, 3)
+
+    def next(self) -> None:
+        self.number += 1
+        self.path = os.path.join(self.folder, str(self.number))
+        os.makedirs(self.path)
+        os.environ[run_trace.FOLDER] = self.path
+
+    def take(self) -> dict:
+        found = run_trace.collect(self.tracer.take(), self.path)
+        shutil.rmtree(self.path, ignore_errors=True)
+        self.next()
+        return found
+
+    @staticmethod
+    def join(*parts: dict) -> dict:
+        lines: dict[str, set] = {}
+        for part in parts:
+            for name, numbers in part.get("lines", {}).items():
+                lines.setdefault(name, set()).update(numbers)
+        return {"lines": lines, "unknown": next((part["unknown"] for part in parts if part.get("unknown")), None),
+                **{key: set().union(*(part.get(key, ()) for part in parts))
+                   for key in ("reads", "deployed", "dirs", "whole", "folders")}}
+
+
+class Result(unittest.TestResult):
+    """Отправляет ведущему процессу начало, время, исход и связи каждого теста."""
+
+    def __init__(self, conn, watch, links: Links | None = None) -> None:
         super().__init__()
-        self.conn, self.watch = conn, watch
+        self.conn, self.watch, self.links = conn, watch, links
+        self.kind, self.of_module, self.of_class = None, {}, {}
         self.mark = time.perf_counter()
 
     def startTest(self, test) -> None:
         super().startTest(test)
         self.watch()
+        if self.links:
+            before, kind = self.links.take(), type(test)
+            if self.kind is None or self.kind.__module__ != kind.__module__:
+                self.of_module, self.of_class = before, {}
+            elif self.kind is not kind:
+                self.of_class = before
+            self.kind = kind
         self.conn.send(("start", test.id()))
 
     def stopTest(self, test) -> None:
         super().stopTest(test)
         # От конца прошлого теста: подготовка класса тоже входит в цену
         now = time.perf_counter()
+        if self.links:
+            found = Links.join(self.of_module, self.of_class, self.links.take())
+            self.conn.send(("links", test.id(), run_select.pack(found)))
         self.conn.send(("time", test.id(), now - self.mark))
-        self.mark = now
+        self.mark = time.perf_counter()
 
     def addError(self, test, err) -> None:
         super().addError(test, err)
@@ -137,7 +178,7 @@ def describe(test) -> dict:
     }
 
 
-def worker(conn, top: str, log: str, hang: float) -> None:
+def worker(conn, top: str, log: str, hang: float, links_folder: str | None) -> None:
     """Выполнять части набора, пока ведущий их присылает."""
     if os.name != "nt":
         os.setsid()
@@ -153,6 +194,7 @@ def worker(conn, top: str, log: str, hang: float) -> None:
         faulthandler.dump_traceback_later(hang, file=out)
 
     loader = unittest.TestLoader()
+    links = Links(str(Path(top).parent), links_folder) if links_folder else None
     while (names := conn.recv()) is not None:
         watch()
         if names == "collect":
@@ -160,7 +202,10 @@ def worker(conn, top: str, log: str, hang: float) -> None:
             conn.send(("tests", [describe(test) for test in found]))
         else:
             suite = loader.loadTestsFromNames(names)
-            suite.run(Result(conn, watch))
+            suite.run(Result(conn, watch, links))
+            if links:
+                conn.send(("loaded", {name: hex(run_trace.mask(numbers)) for name, numbers in links.tracer.loaded.items()},
+                           {name: sorted(reads) for name, reads in links.tracer.loads.items()}))
             conn.send(("done",))
         faulthandler.cancel_dump_traceback_later()
     conn.close()
@@ -172,13 +217,14 @@ def worker(conn, top: str, log: str, hang: float) -> None:
 class Worker:
     """Дочерний процесс прогона вместе со всем, что запустили его тесты."""
 
-    def __init__(self, args, scratch: str) -> None:
+    def __init__(self, args, scratch: str, links: bool = False) -> None:
         self.hang = args.hang
         handle, self.log = tempfile.mkstemp(suffix=".log", dir=scratch)
         os.close(handle)
+        folder = tempfile.mkdtemp(prefix="links-", dir=scratch) if links else None
         self.conn, child = multiprocessing.Pipe()
         self.process = multiprocessing.get_context("spawn").Process(
-            target=worker, args=(child, str(args.top), self.log, args.hang))
+            target=worker, args=(child, str(args.top), self.log, args.hang, folder))
         self.process.start()
         child.close()
 
@@ -225,12 +271,19 @@ class Run:
         self.failures: list[tuple[str, str]] = []
         self.skips: dict[str, str] = {}
         self.workers: set[Worker] = set()
+        self.tracing = False
+        self.links: dict[str, dict] = {}   # тест: что он выполнил и прочитал
+        self.loaded: dict[str, int] = {}   # строки, выполненные при импорте модулей
+        self.loads: dict[str, set] = {}    # модуль: файлы, прочитанные при импорте
+        self.turn = Event()                # фоновому прогону можно брать следующий тест
+        self.turn.set()
+        self.paused = 0.0
         self.stopped = False
         self.total = 0
         self.started = self.printed = time.monotonic()
 
     def spawn(self) -> Worker:
-        found = Worker(self.args, self.scratch)
+        found = Worker(self.args, self.scratch, self.tracing)
         with self.lock:
             self.workers.add(found)
         return found
@@ -263,6 +316,7 @@ class Run:
     def serve(self, queue: deque, times: dict[str, float]) -> None:
         current = None
         while not self.stopped:
+            self.turn.wait()
             try:
                 names = queue.popleft()
             except IndexError:
@@ -307,6 +361,35 @@ class Run:
                 self.fail(*data)
             elif kind == "skip":
                 self.skips[data[0]] = data[1]
+            elif kind == "links":
+                self.links[data[0]] = data[1]
+            elif kind == "loaded":
+                with self.lock:
+                    for name, bits in data[0].items():
+                        self.loaded[name] = self.loaded.get(name, 0) | int(bits, 16)
+                    for name, reads in data[1].items():
+                        self.loads.setdefault(name, set()).update(reads)
+
+    def give_way(self, shared: Path) -> None:
+        """Уступать обычным прогонам: пока они идут, новые тесты не начинать."""
+        while not self.stopped:
+            if tests_running(shared):
+                if self.turn.is_set():
+                    print("Пауза: идёт обычный прогон тестов.", flush=True)
+                self.turn.clear()
+                self.paused += 0.5
+            elif not self.turn.is_set():
+                print("Продолжаю.", flush=True)
+                self.turn.set()
+            time.sleep(0.5)
+
+    def executed(self) -> dict[str, int]:
+        """Все строки, выполненные за прогон."""
+        found = dict(self.loaded)
+        for links in self.links.values():
+            for name, bits in links["lines"].items():
+                found[name] = found.get(name, 0) | int(bits, 16)
+        return found
 
     def progress(self) -> None:
         now = time.monotonic()
@@ -318,17 +401,18 @@ class Run:
 
     def stop(self) -> None:
         self.stopped = True
+        self.turn.set()
         for current in list(self.workers):
             current.kill()
 
 
-def split(tests: list[dict], jobs: int) -> list[list[str]]:
+def split(tests: list[dict], jobs: int, limit: int = PART) -> list[list[str]]:
     """Части набора: большие классы вперёд, чтобы в конце не ждать одного."""
     groups: dict[str, list[dict]] = {}
     for test in tests:
         groups.setdefault(test["group"], []).append(test)
     parts = []
-    portion = min(PART, len(tests) // jobs + 1)
+    portion = min(limit, len(tests) // jobs + 1)
     # Помеченные как долгие идут первыми и по одному
     for test in tests:
         if test["slow"] and not test["whole"]:
@@ -338,36 +422,6 @@ def split(tests: list[dict], jobs: int) -> list[list[str]]:
         size = len(names) if group[0]["whole"] else portion
         parts += [names[at:at + size] for at in range(0, len(names), size or 1)]
     return parts
-
-
-def dispatch_reason(repo: Path) -> str | None:
-    """Почему нужны тесты диспетчера; None — правки его не касаются.
-
-    В рабочей копии задачи смотрим всё, что сделано от интеграционной ветки, в
-    ней самой — незакоммиченное. Не удалось узнать правки — тесты нужны.
-    """
-    def git(*args: str) -> str:
-        return subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=repo, check=True, stdin=subprocess.DEVNULL,
-                              capture_output=True, encoding="utf-8", errors="replace").stdout
-
-    try:
-        settings = repo / "tasks/.taskboard.json"
-        stored = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
-        base = git("merge-base", "HEAD", stored.get("integration_branch") or "dev").strip()
-        changed = git("diff", "--name-only", "--no-renames", base).splitlines()
-        added = git("ls-files", "--others", "--exclude-standard").splitlines()
-        for name in changed + added:
-            if DISPATCH_FILES.fullmatch(name):
-                return f"изменён {name}"
-        for name in filter(SHARED_FILES.fullmatch, changed):
-            if DISPATCH_WORDS.search(git("diff", "--no-renames", "--no-ext-diff", base, "--", name).split("\n@@", 1)[-1]):
-                return f"изменения в {name} касаются диспетчера"
-        for name in filter(SHARED_FILES.fullmatch, added):
-            if DISPATCH_WORDS.search((repo / name).read_text(encoding="utf-8", errors="replace")):
-                return f"новый файл {name} касается диспетчера"
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return "не удалось узнать изменённые файлы"
-    return None
 
 
 def run(args, scratch: str) -> int:
@@ -382,39 +436,59 @@ def run(args, scratch: str) -> int:
 
 
 def perform(args, state: Run) -> int:
-    found = state.collect()
-    everything = found
-    if args.names:
-        found = [test for test in found if any(name in test["id"] for name in args.names)]
-    skipped = 0
-    if not args.names:
-        reason = "ключ --all" if args.all else dispatch_reason(args.top.resolve().parent)
-        if reason is None:
-            kept = [test for test in found if test["group"].rpartition(".")[0] not in DISPATCH_TESTS]
-            skipped, found = len(found) - len(kept), kept
-        else:
-            print(f"Полный набор: {reason}.", flush=True)
-        args.budget = args.budget or (BUDGET if reason is None else FULL_BUDGET)
-    if not found:
-        print("Тесты не найдены.")
-        return 1
-    tests = {test["id"]: test for test in found}
-    checked = found if args.names else everything
-    twice = [name for name, count in Counter(test["id"] for test in checked).items() if count > 1]
+    root = args.top.resolve().parent
+    shared = args.shared or shared_folder(root)
+    if args.background:
+        if shared is None:
+            raise SystemExit("Фоновому прогону нужна папка --shared")
+        Thread(target=state.give_way, args=(shared,), daemon=True).start()
+        return check(args, state, root, shared)
+    with Presence(shared):
+        return check(args, state, root, shared)
+
+
+def check(args, state: Run, root: Path, shared: Path | None) -> int:
+    everything = state.collect()
+    given = args.jobs
+    args.jobs = given or min(JOBS, os.cpu_count() or 1)
+    twice = [name for name, count in Counter(test["id"] for test in everything).items() if count > 1
+             and (not args.names or any(part in name for part in args.names))]
     if twice:
         print("\nПРОГОН ПРОВАЛЕН: тесты не запускались. Обычно модуль импортирует чужой класс тестов по имени, "
               "импортируйте модуль целиком.")
         print("\n".join(causes("СОБРАНЫ ДВАЖДЫ", twice)), flush=True)
         return 1
+    found, selection, commit = everything, None, None
+    if args.names:
+        found = [test for test in found if any(name in test["id"] for name in args.names)]
+    else:
+        try:
+            if args.all or args.background:
+                raise run_select.Unknown("ключ --all" if args.all else "фоновая проверка")
+            selection = run_select.Selection(root, shared, [test["id"] for test in found if test["broken"] is None],
+                                             extra=args.extra)
+            found = [test for test in found if test["id"] in selection.why or test["broken"] is not None]
+            announce(selection, len(everything))
+        except run_select.Unknown as reason:
+            print(f"Полный набор: {reason}.", flush=True)
+            args.jobs = given or min(FULL_JOBS, os.cpu_count() or 1)
+            commit = clean_commit(root, args.background) if shared else None
+        args.budget = args.budget or (BUDGET if selection else FULL_BUDGET)
+        state.tracing = hasattr(sys, "monitoring") and bool(selection or commit)
+    if not everything or args.names and not found:
+        print("Тесты не найдены.")
+        return 1
+    tests = {test["id"]: test for test in found}
     for test in tests.values():
         if test["broken"] is not None:
             state.fail(test["id"], test["broken"])
     ready = [test for test in tests.values() if test["broken"] is None]
     state.total = len(ready)
     print(f"Тестов: {len(ready)}, процессов: {args.jobs}", flush=True)
-    state.execute(split(ready, args.jobs), args.jobs, state.times)
-    elapsed = time.monotonic() - state.started
+    state.execute(split(ready, args.jobs, 1 if args.background else PART), args.jobs, state.times)
+    elapsed = time.monotonic() - state.started - state.paused
 
+    unstable = repeat_failed(state, tests) if args.background else []
     over = [name for name, seconds in state.times.items() if seconds > args.slow and not tests[name]["slow"]]
     if over:
         print(f"Перемеряю в одиночку: {len(over)}", flush=True)
@@ -429,11 +503,80 @@ def perform(args, state: Run) -> int:
                 break  # исход уже ясен, остальные покажет следующий прогон
         over = confirmed
     late = not args.names and elapsed > args.budget
-    if skipped:
-        print(f"Не запускались тесты диспетчера: {skipped}. Изменённые файлы его не касаются. "
-              "Полный набор: py tools/run_tests.py --all", flush=True)
+    if commit and state.links:
+        # Пропущенный тест ничего не выполнил: в карте он выглядел бы несвязанным ни с чем
+        broken = {name for name, _ in state.failures} | set(unstable) | set(state.skips)
+        run_select.save_map(shared / run_select.MAP, commit, state.links, state.times,
+                            {name: sorted(reads) for name, reads in state.loads.items()}, broken)
+    if selection:
+        missed(selection, state)
+    if unstable:
+        print("\n" + "\n".join(causes("НЕСТАБИЛЬНЫЕ, упали и прошли при повторе", unstable)))
+    if args.result:
+        args.result.write_text(json.dumps({
+            "tests": len(state.times), "elapsed": round(elapsed), "late": late, "unstable": unstable, "over": over,
+            "failed": {name: gist(text) for name, text in reversed(state.failures)}}, ensure_ascii=False), encoding="utf-8")
+    if late and args.background:
+        print(f"\nПредупреждение: полный набор занял {elapsed:.0f} с, ориентир {args.budget:g} с.")
+        late = False
     report(args, state, tests, over, late, elapsed)
     return int(bool(state.failures or over or late))
+
+
+def clean_commit(root: Path, background: bool) -> str | None:
+    """Коммит, к которому привязать карту. С незакоммиченными правками и в чужой ветке её не пишем."""
+    try:
+        if run_select.git(root, "status", "--porcelain").strip():
+            return None
+        commit = run_select.git(root, "rev-parse", "HEAD").strip()
+        return commit if background or run_select.Change(root).base == commit else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def repeat_failed(state: Run, tests: dict) -> list[str]:
+    """Повторить упавшее в одиночку: фоновый прогон идёт с низким приоритетом и может не успеть за сроком."""
+    failed = list(dict.fromkeys(name for name, _ in state.failures if tests[name]["broken"] is None))
+    if len(failed) > REPEAT:
+        return []
+    passed = []
+    for name in failed:
+        before, state.failures = state.failures, []
+        state.execute([[name]], 1, {})
+        if state.failures:
+            state.failures = before
+        else:
+            state.failures = [item for item in before if item[0] != name]
+            passed.append(name)
+    return passed
+
+
+def announce(selection: run_select.Selection, total: int) -> None:
+    """Что запускается, что пропущено и почему."""
+    chosen = Counter(selection.why.values())
+    if not selection.change.files:
+        print("Правок относительно интеграционной ветки нет.")
+    for reason, count in chosen.most_common():
+        print(f"  {count:4}  {reason}")
+    rest = total - len(selection.why)
+    if rest:
+        print(f"Не запускаются: {rest}. Они не проходят через изменённые строки, или эти строки уже проверяют "
+              f"другие тесты, не меньше {selection.several} на строку.\n"
+              "Весь набор пройдёт в фоне после сдачи. Запустить его сейчас: py tools/run_tests.py --all")
+    if selection.loose:
+        print(f"Ни один тест не связан с файлами: {', '.join(selection.loose[:10])}"
+              + (f" и ещё {len(selection.loose) - 10}" if len(selection.loose) > 10 else ""))
+    sys.stdout.flush()
+
+
+def missed(selection: run_select.Selection, state: Run) -> None:
+    found = selection.unchecked(state.executed())
+    if found:
+        print("\nЭти изменённые строки не выполнил ни один запущенный тест:")
+        for name, lines in found[:15]:
+            print(f"  {name}: {run_select.ranges(lines)}")
+        if len(found) > 15:
+            print(f"  и ещё файлов: {len(found) - 15}")
 
 
 def causes(title: str, names: list[str], shown: int = 10) -> list[str]:
@@ -511,11 +654,15 @@ def main() -> int:
         stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Прогон автотестов частями, со сторожем времени")
     parser.add_argument("names", nargs="*", help="часть имени теста, модуля или класса; без неё идёт весь набор")
-    parser.add_argument("--all", action="store_true", help="полный набор вместе с тестами диспетчера")
-    parser.add_argument("--jobs", type=int, default=min(JOBS, os.cpu_count() or 1), help="число процессов")
+    parser.add_argument("--all", action="store_true", help="полный набор")
+    parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--extra", type=float, default=run_select.EXTRA, help=argparse.SUPPRESS)
+    parser.add_argument("--shared", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--result", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--jobs", type=int, help=f"число процессов (обычно {JOBS}, полный набор {FULL_JOBS})")
     parser.add_argument("--slow", type=float, default=SLOW, help="порог на один тест, секунды")
     parser.add_argument("--hang", type=float, default=HANG, help="срок обрыва зависшего теста, секунды")
-    parser.add_argument("--budget", type=float, help=f"бюджет прогона, секунды (обычно {BUDGET:g}, полный набор {FULL_BUDGET:g})")
+    parser.add_argument("--budget", type=float, help=f"бюджет прогона, секунды (по правке {BUDGET:g}, полный набор {FULL_BUDGET:g})")
     parser.add_argument("--slowest", type=int, default=0, help="показать столько самых долгих тестов")
     parser.add_argument("--timings", type=Path, help="записать время каждого теста в JSON")
     parser.add_argument("--top", type=Path, default=ROOT / "taskboard", help="папка с пакетом tests")

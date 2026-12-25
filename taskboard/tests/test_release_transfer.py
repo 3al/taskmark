@@ -217,7 +217,19 @@ class CheckTest(_Repo):
 
         self.assertTrue(any(orphan in w for w in result["warnings"]), result)
         self.assertFalse(any(orphan in b for b in result["blockers"]))
-        self.assertEqual(len(result["warnings"]), 1, "коммит задачи принят за чужой")
+        self.assertEqual(sum("не записан" in w for w in result["warnings"]), 1, "коммит задачи принят за чужой")
+
+    def test_missing_full_run_is_a_warning(self):
+        def missing():
+            return [w for w in self.tool.check(root=self.root)["warnings"] if "полный прогон обязателен" in w]
+
+        self.assertIn("Полного прогона на текущем коде", "".join(missing()))
+        folder = self.root / ".git/taskmark-tests"
+        (folder / "state.json").write_text(json.dumps(
+            {"passed": self.git("rev-parse", "dev"), "at": "2026-12-25 20:00"}), encoding="utf-8")
+        self.assertEqual(missing(), [])
+        self.commit("TASK-001", {"a.txt": "A\n"})
+        self.assertEqual(len(missing()), 1, "после новой сдачи нужен новый прогон")
 
 
 class SchemeOffTest(_Repo):
