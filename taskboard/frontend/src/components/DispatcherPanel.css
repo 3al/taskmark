@@ -619,6 +619,9 @@
 .dispatcher-stage--interrupted { color: var(--red); }
 .dispatcher-stage--interrupted .dispatcher-stage-dot { border-color: var(--red-line); background: var(--red-fill); }
 .dispatcher-stage-qualifier { grid-column: 1 / -1; color: inherit; font-size: 11px; }
+.dispatcher-stage-answer { padding: 1px 6px; border-radius: 4px; color: inherit; }
+.dispatcher-stage > .dispatcher-stage-answer { position: relative; z-index: 1; display: block; margin: -2px auto 0; }
+.dispatcher-hub .dispatcher-stage-answer { color: inherit; font-size: inherit; }
 .dispatcher-panel time { color: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 .dispatcher-people ul {
@@ -828,6 +831,7 @@
     padding: 0;
   }
   .dispatcher-stage-qualifier { grid-column: 2 / -1; margin: -4px 0 1px; }
+  .dispatcher-stage > .dispatcher-stage-answer { margin: -4px 0 1px 31px; }
   .dispatcher-stage-button:has(.dispatcher-stack) { grid-template-columns: 50px auto 1fr; }
 }
 

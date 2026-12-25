@@ -89,14 +89,18 @@ function Badge({ tone = 'neutral', children }) {
   return <span className={`dispatcher-badge dispatcher-badge--${tone}`}>{children}</span>
 }
 
+function AnswerButton({ className, onAnswer, children }) {
+  return (
+    <button type="button" className={`${className} dispatcher-badge-action`}
+            title="Открыть диалог и ответить" onClick={onAnswer}>{children}</button>
+  )
+}
+
 // С onAnswer плашка открытого вопроса становится кнопкой перехода к ответу
 function StateBadge({ state, revision = false, onAnswer }) {
   const [label, tone] = STATES[state] || STATES.unknown
-  if (state === 'question' && onAnswer) {
-    return (
-      <button type="button" className={`dispatcher-badge dispatcher-badge--${tone} dispatcher-badge-action`}
-              title="Открыть диалог и ответить" onClick={onAnswer}>{label}</button>
-    )
+  if (['question', 'waiting'].includes(state) && onAnswer) {
+    return <AnswerButton className={`dispatcher-badge dispatcher-badge--${tone}`} onAnswer={onAnswer}>{label}</AnswerButton>
   }
   return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
 }
@@ -507,7 +511,7 @@ function LeadGroup({ group, project, transfer, onTransfer, children }) {
   )
 }
 
-function StageRing({ stages, selected, anchor, onClose, onSelect }) {
+function StageRing({ stages, selected, anchor, onClose, onSelect, onAnswer }) {
   const dialog = useRef(null)
   const [index, setIndex] = useState(Math.max(0, stages.findIndex(step => step.id === selected)))
   const active = stages[Math.min(index, stages.length - 1)]
@@ -554,7 +558,9 @@ function StageRing({ stages, selected, anchor, onClose, onSelect }) {
         <div className="dispatcher-hub" data-status={active.status} aria-live="polite">
           <small>Этап {index + 1} из {stages.length}</small>
           <strong>{active.label}</strong>
-          <span>{active.qualifier || STAGE_STATES[active.status]}{active.occurred_at && <> · <Timestamp value={active.occurred_at} /></>}</span>
+          <span>{active.answer
+            ? <AnswerButton className="dispatcher-stage-answer" onAnswer={() => { onClose(); onAnswer() }}>{active.qualifier}</AnswerButton>
+            : active.qualifier || STAGE_STATES[active.status]}{active.occurred_at && <> · <Timestamp value={active.occurred_at} /></>}</span>
           <button type="button" onClick={onClose}>Закрыть</button>
         </div>
         {stages.map((step, i) => {
@@ -593,17 +599,18 @@ function StageCaption({ step }) {
     <strong>{step.label}</strong>
     {!step.qualifier && <span className="sr-only">{STAGE_STATES[step.status]}</span>}
     <Timestamp value={step.occurred_at} />
-    {step.qualifier && <span className="dispatcher-stage-qualifier">{step.qualifier}</span>}
+    {step.qualifier && !step.answer && <span className="dispatcher-stage-qualifier">{step.qualifier}</span>}
   </>
 }
 
-function Progress({ stages, selected, onSelect, state }) {
+function Progress({ stages, selected, onSelect, onAnswer, state }) {
   const steps = stages.map(step => {
     const current = step.status === 'working' || step.status === 'pending'
+    const answer = !step.qualifier && current && state === 'question'
     const qualifier = step.qualifier || (step.status === 'interrupted' ? STAGE_STATES.interrupted
-      : current && state === 'question' ? 'Ждёт ответа'
+      : answer ? STATES.waiting[0]
         : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? STATES[state][0] : null)
-    return { ...step, qualifier }
+    return { ...step, qualifier, answer }
   })
   const [expanded, setExpanded] = useState(false)
   const anchor = useRef(null)
@@ -638,19 +645,24 @@ function Progress({ stages, selected, onSelect, state }) {
                 </span>
                 <StageCaption step={step} />
               </button>
+              {step.answer && (
+                <AnswerButton className="dispatcher-stage-qualifier dispatcher-stage-answer" onAnswer={onAnswer}>
+                  {step.qualifier}
+                </AnswerButton>
+              )}
             </li>
           )
         })}
       </ol>
       {expanded && hidden.length > 0 && (
         <StageRing stages={steps} selected={selected || steps[currentIndex].id} anchor={anchor}
-                   onSelect={onSelect} onClose={() => setExpanded(false)} />
+                   onSelect={onSelect} onAnswer={onAnswer} onClose={() => setExpanded(false)} />
       )}
     </section>
   )
 }
 
-function Participants({ people, displayState }) {
+function Participants({ people, displayState, onAnswer }) {
   return (
     <section className="dispatcher-block dispatcher-people" aria-label="Участники">
       <h4>Участники</h4>
@@ -673,7 +685,7 @@ function Participants({ people, displayState }) {
                 <strong>{role}</strong>{model && <span>{model}</span>}
               </div>
               {person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
-                : <><StateBadge state={state} />{person.detail && <p>{person.detail}</p>}</>}
+                : <><StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />{person.detail && <p>{person.detail}</p>}</>}
             </li>
           )
         })}
@@ -808,6 +820,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
     || integrationText(run.integration)
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
+  const answer = () => onAnswer({ project, run })
   function chooseStage(id) {
     setSelectedStage(id)
     setView('history')
@@ -828,7 +841,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
       </header>
       {(attention || state === 'ready') && (
         <div className="dispatcher-task-attention">
-          <StateBadge state={badgeState(run)} onAnswer={() => onAnswer({ project, run })} />
+          <StateBadge state={badgeState(run)} onAnswer={answer} />
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (
@@ -842,8 +855,8 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           <TurnActivity activity={run.activity} />
         </div>
       )}
-      <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} state={state} />
-      <Participants people={run.participants} displayState={state} />
+      <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} onAnswer={answer} state={state} />
+      <Participants people={run.participants} displayState={state} onAnswer={answer} />
       <div className="dispatcher-block dispatcher-inspector">
         <fieldset>
           <legend className="sr-only">Детали поручения</legend>
