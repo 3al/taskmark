@@ -1163,8 +1163,26 @@ def _read_settings(project_root: Path, harness: str = "claude") -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def hooks_unreadable(path: Path) -> bool:
+    """Файл настроек, в который запись не добавить: JSON сломан или блок хуков другого вида."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return True
+    hooks = data.get("hooks") or {} if isinstance(data, dict) else None
+    return not isinstance(hooks, dict) or not all(isinstance(item, list) for item in hooks.values() if item)
+
+
+def _own_handler(handler, script: str) -> bool:
+    """Зовёт ли команда наш обработчик. Файл с похожим именем — чужой."""
+    command = handler.get("command") if isinstance(handler, dict) else None
+    return isinstance(command, str) and bool(
+        re.search(rf"""(?:^|[\\/\s"']){re.escape(script)}(?=$|[\s"'])""", command))
+
+
 def _is_ours(entry, script: str) -> bool:
-    return isinstance(entry, dict) and script in json.dumps(entry, ensure_ascii=False)
+    handlers = entry.get("hooks") if isinstance(entry, dict) else None
+    return isinstance(handlers, list) and any(_own_handler(item, script) for item in handlers)
 
 
 def _is_dead(entry, expected: dict) -> bool:
@@ -1233,10 +1251,20 @@ def _register_one(project_root: Path, harness: str) -> bool:
     data = _read_settings(project_root, harness)
     if data is None and path.is_file():
         return False  # чужой файл сломан — молча не трогаем
-    if data is None:
-        data = {}
+    content = with_hooks(data or {}, harness)
+    if content is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return True
 
-    hooks = dict(data.get("hooks") or {})
+
+def with_hooks(data: dict, harness: str) -> str | None:
+    """Содержимое файла настроек с нашими записями. None — менять нечего или блок хуков не разобрать."""
+    hooks = data.get("hooks") or {}
+    if not isinstance(hooks, dict) or not all(isinstance(item, list) for item in hooks.values() if item):
+        return None
+    hooks = dict(hooks)
     changed = False
     for spec in HOOK_REGISTRATIONS[harness]:
         event = spec["event"]
@@ -1250,22 +1278,26 @@ def _register_one(project_root: Path, harness: str) -> bool:
         if mine:
             keep = mine[0]
             if entries[keep] != entry or len(mine) != 1:
-                entries[keep] = entry
-                entries = [item for i, item in enumerate(entries)
-                           if i == keep or i not in mine]
+                merged = []
+                for i, item in enumerate(entries):
+                    if i == keep:
+                        merged.append(entry)
+                    if i not in mine:
+                        merged.append(item)
+                        continue
+                    # Владелец мог дописать свою команду прямо в нашу запись.
+                    foreign = [handler for handler in item.get("hooks") or []
+                               if not _own_handler(handler, spec["script"])]
+                    if foreign:
+                        merged.append({**item, "hooks": foreign})
+                entries = merged
                 changed = True
         else:
             entries.append(entry)
             changed = True
         hooks[event] = entries
 
-    if not changed:
-        return False
-    data["hooks"] = hooks
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8")
-    return True
+    return json.dumps({**data, "hooks": hooks}, ensure_ascii=False, indent=2) + "\n" if changed else None
 
 
 def unregister_hook(project_root: Path, harness: str = "claude") -> bool:

@@ -858,13 +858,26 @@ class Store:
             return True
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         for run in db.execute(f"""
-            SELECT task_id, next_probe, limit_scope, session_id FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
+            SELECT id, task_id, next_probe, limit_scope, session_id FROM dispatch_runs WHERE tasks_dir = ? AND state = '{SUSPENDED}'
         """, (str(tasks_dir),)).fetchall():
             task = parse_task(tasks_dir, run["task_id"])
-            if (not (run["next_probe"] and run["limit_scope"]) and _may_continue(task, pipeline)
+            if (not (run["next_probe"] and run["limit_scope"]) and Store._may_resume(db, run, task, pipeline)
                     and (run["session_id"] or not _start_hold(tasks_dir, task, pipeline, "Работа"))):
                 return True
         return False
+
+    @staticmethod
+    def _may_resume(db, run, task: dict | None, pipeline: Pipeline) -> bool:
+        """Возврат, который не успел открыть сессию, начинают и с этапа проверки."""
+        return _may_continue(task, pipeline) or bool(
+            task and not run["session_id"] and task["meta"].get("status") == _review_status(pipeline)
+            and not stall_of(task["meta"])["paused"]
+            and db.execute("SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'returned'",
+                           (run["id"],)).fetchone())
+
+    def may_resume(self, run: dict, task: dict | None, pipeline: Pipeline) -> bool:
+        with self.connection() as db:
+            return self._may_resume(db, run, task, pipeline)
 
     def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool, bool]]:
         if not self.path.is_file():
@@ -2103,7 +2116,12 @@ class Store:
                 raise DispatchError("Поручение изменилось. Сверьте его состояние.")
             # Папку создаст запуск: до него ветка проекта может уйти вперёд.
             work = self._workspace(db, tasks_dir, task_id) or self._reserve_workspace(db, tasks_dir, task_id)
-            run = self._enqueue(db, tasks_dir, task_id, source, "Доработай задачу по замечаниям.", "", "", work,
+            # Прежний запуск мог не открыть сессию. Договорённости и границы работы из него ещё в силе.
+            latest = self._latest(db, tasks_dir, task_id)
+            unopened = latest and latest["state"] == "failed" and not latest["session_id"]
+            context, constraints = (latest["context"], latest["constraints"]) if unopened else ("", "")
+            run = self._enqueue(db, tasks_dir, task_id, source, "Доработай задачу по замечаниям.", context,
+                                constraints, work,
                                 lead_harness=lead_harness, harness=harness)
             action_id = self._add_return(db, run["id"], request_id, text, stage, "closed")
             move()  # Отказ доски отменяет и поручение.
@@ -3591,7 +3609,7 @@ class Worker:
         elif run["state"] == SUSPENDED and not run["session_id"] and (
                 hold := _start_hold(tasks_dir, task, pipeline, "Работа") or self._former_busy(run)):
             changed = self.store.suspend(run, hold)
-        elif run["state"] == SUSPENDED and _may_continue(task, pipeline):
+        elif run["state"] == SUSPENDED and self.store.may_resume(run, task, pipeline):
             changed = self.store.unsuspend(run)
         if changed and self.on_change is not None:
             self.on_change()
@@ -3686,7 +3704,7 @@ class Worker:
                 return f"Проект должен быть зарегистрирован и доверен в {agent_name(run)}."
             work = self.store.workspace(tasks, run["task_id"])
             cwd = Path(run["cwd"])
-            if work and dispatch_git.verify(work) != cwd:
+            if work and dispatch_git.verify(work, refresh=True) != cwd:
                 return "Рабочая папка поручения изменилась. Сверьте запуск."
             updatable = bool(started and work and (work["phase"] in UPDATABLE_WORKSPACES
                                                    or returning and work["phase"] == "delivered"))

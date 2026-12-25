@@ -590,6 +590,9 @@ class ClaudeDispatchTest(unittest.TestCase):
         run = dispatch.store.find(self.tasks, "TASK-041")
         self.assertEqual((run["state"], run["id"], self.state()), ("running", current["run_id"], None))
         (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        # Подставной чат записывает ход не сразу. Остановленный раньше, он истории не оставит.
+        while not (self.fake / f"{run['session_id']}.json").exists() and time.monotonic() < end:
+            time.sleep(.05)
         self.script("queue", "stop", "--queue-id", str(queue["id"]), "--run-id", str(current["run_id"]),
                     "--turn-id", current["turn_id"], "--request-id", "q2")
         while not (run["detail"] or "").startswith("Ход остановлен") and time.monotonic() < end + 15:

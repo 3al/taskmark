@@ -135,6 +135,20 @@ class RegistrationTest(unittest.TestCase):
         self.assertIn(foreign, entries)
         self.assertEqual(OURS_IN_POST_TOOL_USE + 1, len(entries))
 
+    def test_foreign_command_inside_our_entry_survives(self) -> None:
+        """Свою команду дописали прямо в нашу запись, рядом лежит обработчик с похожим именем."""
+        path = self.root / ".claude" / "settings.json"
+        register_hook(self.root, self.cfg)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        own = {"type": "command", "command": "py .claude/hooks/my-work-hint.py"}
+        data["hooks"]["PostToolUse"][0]["hooks"].append(own)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        register_hook(self.root, self.cfg)
+        entries = json.loads(path.read_text(encoding="utf-8"))["hooks"]["PostToolUse"]
+        self.assertIn({"matcher": "Bash", "hooks": [own]}, entries)
+        self.assertEqual(sum("/work-hint.py" in json.dumps(entry) for entry in entries), 1)
+        self.assertEqual(register_hook(self.root, self.cfg), [])
+
     def test_registration_is_idempotent(self) -> None:
         self.deploy()
         register_hook(self.root, self.cfg)

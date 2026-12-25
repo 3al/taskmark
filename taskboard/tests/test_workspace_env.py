@@ -126,6 +126,49 @@ class WorkspaceEnvTest(unittest.TestCase):
         self.assertTrue((other / "helper.py").exists())
         self.assertEqual((self.root / "vault/SYS/rules").read_text(), "rules")
 
+    def outdated(self):
+        """Копия, созданная до появления записи о входящих ведущего."""
+        old = tuple(spec for spec in scaffold.HOOK_REGISTRATIONS["codex"] if spec["script"] != "dispatch-inbox.py")
+        with patch.dict(scaffold.HOOK_REGISTRATIONS, codex=old):
+            dg.provision(self.work)
+        self.assertFalse(scaffold.hook_registered(self.cwd, "codex"))
+        return self.cwd / ".codex/hooks.json"
+
+    def test_outdated_registration_is_completed_and_copy_is_still_cleaned(self):
+        self.outdated()
+        dg.verify(self.work, refresh=True)
+        self.assertTrue(scaffold.hook_registered(self.cwd, "codex"))
+        self.work["review_tree"] = dg.snapshot(self.work)
+        dg.cleanup(self.work)
+        self.assertFalse(self.cwd.exists())
+
+    def test_own_edits_of_registration_survive_update_and_cleanup(self):
+        hooks = self.outdated()
+        data = json.loads(hooks.read_text("utf-8"))
+        hooks.write_text(json.dumps({**data, "own": 1}), encoding="utf-8")
+        dg.verify(self.work, refresh=True)
+        self.assertTrue(scaffold.hook_registered(self.cwd, "codex"))
+        self.work["review_tree"] = dg.snapshot(self.work)
+        with self.assertRaisesRegex(dg.WorkspaceError, "hooks.json"):
+            dg.cleanup(self.work)
+        self.assertEqual(json.loads(hooks.read_text("utf-8"))["own"], 1)
+
+    def test_interrupted_registration_update_is_not_a_foreign_edit(self):
+        self.outdated()
+        write, record = Path.write_text, "taskmark-env.json"
+
+        def stop(path, *args, **kwargs):
+            if path.name == record:
+                raise OSError("питание пропало")
+            return write(path, *args, **kwargs)
+
+        with patch.object(Path, "write_text", stop), self.assertRaises(dg.WorkspaceError):
+            dg.verify(self.work, refresh=True)
+        dg.verify(self.work)
+        self.work["review_tree"] = dg.snapshot(self.work)
+        dg.cleanup(self.work)
+        self.assertFalse(self.cwd.exists())
+
     def test_roundtrip(self):
         dg.provision(self.work)
         dg.provision(self.work)
