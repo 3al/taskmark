@@ -1263,6 +1263,54 @@ test('без поля ответа плашка открывает перепи�
   expect(dialog.getByText('Готово к проверке').closest('button')).toBeNull()
 })
 
+// Текущий этап ждёт ответа, перед ним — заданное число пройденных
+const waitingStages = (done) => [
+  ...Array.from({ length: done }, (_, i) => ({ id: `s${i}`, label: `Этап ${i + 1}`, status: 'done' })),
+  { id: 'now', label: 'Доработка', status: 'working' },
+  { id: 'accepted', label: 'Принято', status: 'future' },
+]
+
+test.each([['короткой', 2], ['свёрнутой', 8]])('«Ждёт ответа» под этапом %s цепочки ведёт к полю ответа, этап — к событиям', async (_, done) => {
+  const { dialog, field } = await openWithQuestion({ stages: waitingStages(done) })
+  const steps = within(dialog.getByRole('region', { name: 'Ход поручения' }))
+  const link = steps.getByRole('button', { name: 'Ждёт ответа' })
+  fireEvent.click(link)
+  expect(document.activeElement).toBe(field())
+  fireEvent.change(field(), { target: { value: 'Черновик' } })
+  link.focus()
+  fireEvent.click(link)
+  expect(document.activeElement).toBe(field())
+  expect(field().value).toBe('Черновик')
+  fireEvent.click(steps.getByRole('button', { name: /Доработка/ }))
+  expect(dialog.getByRole('radio', { name: 'События' }).checked).toBe(true)
+  if (done < 6) return
+
+  fireEvent.click(steps.getByRole('button', { name: /Все этапы/ }))
+  const ring = within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+  fireEvent.click(ring.getByRole('button', { name: 'Ждёт ответа' }))
+  expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
+  expect(document.activeElement).toBe(field())
+})
+
+test('«Ждёт ответа» у исполнителя ведёт к полю ответа, у ведущего и без вопроса это подпись', async () => {
+  const { dialog, field } = await openWithQuestion({ stages: waitingStages(2), participants: [
+    { role: 'lead', session_id: 'lead-1', state: 'waiting' },
+    { role: 'executor', session_id: 'executor-7', state: 'waiting' },
+  ] })
+  const people = within(dialog.getByRole('region', { name: 'Участники' }))
+  expect(people.getAllByText('Ждёт ответа')).toHaveLength(2)
+  const link = people.getByRole('button', { name: 'Ждёт ответа' })
+  expect(link.closest('li').textContent).toContain('Исполнитель')
+  fireEvent.click(link)
+  expect(document.activeElement).toBe(field())
+
+  cleanup()
+  const quiet = await openWithQuestion({ display_state: 'running', question: null, stages: waitingStages(2) })
+  const card = within(quiet.dialog.getByRole('region', { name: 'Участники' }))
+  expect(card.getByText('Ждёт ответа')).toBeTruthy()
+  expect(quiet.dialog.queryByRole('button', { name: 'Ждёт ответа' })).toBeNull()
+})
+
 test('в пустом диалоге диспетчера можно написать исполнителю во время проверки', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
