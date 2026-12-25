@@ -954,8 +954,11 @@ class Store:
                  constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None,
                  lead_harness: str, harness: str = "", previous_run: int | None = None) -> dict:
         latest = Store._latest(db, tasks_dir, task_id)
-        if not local and latest and latest["state"] == "failed" and latest["previous_run"] and not latest["session_id"]:
-            previous_run = previous_run or latest["id"]  # Замена не запустилась, работа прежнего ещё не принята.
+        # Замена не запустилась, работа прежнего ещё не принята.
+        retried = (not local and not previous_run and latest and latest["state"] == "failed"
+                   and latest["previous_run"] and not latest["session_id"])
+        if retried:
+            previous_run = latest["id"]
         # Исполнитель по умолчанию работает в той же среде, что и ведущий.
         item = db.execute("""
             INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
@@ -965,13 +968,19 @@ class Store:
               "running" if local else "queued", source if local else None,
               "local" if local else "development", queue_id, previous_run))
         Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
-        return dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
+        run = dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
+        if retried:
+            Store._replaced_event(db, latest, run, "launch")
+        return run
 
     @staticmethod
     def _replaced_event(db, run, new, key: str) -> None:
-        Store._fact(db, new["id"], "executor_replaced",
-                    f"Исполнитель сменился: {agent_name(run)} ({run['session_id'] or 'сессия не открывалась'}) → "
-                    f"{agent_name(new)}. Рабочая папка прежняя.", key)
+        former = next((item for item in reversed(Store._predecessors(db, new)) if item["session_id"]), None)
+        if run["session_id"] or run["state"] != "failed" or not former:
+            text = f"Исполнитель сменился: {agent_name(former or run)} → {agent_name(new)}. Рабочая папка прежняя."
+        else:
+            text = f"Повторный запуск: исполнитель {agent_name(new)}. До него работал {agent_name(former)}."
+        Store._fact(db, new["id"], "executor_replaced", text, key)
 
     @staticmethod
     def _predecessors(db, run) -> list[dict]:
