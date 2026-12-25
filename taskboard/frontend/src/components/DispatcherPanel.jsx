@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
@@ -88,8 +88,15 @@ function Badge({ tone = 'neutral', children }) {
   return <span className={`dispatcher-badge dispatcher-badge--${tone}`}>{children}</span>
 }
 
-function StateBadge({ state, revision = false }) {
+// С onAnswer плашка открытого вопроса становится кнопкой перехода к ответу
+function StateBadge({ state, revision = false, onAnswer }) {
   const [label, tone] = STATES[state] || STATES.unknown
+  if (state === 'question' && onAnswer) {
+    return (
+      <button type="button" className={`dispatcher-badge dispatcher-badge--${tone} dispatcher-badge-action`}
+              title="Открыть диалог и ответить" onClick={onAnswer}>{label}</button>
+    )
+  }
   return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
 }
 
@@ -284,7 +291,7 @@ function QueueTasks({ tasks, candidate, onOpen }) {
   )
 }
 
-function Queue({ project, grouped, selected, onSelect, onOpenTask }) {
+function Queue({ project, grouped, selected, onSelect, onAnswer, onOpenTask }) {
   const { queue, runs, name } = project
   const [onlyPass, setOnlyPass] = useState(false)
   const list = useRef(null)
@@ -302,7 +309,8 @@ function Queue({ project, grouped, selected, onSelect, onOpenTask }) {
   const [mode, description] = QUEUE_MODES[queue.mode] || QUEUE_MODES.once
   const open = id => onOpenTask(name, id)
   const assignments = items => items.map(run => (
-    <Assignment key={run.run_id} project={name} run={run} selected={run.run_id === selected} onSelect={onSelect} />
+    <Assignment key={run.run_id} project={name} run={run} selected={run.run_id === selected}
+                onSelect={onSelect} onAnswer={onAnswer} />
   ))
   function showQueue() {
     list.current.open = true
@@ -366,23 +374,28 @@ function RunNumber({ id }) {
   )
 }
 
-function Assignment({ project, run, selected, onSelect, showProject }) {
+// Кнопка выбора лежит поверх строки: плашка вопроса — самостоятельная кнопка, вложить её нельзя
+function Assignment({ project, run, selected, onSelect, onAnswer, showProject }) {
   const revision = inRevision(run)
+  const content = useId()
   return (
-    <button type="button" className="dispatcher-assignment" aria-pressed={selected}
-            onClick={() => onSelect({ project, run })}>
-      <span className="dispatcher-code">
-        {showProject ? `${project} · ` : ''}{run.task_id}
-      </span>
-      <strong>{run.title}</strong>
-      <StateBadge state={badgeState(run)} revision={revision} />
-      {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
-        <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
-      )}
-      {run.activity?.mark && (
-        <span className="dispatcher-assignment-mark">{ACTIVITY_MARKS[run.activity.mark]}</span>
-      )}
-    </button>
+    <div className="dispatcher-assignment" data-selected={selected || undefined}>
+      <button type="button" className="dispatcher-assignment-select" aria-pressed={selected} aria-labelledby={content}
+              onClick={() => onSelect({ project, run })} />
+      <div id={content} className="contents">
+        <span className="dispatcher-code">
+          {showProject ? `${project} · ` : ''}{run.task_id}
+        </span>
+        <strong>{run.title}</strong>
+        <StateBadge state={badgeState(run)} revision={revision} onAnswer={() => onAnswer({ project, run })} />
+        {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
+          <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
+        )}
+        {run.activity?.mark && (
+          <span className="dispatcher-assignment-mark">{ACTIVITY_MARKS[run.activity.mark]}</span>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -453,7 +466,7 @@ function LeadQueue({ project, id }) {
   </span>
 }
 
-function LeadGroup({ group, selected, onSelect, transfer, onTransfer }) {
+function LeadGroup({ group, selected, onSelect, onAnswer, transfer, onTransfer }) {
   const states = [...group.active.values()]
   const working = states.filter(state => state === 'working').length
   const waiting = states.filter(state => state === 'waiting').length
@@ -483,7 +496,7 @@ function LeadGroup({ group, selected, onSelect, transfer, onTransfer }) {
         <div>
           {group.assignments.map(({ project, run }) => (
             <Assignment key={run.run_id} project={project} run={run} selected={run.run_id === selected}
-                        onSelect={onSelect} showProject />
+                        onSelect={onSelect} onAnswer={onAnswer} showProject />
           ))}
         </div>
       </details>
@@ -710,13 +723,25 @@ function History({ run, stage, onShowAll }) {
   )
 }
 
-function Dialogue({ run, project }) {
+function Dialogue({ run, project, answering, onAnswerReady }) {
   const [role, setRole] = useState(run.session_id ? 'executor' : 'lead')
+  const view = useRef(null)
+  useEffect(() => {
+    if (!answering) return
+    if (role !== 'executor') {
+      setRole('executor')
+      return
+    }
+    // Ответ уже отправлен — поля может не быть, тогда фокус получает сам диалог
+    const target = view.current.querySelector('textarea') || view.current
+    target.focus()
+    onAnswerReady()
+  }, [answering, role, onAnswerReady])
   const session = role === 'lead' ? run.source_session_id : run.session_id
   const harness = role === 'lead' ? run.lead_harness : run.harness
   const opening = chatOpening(harness, session, role === 'lead' ? run.lead_open : run.executor_open)
   return (
-    <section className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
+    <section ref={view} tabIndex={-1} className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
       <div className="dispatcher-dialogue-header">
         <label>
           Чат
@@ -768,10 +793,13 @@ function LimitWait({ project, run }) {
   )
 }
 
-function AssignmentDetails({ project, run, onOpenTask }) {
+function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAnswerReady }) {
   const [selectedStage, setSelectedStage] = useState(null)
   const [view, setView] = useState('history')
   const viewGroup = useId()
+  useEffect(() => {
+    if (answering) setView('dialogue')
+  }, [answering])
   const state = run.display_state || run.state
   const attention = run.question || (state !== 'ready' && run.detail) || run.recovery?.text
     || integrationText(run.integration)
@@ -794,7 +822,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
       </header>
       {(attention || state === 'ready') && (
         <div className="dispatcher-task-attention">
-          <StateBadge state={badgeState(run)} />
+          <StateBadge state={badgeState(run)} onAnswer={() => onAnswer({ project, run })} />
           {attention && <p>{attention}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (
@@ -821,7 +849,8 @@ function AssignmentDetails({ project, run, onOpenTask }) {
           ))}
         </fieldset>
         {view === 'history' && <History run={run} stage={stage} onShowAll={() => setSelectedStage('all')} />}
-        {view === 'dialogue' && <Dialogue run={run} project={project} />}
+        {view === 'dialogue' && <Dialogue run={run} project={project} answering={answering}
+                                            onAnswerReady={onAnswerReady} />}
         {view === 'folder' && <section className="dispatcher-inspector-view" aria-label="Рабочая папка">
           {run.cwd ? <code className="dispatcher-code">{run.cwd}</code>
             : <p>Рабочая папка пока неизвестна.</p>}
@@ -866,6 +895,9 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   const [transferred, setTransferred] = useState(false)
   const [grouping, setGrouping] = useState('tasks')
   const [selection, setSelection] = useState(null)
+  // Поручение, для которого просили открыть поле ответа. Снимается, как только фокус поставлен
+  const [answering, setAnswering] = useState(null)
+  const clearAnswering = useCallback(() => setAnswering(null), [])
   const tab = useRef(null)
   const drawer = useRef(null)
   const cleanup = useRef(null)
@@ -929,6 +961,10 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   const folders = data?.workspaces || []
   const service = data?.service
   const inactive = !open || covered
+  function openAnswer(target) {
+    setSelection(target)
+    setAnswering(target.run.run_id)
+  }
   async function openCard(project, taskId) {
     setActionError('')
     try {
@@ -996,19 +1032,21 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                     {transferred && <p role="status">Управление передано</p>}
                     {groups.map(group => (
                       <LeadGroup key={group.key} group={group} selected={selected?.run.run_id} onSelect={setSelection}
-                                 transfer={transfers.get(group.id)} onTransfer={openTransfer} />
+                                 onAnswer={openAnswer} transfer={transfers.get(group.id)} onTransfer={openTransfer} />
                     ))}
                     {projects.map(project => (
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>
                         <TransferHistory project={project} />
                         <Queue project={project} grouped={grouping === 'leads'} selected={selected?.run.run_id}
-                               onSelect={setSelection} onOpenTask={openCard} />
+                               onSelect={setSelection} onAnswer={openAnswer} onOpenTask={openCard} />
                       </section>
                     ))}
                   </div>
                 </aside>
-                {selected ? <AssignmentDetails key={selected.run.run_id} {...selected} onOpenTask={openCard} />
+                {selected ? <AssignmentDetails key={selected.run.run_id} {...selected} onOpenTask={openCard}
+                                                onAnswer={openAnswer} answering={answering === selected.run.run_id}
+                                                onAnswerReady={clearAnswering} />
                   : <p className="dispatcher-empty">Текущих поручений нет.</p>}
               </div>
             )}
