@@ -993,6 +993,72 @@ test('этапы фильтруют историю, диалог отвечае�
   expect(folders.getByText(/^Ждёт /)).toBeTruthy()
 })
 
+// У первого поручения открыт вопрос, второе ждёт проверки
+async function openWithQuestion(extra) {
+  const { dashboard } = mockDispatcher()
+  Object.assign(dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7),
+    { display_state: 'question' }, extra)
+  const dialog = await openDispatcher()
+  const badges = () => dialog.getAllByRole('button', { name: 'Нужен ваш ответ' })
+  const field = () => dialog.getByRole('textbox', { name: 'Сообщение исполнителю' })
+  const thread = () => within(dialog.getByRole('region', { name: 'Диалог' }))
+  return { dialog, badges, field, thread }
+}
+
+test('«Нужен ваш ответ» в списке выбирает поручение и ставит курсор в поле ответа', async () => {
+  const { dialog, badges, field, thread } = await openWithQuestion()
+  const row = dialog.getByRole('button', { name: /Проверить руководство/ })
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  expect(badges()).toHaveLength(1)
+  fireEvent.click(row)
+  expect(row.getAttribute('aria-pressed')).toBe('true')
+  expect(dialog.getByRole('radio', { name: 'События' }).checked).toBe(true)
+
+  fireEvent.click(dialog.getByRole('button', { name: /Другой этап работы/ }))
+  fireEvent.click(badges()[0])
+  expect(row.getAttribute('aria-pressed')).toBe('true')
+  expect(thread().getByText('Подтверждаете правку?')).toBeTruthy()
+  expect(document.activeElement).toBe(field())
+  // Возврат на вкладку обычным путём фокус в поле не уводит
+  fireEvent.click(dialog.getByRole('radio', { name: 'События' }))
+  const tab = dialog.getByRole('radio', { name: 'Диалог' })
+  tab.focus()
+  fireEvent.click(tab)
+  expect(document.activeElement).toBe(tab)
+})
+
+test('«Нужен ваш ответ» в шапке открывает поле с любой вкладки, повторное нажатие сохраняет черновик', async () => {
+  const { dialog, badges, field, thread } = await openWithQuestion()
+  const [listed, header] = badges()
+  fireEvent.click(dialog.getByRole('radio', { name: 'Папка' }))
+  fireEvent.click(header)
+  expect(thread().getByText('Подтверждаете правку?')).toBeTruthy()
+  expect(document.activeElement).toBe(field())
+  fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
+  fireEvent.click(header)
+  expect(document.activeElement).toBe(field())
+
+  fireEvent.change(field(), { target: { value: 'Черновик' } })
+  for (const badge of [header, listed]) {
+    badge.focus()
+    fireEvent.click(badge)
+    expect(document.activeElement).toBe(field())
+    expect(field().value).toBe('Черновик')
+  }
+})
+
+test('без поля ответа плашка открывает переписку, другие состояния остаются подписями', async () => {
+  const { dialog, badges, thread } = await openWithQuestion({ can_reply: false, can_message: false, dialogue: [
+    { kind: 'question', id: 12, text: 'Подтверждаете правку?' },
+    { kind: 'reply', id: 'r12', text: 'Да', state: 'queued', question_version: 12 },
+  ] })
+  fireEvent.click(badges()[1])
+  expect(thread().getByText('Да')).toBeTruthy()
+  expect(dialog.queryByRole('textbox')).toBeNull()
+  expect(document.activeElement).toBe(dialog.getByRole('region', { name: 'Диалог' }))
+  expect(dialog.getByText('Готово к проверке').closest('button')).toBeNull()
+})
+
 test('в пустом диалоге диспетчера можно написать исполнителю во время проверки', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
