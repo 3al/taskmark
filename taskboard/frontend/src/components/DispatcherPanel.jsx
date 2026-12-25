@@ -104,9 +104,16 @@ function StateBadge({ state, revision = false, onAnswer }) {
 const PASS_MODES = { automatic: 'автоматический', confirm: 'с подтверждением' }
 const inRevision = run => run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
 
+const stateOf = run => run.display_state || run.state
+
 // Что держит проход. Обычный ход словом не называем
 function passStatus({ state, detail, candidate, occupant }, runs, taken) {
   const busy = occupant && runs.find(run => run.run_id === occupant.run_id)
+  if (state === 'finished') {
+    return taken.every(run => stateOf(run) === 'ready')
+      ? { warn: true, text: 'Все задачи сданы, ждут вашей проверки' }
+      : { text: 'Проход завершён, новые задачи не начнутся' }
+  }
   if (state === 'paused') {
     const reason = detail?.replace(/^Выдача приостановлена\.\s*/, '')
     return { warn: true, text: 'Приостановлен. ' + (reason
@@ -144,46 +151,61 @@ function PassTasks({ label, className, tasks, onOpen }) {
   )
 }
 
-// Контейнер прохода: взятые задачи внутри, остальные остаются в To Do
-function QueuePass({ queue, runs, taken, onOpen, onShowQueue, children }) {
-  const { id, all_tasks, members, counts, started, max_tasks } = queue.composition
-  const status = passStatus(queue, runs, taken)
+const PASS_STEPS = { ready: 'На проверке', question: 'Ждёт вас', input: 'Ждёт вас' }
+
+// Деления полосы: принятые, сданные, остальные взятые, затем не взятые
+function passSteps(members, taken) {
+  const runs = new Map(taken.map(run => [run.task_id, run]))
+  const steps = members.map(({ id, state, detail }) => {
+    const run = runs.get(id)
+    if (state === 'accepted') return { id, order: 0, tone: 'accepted', label: 'Принята' }
+    if (!run) return { id, order: 3, label: state === 'waiting' ? 'Не взята' : detail }
+    const badge = badgeState(run)
+    const [name, tone] = STATES[badge] || STATES.unknown
+    return { id, order: tone === 'green' ? 1 : 2, tone,
+      label: PASS_STEPS[badge] || (badge === 'running' && inRevision(run) ? 'На доработке' : name) }
+  })
+  return steps.sort((a, b) => a.order - b.order)
+}
+
+// Блок прохода одинаков в обеих группировках: взятые задачи внутри, остальные остаются в To Do
+function QueuePass({ pass, runs, onOpen, onShowQueue, children }) {
+  const { id, all_tasks, members, counts, started, max_tasks } = pass.composition
+  const status = passStatus(pass, runs, pass.taken)
   const launches = `запусков ${started}${max_tasks != null ? ` из ${max_tasks}` : ''}`
   const summary = all_tasks ? `Вся очередь · ${launches}`
     : `Принято ${counts.accepted} из ${members.length}${max_tasks != null ? ` · ${launches}` : ''}`
-  const visible = new Set(taken.map(run => run.task_id))
-  const accepted = members.filter(task => task.state === 'accepted')
-  const outside = members.filter(task => task.state === 'other' && !visible.has(task.id))
+  const visible = new Set(runs.map(run => run.task_id))
   const waiting = members.filter(task => task.state === 'waiting').length
-  const tones = taken.map(run => (STATES[badgeState(run)] || STATES.unknown)[1])
-  const marks = [
-    ...accepted.map(() => 'accepted'),
-    ...tones.filter(tone => tone === 'green'),
-    ...tones.filter(tone => tone !== 'green'),
-  ].slice(0, members.length)
   return (
     <section className="dispatcher-pass" aria-label={`Проход №${id}`}>
       <header>
         <div className="dispatcher-pass-title">
           <strong>Проход №{id}</strong>
-          <span>{PASS_MODES[queue.mode]}</span>
+          <span>{PASS_MODES[pass.mode]}</span>
           <Hint label="О проходе">
-            {queue.request && <span className="dispatcher-pass-request">Исходная просьба: {queue.request}</span>}
-            {QUEUE_MODES[queue.mode][1]}
+            {pass.request && <span className="dispatcher-pass-request">Исходная просьба: {pass.request}</span>}
+            {QUEUE_MODES[pass.mode][1]}
           </Hint>
         </div>
         {!all_tasks && (
-          <div className="dispatcher-pass-bar" aria-hidden="true">
-            {members.map((task, index) => <i key={task.id} data-tone={marks[index]} />)}
+          <div role="group" aria-label="Состояния задач прохода" className="dispatcher-pass-bar">
+            {passSteps(members, pass.taken).map(step => (
+              <Hint key={step.id} compact label={`${step.id}: ${step.label}`} symbol={<i data-tone={step.tone} />}>
+                {step.id} · {step.label}
+              </Hint>
+            ))}
           </div>
         )}
         <p>{summary}</p>
         {status && <p className={status.warn ? 'dispatcher-pass-warning' : undefined}>{status.text}</p>}
       </header>
       {children}
-      <PassTasks label="✓ Принятые" className="dispatcher-pass-accepted" tasks={accepted} onOpen={onOpen} />
-      <PassTasks label="Вне To Do" tasks={outside} onOpen={onOpen} />
-      {(all_tasks || waiting > 0) && (
+      <PassTasks label="✓ Принятые" className="dispatcher-pass-accepted" onOpen={onOpen}
+                 tasks={members.filter(task => task.state === 'accepted')} />
+      <PassTasks label="Вне To Do" onOpen={onOpen}
+                 tasks={members.filter(task => task.state === 'other' && !visible.has(task.id))} />
+      {pass.state !== 'finished' && (all_tasks || waiting > 0) && (
         <button type="button" className="dispatcher-pass-more" onClick={onShowQueue}>
           {all_tasks ? 'Очередь To Do' : `Ещё ${waiting} в To Do`} <span aria-hidden="true">↓</span>
         </button>
@@ -222,47 +244,80 @@ function QueueTasks({ tasks, candidate, onOpen }) {
   )
 }
 
-function Queue({ project, grouped, selected, onSelect, onAnswer, onOpenTask }) {
+// Проходы проекта с их поручениями: сначала идущий, за ним законченные, где ещё не всё принято.
+// Разовый запуск выглядит как отдельное поручение.
+function projectPasses({ queue, finished = [], runs }) {
+  let free = runs
+  return [queue, ...finished].filter(pass => pass.composition && pass.mode !== 'once').map(pass => {
+    const members = new Map(pass.composition.members.map(task => [task.id, task]))
+    const taken = free.filter(run => {
+      const member = members.get(run.task_id)
+      return member && member.state !== 'waiting' && (pass.state !== 'finished' || member.run_id === run.run_id)
+    })
+    free = free.filter(run => !taken.includes(run))
+    return { ...pass, taken }
+  })
+}
+
+const leadOf = run => run.participants.find(person => person.role === 'lead')
+
+function ProjectSection({ project, grouping, transfers, onTransfer, selected, onSelect, onAnswer, onOpenTask }) {
   const { queue, runs, name } = project
   const [onlyPass, setOnlyPass] = useState(false)
   const list = useRef(null)
   const bracket = useRef(null)
-  const { composition } = queue
-  // Разовый запуск выглядит как отдельное поручение
-  const pass = composition && queue.mode !== 'once'
-  const members = new Map(pass ? composition.members.map(task => [task.id, task.state]) : [])
-  const taken = runs.filter(run => members.has(run.task_id) && members.get(run.task_id) !== 'waiting')
-  const separate = runs.filter(run => !taken.includes(run))
-  const limited = pass && !composition.all_tasks
-  const own = limited ? queue.tasks.filter(task => ['waiting', 'open'].includes(members.get(task.id))) : []
-  const rest = queue.tasks.filter(task => !own.includes(task))
+  const passes = projectPasses(project)
+  const active = passes.find(pass => pass.state !== 'finished')
+  const limited = active && !active.composition.all_tasks
+  const unclaimed = new Set(limited ? active.composition.members.filter(task => task.state === 'waiting').map(task => task.id) : [])
+  const own = queue.tasks.filter(task => unclaimed.has(task.id))
+  const rest = queue.tasks.filter(task => !unclaimed.has(task.id))
   const filtered = limited && onlyPass
   const [mode, description] = QUEUE_MODES[queue.mode] || QUEUE_MODES.once
   const open = id => onOpenTask(name, id)
-  const assignments = items => items.map(run => (
-    <Assignment key={run.run_id} project={name} run={run} selected={run.run_id === selected}
-                onSelect={onSelect} onAnswer={onAnswer} />
-  ))
   function showQueue() {
     list.current.open = true
     list.current.querySelector('summary').focus({ preventScroll: true })
     ;(bracket.current || list.current).scrollIntoView({ block: 'start' })
   }
+  const assignments = items => items.map(run => (
+    <Assignment key={run.run_id} project={name} run={run} selected={run.run_id === selected}
+                onSelect={onSelect} onAnswer={onAnswer} />
+  ))
+  // Поручения, чей проход стоит в этом же списке, лежат внутри его блока
+  const content = (shownPasses, shownRuns) => {
+    const inside = new Set(shownPasses.flatMap(pass => pass.taken))
+    const separate = shownRuns.filter(run => !inside.has(run))
+    return <>
+      {shownPasses.map(pass => {
+        const taken = pass.taken.filter(run => shownRuns.includes(run))
+        return (
+          <QueuePass key={pass.composition.id} pass={pass} runs={runs} onOpen={open} onShowQueue={showQueue}>
+            {taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(taken)}</div>}
+          </QueuePass>
+        )
+      })}
+      {separate.length > 0 && <>
+        {shownPasses.length > 0 && <h5>Отдельные поручения</h5>}
+        {assignments(separate)}
+      </>}
+    </>
+  }
   return (
-    <>
-      {pass ? (
-        <QueuePass queue={queue} runs={runs} taken={taken} onOpen={open} onShowQueue={showQueue}>
-          {!grouped && taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(taken)}</div>}
-        </QueuePass>
-      ) : <>
+    <section className="dispatcher-project">
+      <h4>{name}</h4>
+      <TransferHistory project={project} />
+      {!active && (!passes.length || queue.composition) && <>
         <p className="dispatcher-mode">{mode}<Hint label="О режиме запуска">{description}</Hint></p>
         {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
         {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
       </>}
-      {!grouped && separate.length > 0 && <>
-        {pass && <h5>Отдельные поручения</h5>}
-        {assignments(separate)}
-      </>}
+      {grouping === 'leads' ? groupByLead(project, passes).map(group => (
+        <LeadGroup key={group.key} group={group} project={project} transfer={transfers.get(group.id)}
+                   onTransfer={onTransfer}>
+          {content(group.passes, group.runs)}
+        </LeadGroup>
+      )) : content(passes, runs)}
       <details ref={list} className="dispatcher-queue">
         <summary>
           To Do <span>{countText(queue.total || 0, 'задача', 'задачи', 'задач')}</span>
@@ -278,8 +333,8 @@ function Queue({ project, grouped, selected, onSelect, onAnswer, onOpenTask }) {
         )}
         {own.length > 0 && (filtered
           ? <QueueTasks tasks={own} candidate={queue.candidate} onOpen={open} />
-          : <div ref={bracket} role="group" aria-label={`Проход №${composition.id} в To Do`} className="dispatcher-bracket">
-              <b aria-hidden="true">Проход №{composition.id}</b>
+          : <div ref={bracket} role="group" aria-label={`Проход №${active.composition.id} в To Do`} className="dispatcher-bracket">
+              <b aria-hidden="true">Проход №{active.composition.id}</b>
               <QueueTasks tasks={own} candidate={queue.candidate} onOpen={open} />
             </div>)}
         {!filtered && rest.length > 0 && <QueueTasks tasks={rest} candidate={queue.candidate} onOpen={open} />}
@@ -287,7 +342,7 @@ function Queue({ project, grouped, selected, onSelect, onAnswer, onOpenTask }) {
           <p className="mt-2 text-xs text-zinc-400">{filtered ? 'В To Do нет задач прохода' : 'Очередь пуста'}</p>
         )}
       </details>
-    </>
+    </section>
   )
 }
 
@@ -306,7 +361,7 @@ function RunNumber({ id }) {
 }
 
 // Кнопка выбора лежит поверх строки: плашка вопроса — самостоятельная кнопка, вложить её нельзя
-function Assignment({ project, run, selected, onSelect, onAnswer, showProject }) {
+function Assignment({ project, run, selected, onSelect, onAnswer }) {
   const revision = inRevision(run)
   const content = useId()
   return (
@@ -314,9 +369,7 @@ function Assignment({ project, run, selected, onSelect, onAnswer, showProject })
       <button type="button" className="dispatcher-assignment-select" aria-pressed={selected} aria-labelledby={content}
               onClick={() => onSelect({ project, run })} />
       <div id={content} className="contents">
-        <span className="dispatcher-code">
-          {showProject ? `${project} · ` : ''}{run.task_id}
-        </span>
+        <span className="dispatcher-code">{run.task_id}</span>
         <strong>{run.title}</strong>
         <StateBadge state={badgeState(run)} revision={revision} onAnswer={() => onAnswer({ project, run })} />
         {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
@@ -355,49 +408,48 @@ function ChangeLead({ group, onSelect }) {
   </Hint>
 }
 
-function groupByLead(projects) {
+// Ведущие одного проекта. Проход стоит у своего ведущего, даже если поручений в нём нет
+function groupByLead(project, passes) {
   const groups = new Map()
-  function getGroup(project, id) {
-    const key = id ? `chat:${id}` : `project:${project.name}`
-    if (!groups.has(key)) groups.set(key, { key, id, project: project.name, queues: [],
-      assignments: [], executors: new Set(), active: new Map(), review: 0 })
-    return groups.get(key)
+  function getGroup(id) {
+    if (!groups.has(id)) groups.set(id, { key: id || 'project', id, passes: [], runs: [],
+      executors: new Set(), active: new Map(), review: 0 })
+    return groups.get(id)
   }
-  for (const project of projects) {
-    for (const item of project.transfer?.items || []) {
-      if (item.queue) getGroup(project, item.source).queues.push({ project, id: item.queue })
-    }
-    for (const run of project.runs) {
-      const lead = run.participants.find(participant => participant.role === 'lead')
-      const group = getGroup(project, lead?.session_id)
-      group.name ||= lead?.name || lead?.chat_name
-      group.assignments.push({ project: project.name, run })
-      const review = (run.display_state || run.state) === 'ready'
-      if (review) group.review += 1
-      for (const person of run.participants) {
-        if (person.role === 'executor' && person.session_id) {
-          group.executors.add(person.session_id)
-          if (!review) group.active.set(person.session_id, person.state)
-        }
+  for (const pass of passes) {
+    // Поручения законченного прохода могли передать другому чату
+    const leads = pass.taken.map(run => leadOf(run)?.session_id)
+    const id = pass.state === 'finished' && !leads.includes(pass.lead) ? leads[0] : pass.lead
+    getGroup(id).passes.push(pass)
+  }
+  if (project.queue.composition && project.queue.mode === 'once') getGroup(project.queue.lead).once = project.queue
+  for (const run of project.runs) {
+    const lead = leadOf(run)
+    const group = getGroup(lead?.session_id)
+    group.name ||= lead?.name || lead?.chat_name
+    group.runs.push(run)
+    const review = stateOf(run) === 'ready'
+    if (review) group.review += 1
+    for (const person of run.participants) {
+      if (person.role === 'executor' && person.session_id) {
+        group.executors.add(person.session_id)
+        if (!review) group.active.set(person.session_id, person.state)
       }
     }
   }
   return [...groups.values()]
 }
 
-function LeadQueue({ project, id }) {
-  const { composition, state, candidate } = project.queue
-  const progress = composition?.id !== id ? '' : composition.all_tasks
-    ? ` · запусков: ${composition.started}`
-    : ` · ${composition.counts.accepted} из ${composition.members.length} принято`
+function LeadPass({ pass: { composition, state, candidate } }) {
+  const progress = composition.all_tasks ? `запусков: ${composition.started}`
+    : `${composition.counts.accepted} из ${composition.members.length} принято`
   const status = state === 'confirming' ? ` · Ожидает подтверждения ${candidate || ''}`
     : state === 'paused' ? ' · Приостановлен' : ''
-  return <span className="dispatcher-leader-activity">
-    {project.name} · Проход №{id}{progress}{status}
-  </span>
+  return <span className="dispatcher-leader-activity">Проход №{composition.id} · {progress}{status}</span>
 }
 
-function LeadGroup({ group, selected, onSelect, onAnswer, transfer, onTransfer }) {
+function LeadGroup({ group, project, transfer, onTransfer, children }) {
+  const [open, setOpen] = useState(true)
   const states = [...group.active.values()]
   const working = states.filter(state => state === 'working').length
   const waiting = states.filter(state => state === 'waiting').length
@@ -408,28 +460,27 @@ function LeadGroup({ group, selected, onSelect, onAnswer, transfer, onTransfer }
     idle && `${idle} без активного хода`,
     group.review && countText(group.review, 'задача на проверке', 'задачи на проверке', 'задач на проверке'),
   ].filter(Boolean)
+  const name = group.name || transfer?.name
+  // Ведущий бывает в нескольких проектах, окно открывается на том, откуда его вызвали
+  const target = transfer?.projects.includes(project)
+    && { ...transfer, name, projects: [project, ...transfer.projects.filter(item => item !== project)] }
   return (
     <div className="transfer-leader">
-      {transfer && <ChangeLead group={{ ...transfer, name: group.name || transfer.name }} onSelect={onTransfer} />}
-      <details className="dispatcher-leader" open={group.assignments.some(({ run }) => run.run_id === selected) || undefined}>
+      {target && <ChangeLead group={target} onSelect={onTransfer} />}
+      <details className="dispatcher-leader" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
         <summary>
-          <strong>{group.name || transfer?.name || 'Ведущий · ' + (group.id ? shortId(group.id) : group.project)}</strong>
+          <strong>{name || 'Ведущий · ' + (group.id ? shortId(group.id) : project.name)}</strong>
           <span className="dispatcher-leader-count">
             {countText(group.executors.size, 'исполнитель', 'исполнителя', 'исполнителей')}
           </span>
-          {group.queues.map(({ project, id }) => (
-            <LeadQueue key={id} project={project} id={id} />
-          ))}
+          {/* В раскрытой группе то же самое показывает шапка блока */}
+          {!open && group.passes.map(pass => <LeadPass key={pass.composition.id} pass={pass} />)}
+          {group.once && <LeadPass pass={group.once} />}
           {activity.length > 0 && <span className="dispatcher-leader-activity">
             {activity.map((label, index) => <span key={label}>{index > 0 && ' · '}<span>{label}</span></span>)}
           </span>}
         </summary>
-        <div>
-          {group.assignments.map(({ project, run }) => (
-            <Assignment key={run.run_id} project={project} run={run} selected={run.run_id === selected}
-                        onSelect={onSelect} onAnswer={onAnswer} showProject />
-          ))}
-        </div>
+        <div>{children}</div>
       </details>
     </div>
   )
@@ -878,7 +929,6 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
   }, [open, revision, transferred])
 
   const projects = data?.projects || []
-  const groups = grouping === 'leads' ? groupByLead(projects) : []
   const transfers = transferGroups(projects)
   function openTransfer(group) {
     setTransferred(false)
@@ -961,17 +1011,10 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                   </div>
                   <div>
                     {transferred && <p role="status">Управление передано</p>}
-                    {groups.map(group => (
-                      <LeadGroup key={group.key} group={group} selected={selected?.run.run_id} onSelect={setSelection}
-                                 onAnswer={openAnswer} transfer={transfers.get(group.id)} onTransfer={openTransfer} />
-                    ))}
                     {projects.map(project => (
-                      <section key={project.name} className="dispatcher-project">
-                        <h4>{project.name}</h4>
-                        <TransferHistory project={project} />
-                        <Queue project={project} grouped={grouping === 'leads'} selected={selected?.run.run_id}
-                               onSelect={setSelection} onAnswer={openAnswer} onOpenTask={openCard} />
-                      </section>
+                      <ProjectSection key={project.name} project={project} grouping={grouping} transfers={transfers}
+                                      onTransfer={openTransfer} selected={selected?.run.run_id}
+                                      onSelect={setSelection} onAnswer={openAnswer} onOpenTask={openCard} />
                     ))}
                   </div>
                 </aside>

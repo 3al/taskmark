@@ -98,9 +98,9 @@ def available() -> bool:
     return False
 
 
-def _read_overview() -> tuple[list, list, dict, dict]:
+def _read_overview() -> tuple[list, list, dict, dict, dict]:
     if not dispatch.store.path.is_file():
-        return [], [], {}, {}
+        return [], [], {}, {}, {}
     with dispatch.store.connection() as db:
         db.execute("BEGIN")
         # Закрытые поручения доступны через историю. Здесь нужны работа,
@@ -124,12 +124,22 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             WHERE work.phase IN {ACCEPTED_PHASES}
             ORDER BY accepted_at, work.tasks_dir, work.task_id
         """)]
-        queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
+        # Законченный проход остаётся на экране, пока не приняты все взятые в нём задачи.
+        queues, finished = {}, defaultdict(list)
+        for row in db.execute("""
             SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, source_session_id, mode, state, detail, candidate,
                    proposal_id, approved, current_run, request
-            FROM dispatch_queues WHERE state <> 'finished'
-        """)}
-        for queue in queues.values():
+            FROM dispatch_queues queue WHERE state <> 'finished' OR (mode <> 'once' AND EXISTS (
+                SELECT 1 FROM dispatch_runs run WHERE run.queue_id = queue.id AND run.state NOT IN ('paused', 'closed')
+                AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
+                                AND event.kind IN ('accepted', 'completed'))))
+            ORDER BY id DESC
+        """):
+            if row["state"] == "finished":
+                finished[row["tasks_dir"]].append(dict(row))
+            else:
+                queues[row["tasks_dir"]] = dict(row)
+        for queue in [*queues.values(), *(item for items in finished.values() for item in items)]:
             occupant = dispatch.Store._occupant(db, Path(queue["tasks_dir"]))
             queue["occupant"] = occupant and {"run_id": occupant["id"], "task_id": occupant["task_id"]}
             queue["history"] = dispatch.Store._queue_history(db, queue["id"])
@@ -140,7 +150,7 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         observations = {row["session_id"]: dict(row) for row in db.execute("""
             SELECT session_id, state, model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
-    return runs, workspaces, queues, observations
+    return runs, workspaces, queues, finished, observations
 
 
 def _composition(tasks_dir, pipeline, current, tasks):
@@ -149,8 +159,10 @@ def _composition(tasks_dir, pipeline, current, tasks):
     history = current["history"]
     runs = {run["task_id"]: run for run in history}
     todo = {task["id"]: task for task in tasks}
+    finished = current["state"] == "finished"
     # Вся To Do меняется. Показываем её текущий срез и выданные поручения.
-    scope = set(allowed) if allowed else set(todo) | set(runs)
+    # Законченный проход новых задач не возьмёт, в нём остаются только взятые.
+    scope = set(runs) if finished else set(allowed) if allowed else set(todo) | set(runs)
     order = dict.fromkeys([*todo, *runs, *allowed])
     members = []
     counts = dict(accepted=0, open=0, waiting=0)
@@ -178,18 +190,35 @@ def _composition(tasks_dir, pipeline, current, tasks):
             state, detail = "waiting", "Ожидает запуска"
             if current["candidate"] == task_id:
                 detail = "Запуск подтверждён" if current["approved"] else "Ждёт подтверждения"
+        if state == "waiting" and finished:
+            continue
         if state == "waiting" and stall.get("paused"):
             detail = "Пауза · " + stall["paused"]
         if state == "waiting" and stall.get("blocked_by"):
             detail = "Ждёт " + ", ".join(stall["blocked_by"])
         counts[state] = counts.get(state, 0) + 1
         members.append(dict(id=task_id, title=meta.get("title") or entry.get("title"),
-                            state=state, detail=detail))
+                            state=state, detail=detail, run_id=run["id"] if run else None))
     return dict(id=current["id"], all_tasks=not allowed, max_tasks=current["max_tasks"],
                 started=sum(run["state"] != "queued" for run in history), counts=counts, members=members)
 
 
-def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
+def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list) -> dict:
+    """Проход для панели: состав, состояние и то, чего он ждёт. Без прохода поля пустые."""
+    if not current:
+        return dict.fromkeys(("composition", "mode", "candidate", "request", "occupant", "lead", "detail"),
+                             None) | {"state": "idle"}
+    state = current["state"]
+    if state == "active" and current["proposal_id"]:
+        state = "approved" if current["approved"] else "confirming"
+    return {"composition": _composition(tasks_dir, pipeline, current, tasks), "state": state, "mode": current["mode"],
+            "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
+            "request": current["request"], "occupant": current["occupant"], "lead": current["source_session_id"],
+            "detail": current["detail"]}
+
+
+def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished: list, assigned: set) -> tuple[dict, list]:
+    """Очередь To Do с открытым проходом и законченные проходы, где ещё есть поручения."""
     try:
         board = parse_board(tasks_dir / cfg["board_file"], pipeline)
     except (OSError, UnicodeError):
@@ -202,17 +231,12 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
             for task in group["tasks"]:
                 tasks.append({key: task[key] for key in ("id", "title", "stalled", "paused", "blocked_by")
                               if key in task})
+    current, *finished = [_pass(tasks_dir, pipeline, item, tasks) for item in [current, *finished]]
+    # Взятая задача видна поручением, даже если её карточка ещё лежит в To Do.
+    tasks = [task for task in tasks if task["id"] not in assigned]
     stalled = sum(bool(task.get("stalled")) for task in tasks)
-    state = current["state"] if current else "idle"
-    if state == "active" and current["proposal_id"]:
-        state = "approved" if current["approved"] else "confirming"
-    return {"composition": _composition(tasks_dir, pipeline, current, tasks) if current else None,
-            "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
-            "state": state, "mode": current["mode"] if current else None,
-            "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
-            "request": current["request"] if current else None,
-            "occupant": current["occupant"] if current else None,
-            "detail": current["detail"] if current else None}
+    return {**current, "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled,
+            "stalled": stalled}, finished
 
 
 def _participant(role: str, harness: str, session: str | None, observations: dict, cutoff: str) -> dict:
@@ -548,7 +572,7 @@ def _workspace(work: dict, project: str) -> dict:
 
 def overview() -> dict:
     from backend.dispatch_transfer import transfer
-    runs, workspaces, queues, observations = _read_overview()
+    runs, workspaces, queues, finished, observations = _read_overview()
     service = dispatch.process.service()
     now = datetime.now(timezone.utc)
     if not service["running"]:
@@ -617,8 +641,12 @@ def overview() -> dict:
                     card = parse_task(tasks_dir, task_id)
                     titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
         transfers.update(titles=titles, leaders=leaders)
+        shown = {run["run_id"] for run in assignments}
+        listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
+                                [item for item in finished[path] if any(run["id"] in shown for run in item["history"])],
+                                {run["task_id"] for run in assignments})
         projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
-                         "runs": assignments, "queue": _queue(tasks_dir, cfg, pipeline, queue)})
+                         "runs": assignments, "queue": listed, "finished": passes})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]
     return {"projects": projects, "workspaces": folders, "working_agents": len(working), "service": service}
