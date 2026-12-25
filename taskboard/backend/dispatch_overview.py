@@ -274,9 +274,12 @@ def _interrupted(run: dict) -> bool:
             or (run["state"] == "idle" and dispatch.turn_stopped(run)))
 
 
-_CHANNELS = {"lead_reply": "Через ведущего", "reply": "С доски", "telegram_reply": "Через Telegram"}
+_ANSWERS = {"lead_reply": "Получен ответ через ведущего.", "reply": "Получен ответ с доски.",
+            "telegram_reply": "Получен ответ через Telegram."}
+# Служебная строка диспетчера, за которой в той же записи идёт текст ведущего.
+_WITH_REMARKS = {"return_queued", "return_added"}
 _ROLES = {"executor": "Исполнитель", "lead": "Ведущий", "service": "Диспетчер",
-          "user": "Пользователь", "unknown": "Источник неизвестен"}
+          "unknown": "Источник неизвестен"}
 
 
 def _event_view(event, run):
@@ -284,16 +287,15 @@ def _event_view(event, run):
     if event.get("details"):
         item["details"] = event["details"]
     kind, origin = event["kind"], event.get("origin")
+    if kind == "blocked" and not origin and not event.get("request_id"):
+        origin = "service"  # Исполнитель сообщает о блокировке только с ID.
     role = "service"
     if kind == "blocked":
         role = {"executor": "executor", "service": "service", "refresh": "service"}.get(origin, "unknown")
-    elif kind in {"executor_note", "question", "summary", "result", "checked"}:
+    elif kind in {"executor_note", "question", "summary", "result", "checked", "delivery"}:
         role = "executor"
-    elif kind in {"lead_note", "returned", "recovery_question", "return_queued", "return_added", "return_withdrawn"}:
+    elif kind in {"lead_note", "returned", "recovery_question", "remarks"}:
         role = "lead"
-    elif kind in _CHANNELS:
-        role = "user"
-        item["channel"] = _CHANNELS[kind]
     item.update(role=role, source="Скрипт" if kind == "script_note" else _ROLES[role],
                 important=kind in {"blocked", "failed", "turn_silent", "recovery_limit", "recovery_unavailable"}
                 or kind in dispatch.STOPPED_EVENTS)
@@ -322,21 +324,87 @@ def _event_view(event, run):
     return item
 
 
-def _history_entries(run):
-    # Старые ответы без события привязаны к версии вопроса, но не имеют времени.
-    recorded = {e["request_id"] for e in run["events"] if e["kind"] in {"reply", "lead_reply", "telegram_reply"}}
-    missing = {r["question_version"]: r for r in run["replies"] if r["id"] not in recorded}
-    for event in run["events"]:
-        if event["kind"] in dispatch.DIALOGUE_EVENTS:
+def _plain(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _note_after(events: list[dict], start: int) -> dict | None:
+    """Первая запись исполнителя после ответа, пока не начался следующий шаг."""
+    for event in events:
+        if event["id"] <= start:
             continue
-        if event["kind"] == "reply":
-            event = dict(event, text="Получен ответ.")
+        if event["kind"] in {"question", "recovery_question", "ready", "returned"}:
+            return None
+        if event["kind"] == "executor_note":
+            return event
+    return None
+
+
+def _decisions(run: dict) -> tuple[dict, set]:
+    """Решения по версиям вопросов и записи, которые отдельно показывать не нужно."""
+    recorded = {event["request_id"]: event["id"] for event in run["events"] if event["kind"] in _ANSWERS}
+    linked = {event["request_id"]: event for event in run["events"] if event["kind"] == "decision"}
+    decisions, absorbed = {}, set()
+    for reply in run["replies"]:
+        version, answer = reply["question_version"], _plain(reply["text"])
+        event = linked.get(str(version))
+        if event:
+            decision = event["text"]
+        else:
+            # До привязки решений исполнитель дословно повторял ответ первой же записью.
+            event = _note_after(run["events"], recorded.get(reply["id"], version))
+            if not event or not (event["text"].startswith(dispatch.USER_DECISION) or _plain(event["text"]) == answer):
+                continue
+            decision = event["text"].removeprefix(dispatch.USER_DECISION)
+        absorbed.add(event["id"])
+        if _plain(decision) != answer:  # Копия ответа не объясняет, что решено.
+            decisions[version] = decision
+    return decisions, absorbed
+
+
+def _history_entries(run):
+    versions = {reply["id"]: reply["question_version"] for reply in run["replies"]}
+    # Старые ответы без события привязаны к версии вопроса, но не имеют времени.
+    recorded = {e["request_id"] for e in run["events"] if e["kind"] in _ANSWERS}
+    missing = {r["question_version"]: r for r in run["replies"] if r["id"] not in recorded}
+    decisions, absorbed = _decisions(run)
+
+    def answer(event, version):
+        event["text"] = _ANSWERS[event["kind"]]
+        if version in decisions:
+            event["decision"] = decisions[version]
+        return event
+
+    for event in run["events"]:
+        kind = event["kind"]
+        if kind in dispatch.DIALOGUE_EVENTS or event["id"] in absorbed:
+            continue
+        if kind in _ANSWERS:
+            event = answer(dict(event), versions.get(event["request_id"]))
+        elif kind == "decision":  # Ответа через Taskmark не было: решение приняли в чате исполнителя.
+            event = dict(event, kind="executor_note", text=dispatch.USER_DECISION + event["text"])
         yield event
         reply = missing.get(event["id"])
         if reply:
-            yield {"id": f"reply-{reply['id']}", "run_id": run["id"], "occurred_at": None,
-                   "kind": "reply" if reply["source"] == "board" else f"{reply['source']}_reply",
-                   "text": "Получен ответ."}
+            yield answer({"id": f"reply-{reply['id']}", "run_id": run["id"], "occurred_at": None,
+                          "kind": "reply" if reply["source"] == "board" else f"{reply['source']}_reply"},
+                         reply["question_version"])
+
+
+def _by_author(event: dict):
+    """Отделить слова ведущего и исполнителя от служебной строки диспетчера."""
+    kind, text = event["kind"], event["text"]
+    if kind in _WITH_REMARKS:
+        title, _, text = text.partition("\n")
+        kind = "remarks"
+    elif kind == "ready":
+        title, kind = "Передано на проверку.", "delivery"
+    else:
+        yield event
+        return
+    yield dict(event, text=title)
+    if text.strip():
+        yield dict(event, id=f"{event['id']}-text", kind=kind, text=text.strip())
 
 
 def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
@@ -345,12 +413,19 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
     ]
     events = []
     attempts = 0
+    begun = next((event["kind"] for event in run["events"]
+                  if event["kind"] not in {"launch", "executor_replaced", dispatch.ENVIRONMENT_UPDATED}), None)
+    # Поручение начато замечаниями: работу до сдачи делали в прежнем поручении или без него.
+    revision = begun in {"return_queued", "returned"}
+
+    def review_label(number):
+        return "Повторная проверка" if revision or number > 1 else "Проверка"
 
     def stage(key, label, date=None):
         stages.append({"id": key, "label": label, "occurred_at": date, "status": "future"})
 
     def work_stage():
-        if stages[-1]["id"] == "launch":
+        if stages[-1]["id"] == "launch" and not revision:
             stage("work", "Работа")
 
     reports = set()
@@ -373,10 +448,10 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
                 event = dict(event, text=event["text"][len(result) + 2:])
             if checks and (event["text"] == checks or event["text"].startswith(checks + "\n")):
                 delivery = event["text"][len(checks):].strip()
-                event = dict(event, text=delivery or "Передано на проверку.")
+                event = dict(event, text=delivery)
             result = checks = None
             attempts += 1
-            stage(f"review-{attempts}", "Проверка" if attempts == 1 else "Повторная проверка", when)
+            stage(f"review-{attempts}", review_label(attempts), when)
         elif kind == "returned":
             work_stage()
             if stages[-1]["id"].startswith("review-"):
@@ -395,7 +470,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             if key in reports:
                 continue
             reports.add(key)
-        events.append(dict(_event_view(event, run), stage=stages[-1]["id"]))
+        events.extend(dict(_event_view(part, run), stage=stages[-1]["id"]) for part in _by_author(event))
 
     if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()
@@ -409,9 +484,10 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
     else:
         current["status"] = "pending"
     if not current["id"].startswith("review-"):
-        stage(f"review-{attempts + 1}", "Повторная проверка" if attempts else "Проверка")
+        stage(f"review-{attempts + 1}", review_label(attempts + 1))
     if current["id"] == "launch":
-        stages.insert(1, {"id": "work", "label": "Работа", "occurred_at": None, "status": "future"})
+        stages.insert(1, {"id": "work", "label": "Доработка" if revision else "Работа",
+                          "occurred_at": None, "status": "future"})
     stage("accepted", "Принято")
     return stages, events
 

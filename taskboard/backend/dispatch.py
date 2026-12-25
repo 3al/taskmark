@@ -58,7 +58,9 @@ LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "r
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
-                "queue_issue_paused", "queue_issue_resumed", "executor_replaced")
+                "queue_issue_paused", "queue_issue_resumed", "executor_replaced", "decision")
+# Так tasks/set_status.py начинает в журнале запись, сделанную с --from-user.
+USER_DECISION = "Решение пользователя: "
 ENVIRONMENT_UPDATED = "environment_updated"
 LEAD_ACTIONS = {"refresh", "resume", "return", "withdraw", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
@@ -2391,15 +2393,40 @@ class Store:
             self._event(db, run_id, state, detail)
             return True
 
-    def resolve(self, run_id: int, question_id: str, question_version: int | None) -> None:
+    def resolve(self, run_id: int, question_id: str, question_version: int | None, decision: str = "") -> None:
+        """Закрыть вопрос и связать решение исполнителя с этой версией вопроса."""
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             item = db.execute(f"""
                 UPDATE dispatch_runs SET question = NULL, question_id = NULL, question_version = NULL
                 WHERE id = ? AND question_id = ? AND question_version IS ? AND NOT ({FINISHED})
             """, (run_id, question_id, question_version))
-            if not item.rowcount:
+            # Лимит снимает отвеченный вопрос сам, а решение исполнитель записывает уже после возобновления.
+            if not item.rowcount and not (decision and db.execute(f"""
+                SELECT 1 FROM dispatch_runs WHERE id = ? AND question_id IS NULL AND NOT ({FINISHED})
+                AND EXISTS (SELECT 1 FROM dispatch_replies reply WHERE reply.run_id = dispatch_runs.id
+                            AND reply.question_id = ? AND reply.question_version = ? AND reply.state = 'delivered')
+                AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = dispatch_runs.id
+                                AND event.kind = 'decision' AND event.request_id = ?)
+            """, (run_id, question_id, question_version, str(question_version))).fetchone()):
                 raise DispatchError("Открытый вопрос уже изменился.")
             self._expire_queued_replies(db, run_id)
+            if decision and question_version is not None:
+                self._link_decision(db, run_id, question_id, question_version, decision)
+
+    @staticmethod
+    def _link_decision(db, run_id: int, question_id: str, version: int, decision: str) -> None:
+        """Комментарий с решением уже попал в журнал. Он становится решением по вопросу, а не второй записью."""
+        note = db.execute("""
+            SELECT id FROM dispatch_events WHERE run_id = ? AND kind = 'executor_note' AND id > ? AND text IN (?, ?)
+            ORDER BY id DESC LIMIT 1
+        """, (run_id, version, decision, USER_DECISION + decision)).fetchone()
+        if note:
+            db.execute("""
+                UPDATE dispatch_events SET kind = 'decision', text = ?, question_id = ?, request_id = ? WHERE id = ?
+            """, (decision, question_id, str(version), note["id"]))
+        else:
+            Store._event(db, run_id, "decision", decision, question_id, str(version))
 
 
 store = Store(config.GLOBAL_DIR / "dispatch.sqlite3")
@@ -3334,7 +3361,7 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
         decision = " ".join(text.split())
         if not any(line.split(" · ", 2)[-1] == decision for line in notes.splitlines()):
             raise DispatchError("Сначала запишите принятое решение в комментарий задачи.")
-        store.resolve(run["id"], question_id, question_version)
+        store.resolve(run["id"], question_id, question_version, decision)
     elif operation == "summary":
         store.record_summary(run["id"], request_id, text.strip())
     elif operation == "result":
@@ -3374,7 +3401,8 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
 def _decision_note(task_id: str) -> str:
     return (f'запиши в карточку само решение, а не копию сообщения: `py tasks/set_status.py {task_id} '
             '--note "решение" --from-user --agent "твоя модель"`. Бери только то, что относится к задаче, '
-            "и ничего не добавляй от имени пользователя")
+            "и ничего не добавляй от имени пользователя. На ответ «да» назови, что именно согласовано. "
+            "Этой записи достаточно, второй раз о согласии не пиши")
 
 
 def _prompt(run: dict) -> str:
@@ -3428,6 +3456,7 @@ def _prompt(run: dict) -> str:
         f"Когда пользователь действительно принял решение, {_decision_note(task_id)}. "
         f"Затем вызови `py {command} resolve {task_id} \"та же строка\" --question-id ID --question-version ВЕРСИЯ`, "
         "взяв question_id и question_version из текущего состояния. "
+        "Если после лимита вопрос там уже снят, возьми их из самого ответа. "
         f"После успешных проверок перед сдачей запиши их результат через `py {command} checked {task_id} \"проверки\"`. "
         f"Перед сменой статуса на Testing запиши короткий итог для ведущего через "
         f"`py {command} result {task_id} \"что сделано и что осталось проверить\"`. "

@@ -264,7 +264,7 @@ test('панель показывает ожидание доработки и �
   const [first, second] = dashboard.projects[0].runs
   Object.assign(first, { state: 'returning', display_state: 'returning', question: null,
     detail: 'Доработка начнётся после TASK-009.',
-    events: [{ id: 5, stage: 'review-1', kind: 'return_withdrawn', role: 'lead', source: 'Ведущий',
+    events: [{ id: 5, stage: 'review-1', kind: 'return_withdrawn', role: 'service', source: 'Диспетчер',
       text: 'Возврат отозван до начала доработки.' }] })
   first.stages = first.stages.slice(0, 3)
   Object.assign(second, { state: 'ready', display_state: 'return_failed', detail: 'Codex недоступен.' })
@@ -684,10 +684,10 @@ test('шапка и состояние службы остаются вне пр
 test('источник события независим от важности, подробности ошибки свёрнуты', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap(entry => entry.runs).find(entry => entry.run_id === 7)
-  run.events = ['service', 'executor', 'lead', 'user'].map((role, id) => ({
-    id, role, source: ['Диспетчер', 'Исполнитель', 'Ведущий', 'Пользователь'][id],
+  run.events = ['service', 'executor', 'lead', 'service'].map((role, id) => ({
+    id, role, source: ['Диспетчер', 'Исполнитель', 'Ведущий', 'Диспетчер'][id],
     stage: 'revision', text: 'Запись ' + id, important: id < 2,
-    channel: id === 3 ? 'С доски' : null,
+    ...(id === 3 && { text: 'Получен ответ с доски.', decision: 'Согласован синий фон' }),
     ...(id === 0 && { details: 'set_status.py', action: 'Проверьте баннеры' }),
   }))
   const dialog = await openDispatcher()
@@ -695,7 +695,10 @@ test('источник события независим от важности, 
   expect(history.getAllByText('Препятствие')).toHaveLength(2)
   expect(history.getByText('Запись 1').closest('li').dataset.role).toBe('executor')
   expect(history.getByText('Запись 2').closest('li').dataset.role).toBe('lead')
-  expect(history.getByText(/Пользователь · С доски/)).toBeTruthy()
+  const answer = history.getByText('Получен ответ с доски.').closest('li')
+  expect(answer.textContent).toContain('Диспетчер · Доработка')
+  expect(within(answer).getByText('Решение: Согласован синий фон')).toBeTruthy()
+  expect(history.getAllByText(/^Решение:/)).toHaveLength(1)
   expect(history.getByText('Проверьте баннеры')).toBeTruthy()
   const details = history.getByText('set_status.py').closest('details')
   expect(details.open).toBe(false)
