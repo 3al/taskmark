@@ -719,6 +719,41 @@ test('новый результат появляется с источником
   expect(row.textContent).toContain(':24')
 })
 
+test('после смены исполнителя в «Событиях» доступны этапы и записи прежнего', async () => {
+  const { dashboard } = mockDispatcher()
+  Object.assign(dashboard.projects[0].runs[0], {
+    question: null, run_id: 84, harness: 'claude',
+    stages: [
+      { id: 'launch', label: 'Запуск', status: 'done' },
+      { id: 'work', label: 'Работа', status: 'done' },
+      { id: 'review-1', label: 'Проверка', status: 'done', qualifier: 'Вернули на доработку' },
+      { id: 'revision-9', label: 'Доработка', status: 'working' },
+      { id: 'review-2', label: 'Повторная проверка', status: 'future' },
+      { id: 'accepted', label: 'Принято', status: 'future' },
+    ],
+    events: [
+      { id: 1, run_id: 66, stage: 'work', source: 'Исполнитель', text: 'Лента собрана', occurred_at: '2026-12-22T10:00:00Z' },
+      { id: 3, run_id: 66, stage: 'review-1', source: 'Диспетчер', text: 'Передано на проверку.', occurred_at: '2026-12-22T11:00:00Z' },
+      { id: 8, run_id: 83, stage: 'review-1', source: 'Диспетчер', occurred_at: '2026-12-25T11:15:00Z',
+        text: 'Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя.' },
+      { id: 10, run_id: 83, stage: 'revision-9', source: 'Диспетчер', important: true, text: 'Операция остановлена.',
+        occurred_at: '2026-12-25T11:16:00Z' },
+      { id: 12, run_id: 84, stage: 'revision-9', source: 'Исполнитель', text: 'Причина найдена', occurred_at: '2026-12-25T11:39:00Z' },
+    ],
+  })
+  const dialog = await openDispatcher()
+  const steps = within(dialog.getByRole('region', { name: 'Ход поручения' }))
+  const history = within(dialog.getByRole('region', { name: 'События поручения' }))
+  const rows = () => history.getAllByRole('listitem').map(row => row.textContent)
+  expect(rows()).toHaveLength(2)
+  fireEvent.click(steps.getByRole('button', { name: /Работа/ }))
+  expect(rows()).toHaveLength(1)
+  expect(rows()[0]).toContain('Лента собрана')
+  fireEvent.click(history.getByRole('button', { name: 'Все события поручения' }))
+  expect(rows().map(text => ['Лента собрана', 'Передано', 'Codex → Claude Code', 'остановлена', 'Причина найдена']
+    .findIndex(part => text.includes(part)))).toEqual([0, 1, 2, 3, 4])
+})
+
 test('этапы фильтруют историю, диалог отвечает по текущему адресу, принятая папка видна отдельно', async () => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)

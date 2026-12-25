@@ -80,10 +80,18 @@ class ReplaceExecutorTest(unittest.TestCase):
         with patch.object(self, "home", self.fake):
             return self.transcript()
 
-    def notes(self):
-        project = api.api_dispatch_overview()["projects"][0]["name"]
-        return [event["text"] for event in api.api_dispatch_history("TASK-042", project)["events"]
-                if event["kind"] == "executor_replaced"]
+    def feed(self):
+        """Этапы и события, которые вкладка «События» показывает по всей задаче."""
+        run = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        numbers = [event["id"] for event in run["events"]]
+        self.assertEqual(len(numbers), len(set(numbers)))
+        dates = [event["occurred_at"] for event in run["events"] if event["occurred_at"]]
+        self.assertEqual(dates, sorted(dates))
+        self.assertLessEqual({event["stage"] for event in run["events"]}, {step["id"] for step in run["stages"]})
+        return run["stages"], run["events"]
+
+    def texts(self, events, part):
+        return [event["text"] for event in events if part in event["text"]]
 
     def test_delivered_work_is_reworked_by_new_executor_of_the_new_lead(self):
         old = self.deliver()
@@ -103,7 +111,16 @@ class ReplaceExecutorTest(unittest.TestCase):
         for part in ("Поправь отступ", "fix-task", "Без новых зависимостей", "Цвет из макета", "git diff"):
             self.assertIn(part, message)
         self.assertEqual(len(self.codex.sent), 1)
-        self.assertTrue(any("Codex" in note and "Claude Code" in note for note in self.notes()), self.notes())
+        stages, events = self.feed()
+        self.assertEqual([step["label"] for step in stages],
+                         ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
+        self.assertEqual(self.texts(events, "сменился"),
+                         ["Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя."])
+        self.assertEqual(len(self.texts(events, "Поправь отступ")), 1)
+        self.assertEqual(len(self.texts(events, "Проверено")), 1)
+        chosen = [event["kind"] for event in events if event["stage"] == stages[2]["id"]]
+        self.assertIn("ready", chosen)
+        self.assertNotIn("returned", chosen)
 
     def test_acceptance_opens_no_session(self):
         """Лимит кончился сразу после сдачи: дорабатывать нечего, работу просто принимают."""
@@ -166,6 +183,9 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.until(lambda run: len(self.sent()) == 2)
         self.assertIn("Берём синий", self.sent()[1]["text"])
         self.assertEqual(len(self.codex.sent), 1)
+        _, events = self.feed()
+        self.assertEqual(self.texts(events, "Какой цвет?"), ["Какой цвет?"])
+        self.assertEqual(self.texts(events, "Получен ответ"), ["Получен ответ через ведущего."])
 
     def test_answer_given_before_the_handover_is_not_lost(self):
         old = self.ask(self.begin())
@@ -175,6 +195,14 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.started()
         self.until(lambda run: len(self.sent()) == 2)
         self.assertIn("Берём зелёный", self.sent()[1]["text"])
+        run = self.state()
+        append_note(self.tasks / "TASK-042-fixture.md", "Зелёный из палитры", "Claude")
+        self.request_run("resolve", "Зелёный из палитры", run["session_id"], question_id=run["question_id"],
+                         question_version=run["question_version"])
+        _, events = self.feed()
+        answers = [event for event in events if "Получен ответ" in event["text"]]
+        self.assertEqual([(event["text"], event.get("decision")) for event in answers],
+                         [("Получен ответ с доски.", "Зелёный из палитры")])
 
     def test_paused_card_is_continued_by_new_executor_after_the_pause(self):
         self.ask(self.begin())
@@ -376,6 +404,21 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.assertEqual(Path(run["cwd"]), cwd)
         for part in ("Поправь отступ", "Без новых зависимостей", "Цвет из макета", "вместо прежнего исполнителя"):
             self.assertIn(part, message)
+        # Два неудачных запуска не прерывают историю и не дробят доработку на этапы.
+        stages, events = self.feed()
+        self.assertEqual([step["label"] for step in stages],
+                         ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
+        self.assertEqual(self.texts(events, "сполнител"), [
+            "Исполнитель начал работу.",
+            "Если вернёте на доработку, её сделает новый исполнитель Claude Code.",
+            "Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя.",
+            "Повторный запуск: исполнитель Claude Code. До него работал Codex.",
+            "Повторный запуск: исполнитель Claude Code. До него работал Codex.",
+            "Исполнитель начал работу."])
+        self.assertEqual(len(self.texts(events, "Поправь отступ")), 1)
+        self.assertEqual(sum(event["important"] for event in events), 2)
+        counts = api.api_dispatch_statistics(start="2020-01-01T00:00:00Z", end="2100-01-01T00:00:00Z")
+        self.assertEqual(counts["ready"], 1)
 
     def shown_to_self(self):
         chat, self.chat = self.chat, "11111111-1111-1111-1111-111111111111"

@@ -30,12 +30,12 @@ def _load_history(db, runs, *, dialogue=False):
     if run_by_id:
         placeholders = ",".join("?" for _ in run_by_id)
         for entry in db.execute(f"""
-            SELECT id, run_id, kind, text, occurred_at, request_id, origin, details FROM dispatch_events
+            SELECT id, run_id, kind, text, occurred_at, question_id, request_id, origin, details FROM dispatch_events
             WHERE run_id IN ({placeholders}) ORDER BY id
         """, tuple(run_by_id)):
             run_by_id[entry["run_id"]]["events"].append(dict(entry))
         for reply in db.execute(f"""
-            SELECT id, run_id, text, state, question_version, source FROM dispatch_replies
+            SELECT id, run_id, text, state, question_version, source, request_id FROM dispatch_replies
             WHERE run_id IN ({placeholders}) ORDER BY question_version
         """, tuple(run_by_id)):
             run_by_id[reply["run_id"]]["replies"].append(dict(reply))
@@ -110,7 +110,9 @@ def _read_overview() -> tuple[list, list, dict, dict]:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
             returned = dispatch.Store._last_return(db, run["id"])
             run["return_state"] = returned and returned["state"]
+            run["earlier"] = dispatch.Store._predecessors(db, run)
         _load_history(db, runs, dialogue=True)
+        _load_history(db, [former for run in runs for former in run["earlier"]])
         workspaces = [dict(row) for row in db.execute(f"""
             SELECT work.tasks_dir, work.task_id, work.cwd, work.detail, work.phase, (
                 SELECT MAX(event.occurred_at) FROM dispatch_events event
@@ -283,7 +285,7 @@ _ROLES = {"executor": "Исполнитель", "lead": "Ведущий", "servi
 
 
 def _event_view(event, run):
-    item = {k: v for k, v in event.items() if k not in {"request_id", "origin", "details"}}
+    item = {k: v for k, v in event.items() if k not in {"request_id", "question_id", "origin", "details", "answer"}}
     if event.get("details"):
         item["details"] = event["details"]
     kind, origin = event["kind"], event.get("origin")
@@ -307,6 +309,9 @@ def _event_view(event, run):
                             if "проверить баннеры" in text else
                             "Причина и следующий шаг названы в подробностях. Затем повторите запрос."),
                     details=text)
+    elif kind == "executor_replaced":
+        # Первые записи о замене называли и адрес прежней сессии.
+        item["text"] = re.sub(r" \([\w-]+\)(?= →)", "", text)
     elif kind == "recovery_limit":
         # Старые события (включая №414) хранят ответ Codex между двумя русскими подписями.
         old = re.fullmatch(r"Лимит исчерпан\. (.+) (Ожидаемое восстановление — .+|Срок неизвестен\..*)",
@@ -364,6 +369,8 @@ def _decisions(run: dict) -> tuple[dict, set]:
 
 def _history_entries(run):
     versions = {reply["id"]: reply["question_version"] for reply in run["replies"]}
+    # Ответ, перешедший к новому исполнителю, сохраняет источник и запрос.
+    origins = {reply["id"]: (reply["source"], reply["request_id"]) for reply in run["replies"]}
     # Старые ответы без события привязаны к версии вопроса, но не имеют времени.
     recorded = {e["request_id"] for e in run["events"] if e["kind"] in _ANSWERS}
     missing = {r["question_version"]: r for r in run["replies"] if r["id"] not in recorded}
@@ -380,13 +387,14 @@ def _history_entries(run):
         if kind in dispatch.DIALOGUE_EVENTS or event["id"] in absorbed:
             continue
         if kind in _ANSWERS:
-            event = answer(dict(event), versions.get(event["request_id"]))
+            event = answer(dict(event, answer=origins.get(event["request_id"])), versions.get(event["request_id"]))
         elif kind == "decision":  # Ответа через Taskmark не было: решение приняли в чате исполнителя.
             event = dict(event, kind="executor_note", text=dispatch.USER_DECISION + event["text"])
         yield event
         reply = missing.get(event["id"])
         if reply:
             yield answer({"id": f"reply-{reply['id']}", "run_id": run["id"], "occurred_at": None,
+                          "answer": origins[reply["id"]],
                           "kind": "reply" if reply["source"] == "board" else f"{reply['source']}_reply"},
                          reply["question_version"])
 
@@ -407,13 +415,40 @@ def _by_author(event: dict):
         yield dict(event, id=f"{event['id']}-text", kind=kind, text=text.strip())
 
 
+def _continuous(runs: list[dict]):
+    """События нескольких исполнителей одной работы без записей, которые перешли от одного к другому."""
+    questions, answers, remarks = {}, {}, (None, None)
+    for run in runs:
+        for event in _history_entries(run):
+            kind = event["kind"]
+            if kind == "question" and event.get("question_id"):
+                if questions.setdefault((event["question_id"], event["text"]), run) is not run:
+                    continue
+            elif event.get("answer"):
+                first = answers.setdefault(event["answer"], (run, event))
+                if first[0] is not run:
+                    # Решение записал уже новый исполнитель, а сам ответ показан у прежнего.
+                    if event.get("decision"):
+                        first[1]["decision"] = event["decision"]
+                    continue
+            elif kind == "returned":
+                if remarks[1] == event["text"] and remarks[0] is not run:
+                    continue  # Прежний запуск не открыл сессию, замечания переданы повторно.
+                remarks = run, event["text"]
+            elif kind in {"work_started", "ready"}:
+                remarks = None, None
+            yield run, event
+
+
 def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
+    # Прежние исполнители той же работы: их этапы и события начинают общую цепочку.
+    runs = [*run.get("earlier", ()), run]
     stages = [
         {"id": "launch", "label": "Запуск", "occurred_at": None, "status": "future"},
     ]
     events = []
     attempts = 0
-    begun = next((event["kind"] for event in run["events"]
+    begun = next((event["kind"] for owner in runs for event in owner["events"]
                   if event["kind"] not in {"launch", "executor_replaced", dispatch.ENVIRONMENT_UPDATED}), None)
     # Поручение начато замечаниями: работу до сдачи делали в прежнем поручении или без него.
     revision = begun in {"return_queued", "returned"}
@@ -429,18 +464,23 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             stage("work", "Работа")
 
     reports = set()
+    dated = set()
     result = checks = None
-    started = max((event["id"] for event in run["events"] if event["kind"] == "returned"), default=0)
-    for event in _history_entries(run):
+    started = max((event["id"] for owner in runs for event in owner["events"] if event["kind"] == "returned"),
+                  default=0)
+    # Решение по ответу может найтись позже самого ответа, поэтому цепочку сначала собираем целиком.
+    for owner, event in list(_continuous(runs)):
         kind = event["kind"]
         if kind in {"return_queued", "return_added"} and event["id"] < started:
             continue  # Начатая доработка показывает те же замечания целиком.
         when = event["occurred_at"]
         if kind == "launch":
-            stages[0]["occurred_at"] = when
+            stages[0]["occurred_at"] = stages[0]["occurred_at"] or when
         elif kind == "work_started":
             work_stage()
-            stages[-1]["occurred_at"] = when
+            if stages[-1]["id"] not in dated:  # Новый исполнитель продолжает начатый этап.
+                stages[-1]["occurred_at"] = when
+                dated.add(stages[-1]["id"])
         elif kind == "ready":
             work_stage()
             # Сдача объединяет итог и проверки. Сам итог уже был отдельным событием.
@@ -456,10 +496,11 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             work_stage()
             if stages[-1]["id"].startswith("review-"):
                 stages[-1]["qualifier"] = "Вернули на доработку"
-            stage(f"revision-{event['id']}", "Доработка", when)
+            if not stages[-1]["id"].startswith("revision-") or stages[-1]["id"] in dated:
+                stage(f"revision-{event['id']}", "Доработка", when)
         elif kind == "accepted":
             stage("accepted", "Принято", when)
-        elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or run["turn_id"]):
+        elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or owner["turn_id"]):
             work_stage()
         if kind == "result":
             result = event["text"]
@@ -470,9 +511,9 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
             if key in reports:
                 continue
             reports.add(key)
-        events.extend(dict(_event_view(part, run), stage=stages[-1]["id"]) for part in _by_author(event))
+        events.extend(dict(_event_view(part, owner), stage=stages[-1]["id"]) for part in _by_author(event))
 
-    if run["turn_id"] or state in {"running", "question", "input", "interrupted", "stopped"}:
+    if any(owner["turn_id"] for owner in runs) or state in {"running", "question", "input", "interrupted", "stopped"}:
         work_stage()
     current = stages[-1]
     for step in stages[:-1]:
