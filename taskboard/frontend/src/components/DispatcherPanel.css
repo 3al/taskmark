@@ -633,7 +633,6 @@
 .dispatcher-people li { padding: 12px; border-radius: 9px; background: var(--subtle); overflow-wrap: anywhere; }
 .dispatcher-person-role { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 7px; }
 .dispatcher-person-role > span { color: var(--quiet); font-size: 11px; }
-.dispatcher-person-role svg { color: #86c9ee; }
 .dispatcher-people p { margin-top: 3px; }
 
 .dispatcher-inspector { display: flex; flex-direction: column; flex: 1; min-height: 190px; }
@@ -716,7 +715,6 @@
 }
 .dispatcher-dialogue-header { padding: 7px 12px; border-bottom: 1px solid #303036; background: #141417; }
 .dispatcher-dialogue-header label { display: flex; align-items: center; gap: 5px; }
-.dispatcher-dialogue-header label::before { content: '>_' / ''; color: var(--blue); font-weight: bold; }
 .dispatcher-dialogue select { padding: 3px 5px; }
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
 .dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }

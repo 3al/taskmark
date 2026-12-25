@@ -1420,6 +1420,23 @@ test('в диалоге диспетчера видны время, день и 
   expect(css).not.toMatch(/\.dispatcher-dialogue form/)
 })
 
+test('значок в шапке диалога меняется с выбором чата и совпадает с «Участниками»', async () => {
+  mockDispatcher()
+  const dialog = await openDispatcher()
+  const people = dialog.getByRole('region', { name: 'Участники' })
+  const personIcon = (name) => within(people).getByText(name).parentElement.querySelector('svg')
+  fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
+  const chat = dialog.getByRole('combobox', { name: 'Чат' })
+  const chatIcon = () => chat.closest('label').querySelector('svg')
+  for (const [value, name, color] of [['executor', 'Исполнитель', 'role-executor'], ['lead', 'Ведущий', 'role-lead']]) {
+    fireEvent.change(chat, { target: { value } })
+    expect(chatIcon().outerHTML).toBe(personIcon(name).outerHTML)
+    expect(chatIcon().classList.contains(color)).toBe(true)
+    expect(chatIcon().getAttribute('aria-hidden')).toBe('true')
+  }
+  expect(personIcon('Ведущий').innerHTML).not.toBe(personIcon('Исполнитель').innerHTML)
+})
+
 test('подсказки диспетчера используют SVG, шапка скрывает отчёт, сохраняя вопрос и причину остановки', async () => {
   const { dashboard } = mockDispatcher()
   const [first, ready] = dashboard.projects[0].runs

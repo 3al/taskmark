@@ -10,6 +10,7 @@ import { PauseMark } from './TaskCard'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
 import { HARNESS_NAMES, chatOpening, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
+import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
 
 const STATES = {
@@ -725,10 +726,7 @@ function Participants({ people, displayState, onAnswer }) {
           return (
             <li key={`${person.role}:${person.session_id}`}>
               <div className="dispatcher-person-role">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                     strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                  <path d={person.role === 'lead' ? 'M5 8h14M5 16h14M8 5v6M15 13v6' : 'M4 6l6 6-6 6M13 18h7'} />
-                </svg>
+                <RoleIcon role={person.role} />
                 <strong>{role}</strong>{model && <span>{model}</span>}
               </div>
               {person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
@@ -806,6 +804,7 @@ function Dialogue({ run, project, answering, onAnswerReady }) {
     <section ref={view} tabIndex={-1} className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
       <div className="dispatcher-dialogue-header">
         <label>
+          <RoleIcon role={role} />
           Чат
           <select value={role} onChange={event => setRole(event.target.value)}>
             <option value="executor" disabled={!run.session_id}>Исполнитель</option>
