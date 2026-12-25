@@ -72,6 +72,14 @@ def load_map(shared: Path | None) -> dict:
         raise Unknown("карта связей не читается") from None
 
 
+def known_times(shared: Path | None) -> dict[str, float]:
+    """Время тестов в последнем полном прогоне."""
+    try:
+        return {name: test["time"] for name, test in load_map(shared)["tests"].items()}
+    except Unknown:
+        return {}
+
+
 # --- Разбор кода -----------------------------------------------------------
 
 

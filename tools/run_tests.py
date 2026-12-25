@@ -62,6 +62,7 @@ JOBS = 8
 # Полному набору хватает сил на большее: он длинный, и хвост из дорогих тестов ждать меньше
 FULL_JOBS = 10
 PART = 6        # тестов в части: дорогой класс не должен достаться одному процессу
+COSTLY = 2.0    # секунд: такой тест раздаётся отдельной частью
 CONFIRM = 10    # столько подтверждённых долгих тестов достаточно для провала
 REPEAT = 50     # столько упавших тестов фоновый прогон повторяет в одиночку
 GRACE = 2.0     # сколько ждать стек после срока зависания
@@ -406,8 +407,9 @@ class Run:
             current.kill()
 
 
-def split(tests: list[dict], jobs: int, limit: int = PART) -> list[list[str]]:
-    """Части набора: большие классы вперёд, чтобы в конце не ждать одного."""
+def split(tests: list[dict], jobs: int, limit: int = PART, known: dict[str, float] | None = None) -> list[list[str]]:
+    """Части набора: дорогие вперёд, чтобы в конце не ждать одного. known — время из прошлого полного прогона."""
+    known = known or {}
     groups: dict[str, list[dict]] = {}
     for test in tests:
         groups.setdefault(test["group"], []).append(test)
@@ -415,12 +417,14 @@ def split(tests: list[dict], jobs: int, limit: int = PART) -> list[list[str]]:
     portion = min(limit, len(tests) // jobs + 1)
     # Помеченные как долгие идут первыми и по одному
     for test in tests:
-        if test["slow"] and not test["whole"]:
+        if (test["slow"] or known.get(test["id"], 0) > COSTLY) and not test["whole"]:
             parts.append([test["id"]])
     for group in sorted(groups.values(), key=len, reverse=True):
-        names = [test["id"] for test in group if test["whole"] or not test["slow"]]
+        names = [test["id"] for test in group if test["whole"] or not (test["slow"] or known.get(test["id"], 0) > COSTLY)]
         size = len(names) if group[0]["whole"] else portion
         parts += [names[at:at + size] for at in range(0, len(names), size or 1)]
+    if known:
+        parts.sort(key=lambda names: sum(known.get(name, 1.0) for name in names), reverse=True)
     return parts
 
 
@@ -482,10 +486,11 @@ def check(args, state: Run, root: Path, shared: Path | None) -> int:
     for test in tests.values():
         if test["broken"] is not None:
             state.fail(test["id"], test["broken"])
+    known = run_select.known_times(shared) if not args.names else {}
     ready = [test for test in tests.values() if test["broken"] is None]
     state.total = len(ready)
     print(f"Тестов: {len(ready)}, процессов: {args.jobs}", flush=True)
-    state.execute(split(ready, args.jobs, 1 if args.background else PART), args.jobs, state.times)
+    state.execute(split(ready, args.jobs, 1 if args.background else PART, known), args.jobs, state.times)
     elapsed = time.monotonic() - state.started - state.paused
 
     unstable = repeat_failed(state, tests) if args.background else []
