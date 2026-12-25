@@ -27,9 +27,9 @@ def _run(top: Path, *args: str) -> subprocess.CompletedProcess:
                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-                   cwd=root, check=True, capture_output=True)
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                          cwd=root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
 
 
 class RunTestsTest(unittest.TestCase):
@@ -294,14 +294,17 @@ class SelectionTest(unittest.TestCase):
 
     def test_new_and_changed_tests_run_and_unchecked_lines_are_named(self) -> None:
         self.edit("backend/app.py", "    return 2", "    value = 3\n    return value")
-        self.edit("tests/test_rest.py", "app.other(), 1)", "app.other(), 1, 'другое')")
+        self.edit("tests/test_rest.py", "app.other(), 1)", "app.other(), 1, 'другое')\n    def shared(self): pass")
         (self.top / "tests/test_new.py").write_text(
             "import unittest\nclass New(unittest.TestCase):\n    def test_new(self): pass\n", encoding="utf-8")
         output = self.run_tests()
         self.assertIn("   1  новые или без записи в карте", output)
-        self.assertIn("   1  новые или изменённые", output)
+        # Новый метод теста зовётся как функция app.shared: связь по имени остаётся в своём файле (test_limit),
+        # тесты test_shared.py она не притягивает
+        self.assertIn("   2  новые или изменённые", output)
+        self.assertNotIn("проходят через изменённые строки\n", output)
         self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/backend/app.py: 12–13", output)
-        self.assertIn("тестов 3,", output)
+        self.assertIn("тестов 4,", output)
 
     def test_files_and_programs_lead_to_their_tests(self) -> None:
         self.edit("notes.md", "первая", "другая")
@@ -331,6 +334,68 @@ class SelectionTest(unittest.TestCase):
         output = self.run_tests("--extra", "0")
         self.assertIn("Не запускаются: 107.", output)
         self.assertIn("тестов 6,", output)
+
+    def deliver(self, message: str) -> None:
+        """Внести в `dev` чужую готовую задачу и вернуться к своей копии."""
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", message)
+        _git(self.root, "switch", "task")
+
+    def take_in(self) -> None:
+        """Объединить копию с `dev`, как `dispatch prepare`: файлы новые, а HEAD и история прежние."""
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "merge", "--no-ff", "--no-commit", "dev"], cwd=self.root, capture_output=True)
+        _git(self.root, "merge", "--quit")
+
+    def test_changes_that_came_from_dev_are_not_changes_of_the_task(self) -> None:
+        _git(self.root, "switch", "dev")
+        self.edit("backend/app.py", "LIMIT = 10", "LIMIT = 10 + 0")
+        (self.top / "tests/__init__.py").write_text("COMMON = 1\n", encoding="utf-8")
+        (self.root / "tools").mkdir()
+        (self.root / "tools/run_trace.py").write_text("NEW = 1\n", encoding="utf-8")
+        self.deliver("Чужая задача: инструменты прогона")
+        _git(self.root, "switch", "dev")
+        self.edit("notes.md", "первая", "чужая")
+        self.deliver("Ещё одна чужая задача")
+
+        self.edit("backend/app.py", "    return 1", "    return 1 + 0")
+        _git(self.root, "commit", "-am", "Рабочий снимок")
+        self.take_in()
+        output = self.run_tests()
+        self.assertNotIn("Полный набор", output)
+        self.assertIn("тестов 2,", output, "свой тест строки и тест с неизвестной связью")
+        self.assertIn("+ 0", (self.top / "backend/app.py").read_text(encoding="utf-8").split("def ")[0], "код объединён")
+
+        # Задачу внесли и вернули: проверяется только доработка, новые файлы копии остаются без индекса
+        (self.top / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
+        _git(self.root, "add", "-A")
+        _git(self.root, "commit", "-m", "Снимок сдачи")
+        _git(self.root, "branch", "-f", "dev", _git(
+            self.root, "commit-tree", "HEAD^{tree}", "-p", "dev", "-m", "Задача внесена"))
+        _git(self.root, "reset", "--mixed", "HEAD~2")
+        self.assertIn("Правок относительно интеграционной ветки нет", self.run_tests())
+        self.edit("backend/app.py", "    return 1 + 0", "    return 3")
+        output = self.run_tests(code=1)
+        self.assertIn("тестов 2, упало 1", output)
+        self.assertIn("test_other", output)
+
+    def test_lines_edited_while_resolving_a_conflict_belong_to_the_task(self) -> None:
+        _git(self.root, "switch", "dev")
+        self.edit("backend/app.py", "    return 1", "    return 1 + 0")
+        (self.top / "tests/__init__.py").write_text("COMMON = 1\n", encoding="utf-8")
+        self.deliver("Чужая задача")
+        self.edit("backend/app.py", "    return 1", "    return 0 + 1")
+        _git(self.root, "commit", "-am", "Рабочий снимок")
+        self.take_in()
+        path = self.top / "backend/app.py"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("<<<<<<<", text)
+        path.write_text(text[:text.index("<<<<<<<")] + "    return 5\n" + text[text.index(">>>>>>>"):].split("\n", 1)[1],
+                        encoding="utf-8")
+        output = self.run_tests(code=1)
+        self.assertNotIn("Полный набор", output)
+        self.assertIn("тестов 2, упало 1", output)
+        self.assertIn("test_other", output)
 
     def test_without_a_map_the_whole_suite_runs(self) -> None:
         (self.root / ".git/taskmark-tests/map.json.gz").unlink()

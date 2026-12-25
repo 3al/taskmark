@@ -1,8 +1,9 @@
 """Какие тесты нужны правке: карта «тест → строки» и выбор по ней.
 
 Карту записывает полный прогон: для каждого теста — строки проекта, которые он
-выполнил, и файлы, которые он прочитал. Она привязана к коммиту. Правка задачи
-сравнивается с интеграционной веткой, номера строк переводятся в номера карты.
+выполнил, и файлы, которые он прочитал. Она привязана к коммиту. Копия задачи
+сравнивается с тем коммитом интеграционной ветки, который в неё уже вошёл,
+номера строк переводятся в номера карты.
 """
 
 from __future__ import annotations
@@ -12,8 +13,11 @@ import gzip
 import json
 import os
 import re
+import shutil
 import subprocess
-from collections import Counter, defaultdict
+import tempfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from run_trace import mask
@@ -37,9 +41,9 @@ class Unknown(Exception):
     """Выбрать тесты нельзя, нужен весь набор. Текст — причина."""
 
 
-def git(root: Path, *args: str) -> str:
+def git(root: Path, *args: str, env: dict | None = None) -> str:
     done = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=root, check=True,
-                          stdin=subprocess.DEVNULL, capture_output=True)
+                          stdin=subprocess.DEVNULL, capture_output=True, env=env)
     return done.stdout.decode("utf-8", "replace")
 
 
@@ -140,29 +144,55 @@ def imported(node: ast.AST) -> set[str]:
     return {f"{module}:{item.name}:{item.asname}" for item in node.names}
 
 
+def working_tree(root: Path) -> str:
+    """Дерево Git со всеми файлами папки, новыми тоже. Настоящий индекс не меняется."""
+    with tempfile.TemporaryDirectory(prefix="taskmark-index-") as folder:
+        index = Path(folder) / "index"
+        source = Path(git(root, "rev-parse", "--absolute-git-dir").strip()) / "index"
+        if source.is_file():
+            shutil.copy2(source, index)  # с ним Git не перечитывает неизменённые файлы
+        env = {**os.environ, "GIT_INDEX_FILE": str(index)}
+        git(root, "add", "-A", env=env)
+        return git(root, "write-tree", env=env).strip()
+
+
 # --- Правка ----------------------------------------------------------------
 
 
 class Change:
-    """Правка задачи относительно интеграционной ветки вместе с незакоммиченным."""
+    """Правки самой задачи вместе с незакоммиченными.
+
+    Чужие правки попадают в копию задачи при подготовке сдачи, и история Git об этом
+    не говорит: файлы уже объединены, а HEAD прежний. Поэтому основу ищем по содержимому.
+    Это коммит интеграционной ветки, от которого копия отличается меньше всего: чужое в
+    нём уже есть, а остаток и есть правки задачи, включая разбор конфликтов.
+    """
 
     def __init__(self, root: Path) -> None:
         settings = root / "tasks/.taskboard.json"
         stored = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
+        branch = stored.get("integration_branch") or "dev"
         self.root = root
-        self.base = git(root, "merge-base", "HEAD", stored.get("integration_branch") or "dev").strip()
-        self.files: dict[str, str] = {}
-        parts = git(root, "diff", "--name-status", "--no-renames", "-z", self.base).split("\0")[:-1]
-        self.files.update(zip(parts[1::2], parts[::2]))
-        for name in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")[:-1]:
-            if not name.startswith("tasks/"):
-                self.files[name] = "A"
+        self.tree = working_tree(root)
+        start = git(root, "merge-base", "HEAD", branch).strip()
+        later = git(root, "rev-list", "--first-parent", f"{start}..{branch}").split()
+        commits = [*later, start]
+        with ThreadPoolExecutor(8) as pool:
+            # При равенстве берётся самый свежий: min возвращает первый, а список идёт от новых
+            self.base = commits[min(enumerate(pool.map(self.distance, commits)), key=lambda item: item[1])[0]]
+        parts = git(root, "diff", "--name-status", "--no-renames", "-z", self.base, self.tree).split("\0")[:-1]
+        self.files = {name: status for name, status in zip(parts[1::2], parts[::2]) if not name.startswith("tasks/")}
+
+    def distance(self, commit: str) -> int:
+        """Сколько строк отличает копию от коммита. Двоичный файл считаем за одну."""
+        rows = git(self.root, "diff", "--numstat", "--no-renames", commit, self.tree).splitlines()
+        return sum(int(a) + int(b) if a != "-" else 1 for a, b, _ in (row.split("\t", 2) for row in rows))
 
     def hunks(self, name: str) -> list[tuple[int, int, int, int]]:
         """Изменённые места: начало и длина в основе, начало и длина в рабочем файле."""
         if self.files[name] == "A":
             return [(0, 0, 1, len(self.current(name).splitlines()))]
-        return hunks(git(self.root, "diff", "-U0", "--no-renames", "--no-ext-diff", self.base, "--", name))
+        return hunks(git(self.root, "diff", "-U0", "--no-renames", "--no-ext-diff", self.base, self.tree, "--", name))
 
     def current(self, name: str) -> str:
         path = self.root / name
@@ -359,13 +389,15 @@ class Selection:
         if word.startswith("__") or word.startswith("test_"):
             return
         stem = Path(origin).stem
+        # Метод зовут и без имени модуля. Методы тестов видят только те, кто этот модуль импортирует
+        anywhere = member and not origin.startswith("taskboard/tests/")
         pattern = re.compile(rf"\b{re.escape(word)}\b")
         for name in self.python_files():
             source = None
-            if name != origin and name not in self.sources and not self.mentions(name, word, stem, member):
+            if name != origin and name not in self.sources and not self.mentions(name, word, stem, anywhere):
                 continue
             source = self.source(name)
-            if source is None or name != origin and not member and not any(stem in text for text in source.text):
+            if source is None or name != origin and not anywhere and not any(stem in text for text in source.text):
                 continue
             dotted = re.compile(rf"\.{re.escape(word)}\b") if member and name != origin else pattern
             for line, text in enumerate(source.text, 1):
@@ -391,13 +423,13 @@ class Selection:
                            if name.endswith(".py")]
         return self._files
 
-    def mentions(self, name: str, word: str, stem: str, member: bool) -> bool:
+    def mentions(self, name: str, word: str, stem: str, anywhere: bool) -> bool:
         """Дешёвая проверка до разбора файла. Изменённые в задаче уже разобраны."""
         path = self.root / name
         if not path.is_file():
             return True
         text = path.read_text(encoding="utf-8", errors="replace")
-        return word in text and (member or stem in text)
+        return word in text and (anywhere or stem in text)
 
     def cover(self, units: list[set[str]]) -> None:
         """Набрать тесты на изменённые места: сперва несколько на каждое, потом добор на отведённое время."""
