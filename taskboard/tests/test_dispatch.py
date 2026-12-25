@@ -1045,8 +1045,8 @@ class DispatchTest(unittest.TestCase):
         self.command("resume", "TASK-042", "--request-id", "resume-stale")
         rules.write_text("Новые правила", encoding="utf-8")
         self.worker.tick()
-        self.assertEqual(len(self.codex.sent), 1)
-        self.assertIn("AGENTS.md", json.dumps(self.command("status", "TASK-042"), ensure_ascii=False))
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual((Path(self.state()["cwd"]) / "AGENTS.md").read_text(encoding="utf-8"), "Новые правила")
 
     def deployed_codex(self):
         self.enable()
@@ -1158,30 +1158,283 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual([to for to, _ in self.codex.sent], [session] * 4)
         self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), edited)
 
-    def test_outdated_copy_names_files_without_banners(self):
+    def read(self, folder, name="AGENTS.md"):
+        return (folder / name).read_text(encoding="utf-8")
+
+    def updates(self):
+        return [item["text"] for item in self.dispatch_history()["events"] if item["kind"] == "environment_updated"]
+
+    def deliver(self, session):
+        for operation, text in (("prepare", ""), ("checked", "Проверено"), ("integrate", ""), ("delivered", "Доска запущена")):
+            self.request_run(operation, text, session)
+
+    def hand_over(self, session):
+        self.task("TASK-042", "development")
+        self.deliver(session)
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+
+    def task_changes(self):
+        """Файлы, которые коммит сдачи добавил к ветке проекта."""
+        return self.git("diff", "--name-only", "dev^", "dev").splitlines()
+
+    def test_returned_copy_gets_new_rules_and_executor_rereads_them(self):
         session, cwd = self.launch_with_rules()
-        self.edit_rules(cwd, "CLAUDE.md")
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.hand_over(session)
+        fresh = self.edit_rules(self.tasks.parent)
+        self.git("commit", "-am", "Новые правила")
+        self.command("return", "TASK-042", "Уточни текст", "--request-id", "return-1")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2, self.state())
+        self.assertEqual(self.read(cwd), fresh)
+        self.assertEqual(self.read(cwd, "message.txt"), "правка задачи\n")
+        self.assertEqual(self.updates(), ["Taskmark обновил в рабочей копии файлы из основной папки: AGENTS.md."])
+        self.assertIn(self.updates()[0], json.dumps(self.command("status", "TASK-042"), ensure_ascii=False))
+        prompt = self.codex.sent[1][1]
+        self.assertIn(self.updates()[0] + "\nПеречитай эти файлы целиком", prompt)
+        # Правила больше не менялись: следующее сообщение указания не повторяет.
+        self.task("TASK-042", "development")
+        self.assertEqual(self.resume_stopped(session, "again")["state"], "running")
+        self.assertNotIn("Перечитай эти файлы", self.codex.sent[2][1])
+        self.assertEqual(len(self.updates()), 1)
+        (cwd / "message.txt").write_text("доработка\n", encoding="utf-8")
+        self.deliver(session)
+        self.assertEqual(self.task_changes(), ["message.txt"])
+
+    def test_outdated_rules_update_after_stop_pause_and_question(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+
+        def refreshed(step):
+            self.assertEqual(len(self.codex.sent), step, self.state())
+            self.assertEqual({name: self.read(cwd, name) for name in self.rules},
+                             {name: self.read(self.tasks.parent, name) for name in self.rules})
+            self.assertIn("Перечитай эти файлы", self.codex.sent[-1][1])
+            self.assertEqual(self.read(cwd, "message.txt"), "правка задачи\n")
+
+        self.edit_rules(self.tasks.parent, new="После остановки")
+        self.assertEqual(self.resume_stopped(session, "stopped")["state"], "running")
+        refreshed(2)
+
+        self.pause()
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.edit_rules(self.tasks.parent, "CLAUDE.md", new="После паузы")
+        self.pause(None)
+        self.tick_queue()
+        refreshed(3)
+
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        target = self.open_reply_target(session)
+        self.edit_rules(self.tasks.parent, old="После остановки", new="После вопроса")
+        self.send_reply(target)
+        self.tick_queue()
+        refreshed(4)
+        self.assertIn("Берём синий", self.codex.sent[-1][1])
+        self.assertEqual({to for to, _ in self.codex.sent}, {session})
+
+    def test_outdated_rules_update_after_limit(self):
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            session, cwd = self.launch_with_rules()
+            self.codex.turn(session, "first", "failed")
+            self.codex.threads[session]["turns"][-1]["error"] = {
+                "codexErrorInfo": "usageLimitExceeded", "resetsAt": 1200}
+            self.codex.rate_limits = lambda: {"rateLimits": {"primary": {"usedPercent": 0}}}
+            self.worker.tick()
+            fresh = self.edit_rules(self.tasks.parent)
+            clock.return_value = 1200
+            self.worker.tick()
+            self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2, self.state())
+        self.assertEqual(self.read(cwd), fresh)
+        self.assertIn("Перечитай эти файлы", self.codex.sent[1][1])
+
+    def test_lost_confirmation_after_update_is_not_sent_twice(self):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(self.tasks.parent)
+        self.codex.lose_response = True
+        self.resume_stopped(session, "lost")
+        self.codex.lose_response = False
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "running")
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_uncommitted_and_cancelled_rules_stay_out_of_the_task_commit(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        fresh = self.edit_rules(self.tasks.parent, old="Первое", new="Из баннера")
+        self.assertEqual(self.resume_stopped(session, "banner")["state"], "running")
+        self.assertEqual(self.read(cwd), fresh)
+        self.task("TASK-042", "development")
+        self.request_run("prepare", source=session)
+        self.request_run("checked", "Проверено", session)
+        with self.assertRaisesRegex(HTTPException, "незакоммиченные правки"):
+            self.request_run("integrate", source=session)
+        # Обновление передумали применять: в коммит задачи оно не просочилось.
+        self.git("restore", "AGENTS.md")
+        self.request_run("integrate", source=session)
+        self.assertEqual(self.task_changes(), ["message.txt"])
+        self.assertEqual(self.git("show", "dev:AGENTS.md"), self.rules["AGENTS.md"].strip())
+
+    def test_only_own_lines_of_an_updated_file_reach_the_task_commit(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                if committed:
+                    self.doCleanups()
+                    self.setUp()
+                session, cwd = self.launch_with_rules()
+                self.edit_rules(self.tasks.parent, old="Первое", new="Из баннера")
+                self.resume_stopped(session, "banner")
+                self.edit_rules(cwd)
+                # Своя правка поверх обновления продолжению не мешает.
+                self.assertEqual(self.resume_stopped(session, "own")["state"], "running")
+                self.assertEqual(len(self.codex.sent), 3, self.state())
+                if committed:
+                    self.git("commit", "-am", "Новые правила")
+                else:
+                    self.git("restore", "AGENTS.md")
+                self.task("TASK-042", "development")
+                self.deliver(session)
+                changed = [line for line in self.git("diff", "-U0", "dev^", "dev").splitlines()
+                           if line[0] in "+-" and line[:3] not in ("+++", "---")]
+                self.assertEqual(changed, ["-Последнее", "+Команда из задачи"])
+
+    def test_conflict_keeps_transferred_rules_out_of_the_result(self):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(self.tasks.parent, old="Первое", new="Из баннера")
+        self.resume_stopped(session, "banner")
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.git("restore", "AGENTS.md")
+        (self.tasks.parent / "message.txt").write_text("правка соседа\n", encoding="utf-8")
+        self.git("commit", "-am", "Сосед")
+        self.task("TASK-042", "development")
+        answer = self.request_run("prepare", source=session)
+        self.assertEqual(answer["workspace"]["phase"], "delivery_conflict")
+        (cwd / "message.txt").write_text("обе правки\n", encoding="utf-8")
+        self.deliver(session)
+        self.assertEqual(self.task_changes(), ["message.txt"])
+
+    def test_cancelled_task_with_transferred_rules_is_cleaned(self):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(self.tasks.parent)
+        self.resume_stopped(session, "banner")
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.cancel_fixture()
+        self.tick_queue()
+        self.assertFalse(cwd.exists(), self.command("status", "TASK-042"))
+
+    def test_local_return_updates_rules(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.hand_over(session)
+        fresh = self.edit_rules(self.tasks.parent)
+        self.git("commit", "-am", "Новые правила")
+        returned = self.request_run(local=True, source="other-chat")
+        self.assertEqual(returned["route"], "local")
+        self.assertIn("AGENTS.md", returned["guidance"])
+        self.assertEqual(self.read(cwd), fresh)
+        self.assertEqual(len(self.updates()), 1)
+
+    def test_tracked_environment_follows_the_banner(self):
+        root = self.tasks.parent
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))
+        for folder in (root, root / ".codex"):
+            (folder / ".gitignore").write_text("/tasks/\n" if folder == root else "", encoding="utf-8")
+        skill = ".codex/skills/start-task/SKILL.md"
+        new = ".codex/skills/fix-task/SKILL.md"
+        gone = ".codex/skills/write-vault/SKILL.md"
+        hook = next((root / ".codex/hooks").glob("*.py")).relative_to(root).as_posix()
+        actual = {name: (root / name).read_bytes() for name in (skill, new, hook, ".codex/hooks.json")}
+        # Копия создаётся от версии до баннера: старые навык и хук, лишний навык, нет регистрации.
+        self.git("add", "-A")
+        self.git("commit", "-m", "Окружение в Git")
+        self.request_run(text="Возьми TASK-042")
+        self.worker.tick()
+        session, cwd = self.state()["session_id"], Path(self.state()["cwd"])
+        self.assertFalse((cwd / ".codex/skills").is_symlink())
+        for name in (skill, hook):
+            (cwd / name).write_text("старая версия\n", encoding="utf-8")
+        (cwd / ".codex/hooks.json").write_text("{}\n", encoding="utf-8")
+        (cwd / new).unlink()
+        (cwd / gone).parent.mkdir(exist_ok=True)
+        (cwd / gone).write_text("лишний навык\n", encoding="utf-8")
+        self.git("add", "-A", cwd=cwd)
+        self.git("commit", "-m", "Версия до баннера", cwd=cwd)
+        old = self.git("rev-parse", "HEAD", cwd=cwd)
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_workspaces SET base = ?", (old,))
+        self.git("reset", "--mixed", old)
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+
+        self.assertEqual(self.resume_stopped(session, "banner")["state"], "running", self.state())
+        for name, content in actual.items():
+            self.assertEqual((cwd / name).read_bytes(), content, name)
+        self.assertFalse((cwd / gone).exists())
+        for name in (*actual, gone):
+            self.assertIn(name, self.updates()[0])
+            self.assertIn(name, self.codex.sent[-1][1])
+        self.git("add", "-A")
+        self.git("commit", "-m", "Баннер")
+        self.task("TASK-042", "development")
+        self.deliver(session)
+        self.assertEqual(self.task_changes(), ["message.txt"])
+
+        # Навык изменили обе стороны: правки целы, ход остановлен.
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.task("TASK-042", "testing")
+        self.worker.tick()
+        self.command("return", "TASK-042", "Ещё", "--request-id", "return-skill")
+        self.worker.tick()
+        self.task("TASK-042", "development")
+        with (cwd / skill).open("a", encoding="utf-8") as stream:
+            stream.write("\nправка задачи\n")
+        edited = self.read(cwd, skill)
+        sent = len(self.codex.sent)
+        self.assertEqual(self.resume_stopped(session, "own-skill")["state"], "running")
+        self.assertEqual(len(self.codex.sent), sent + 1)
+        with patch.object(dispatch.dispatch_git.scaffold, "environment_issues", return_value=[]):
+            with (root / skill).open("a", encoding="utf-8") as stream:
+                stream.write("\nправка проекта\n")
+            shown = json.dumps(self.resume_stopped(session, "both-skill"), ensure_ascii=False)
+        self.assertIn(f"Изменились и в задаче, и в основной папке: {skill}.", shown)
+        self.assertEqual(len(self.codex.sent), sent + 1)
+        self.assertEqual(self.read(cwd, skill), edited)
+
+    def test_delivered_result_is_not_updated(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.hand_over(session)
         self.edit_rules(self.tasks.parent)
         self.git("commit", "-am", "Новые правила")
+        self.tick_queue()
+        self.assertEqual(self.read(cwd), self.rules["AGENTS.md"])
+        self.assertEqual(self.updates(), [])
+
+    def test_open_conflict_names_outdated_files_without_banners(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        (self.tasks.parent / "message.txt").write_text("правка соседа\n", encoding="utf-8")
+        self.git("commit", "-am", "Сосед")
+        self.task("TASK-042", "development")
+        self.request_run("prepare", source=session)
+        self.edit_rules(self.tasks.parent)
         # Панель диспетчера показывает причину и не отправляет к баннерам.
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
         self.request_run("refresh", request_id="refresh-stale")
         self.worker.tick()
         event = [item for item in self.dispatch_history()["events"] if item["kind"] == "blocked"][-1]
-        self.assertIn("AGENTS.md", event["details"])
-        self.assertNotIn("баннер", event["action"].lower())
-        shown = json.dumps(self.resume_stopped(session, "stale"), ensure_ascii=False)
+        self.assertIn("Устарели в рабочей папке: AGENTS.md.", event["details"])
+        self.assertNotIn("CLAUDE.md", event["details"])
+        self.assertNotIn("баннер", (event["action"] + event["details"]).lower())
         self.assertEqual(len(self.codex.sent), 1)
-        self.assertIn("Устарели в рабочей папке: AGENTS.md.", shown)
-        self.assertNotIn("CLAUDE.md", shown)
-        self.assertNotIn("баннер", shown.lower())
-        self.assertEqual((cwd / "AGENTS.md").read_text(encoding="utf-8"), self.rules["AGENTS.md"])
-        # Подсказка выполнима: обновление перенесено, работа идёт дальше.
-        (cwd / "AGENTS.md").write_bytes((self.tasks.parent / "AGENTS.md").read_bytes())
-        self.command("resume", "TASK-042", "--request-id", "copied")
-        self.worker.tick()
-        self.assertEqual([to for to, _ in self.codex.sent], [session, session])
+        self.assertEqual(self.read(cwd), self.rules["AGENTS.md"])
+        self.assertEqual(self.updates(), [])
 
     def test_rules_changed_on_both_sides_continue_after_merge(self):
         session, cwd = self.launch_with_rules()
@@ -3599,8 +3852,9 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             with self.subTest(change=key):
                 self.assertNotEqual(text, changed)
                 rules.write_text(text, encoding="utf-8")
-                self.assertEqual(resume(key), 3)
-                self.assertIn("AGENTS.md", json.dumps(self.command("status", "TASK-042"), ensure_ascii=False))
+                sent = len(self.codex.sent)
+                self.assertEqual(resume(key), sent + 1)
+                self.assertEqual((Path(self.state()["cwd"]) / "AGENTS.md").read_text(encoding="utf-8"), text)
 
     def test_dispatcher_stays_visible_until_run_closes(self):
         session = self.launch()

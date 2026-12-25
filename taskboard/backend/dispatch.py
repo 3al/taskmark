@@ -57,6 +57,7 @@ LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "r
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
                 "queue_issue_paused", "queue_issue_resumed")
+ENVIRONMENT_UPDATED = "environment_updated"
 LEAD_ACTIONS = {"refresh", "resume", "return", "withdraw", "recover", "recover-question"}
 RECOVERY_PREFIX = "recovery_"
 RECOVERY = {
@@ -934,6 +935,18 @@ class Store:
         with self.connection() as db:
             return self._workspace(db, tasks_dir, task_id)
 
+    @staticmethod
+    def _used(db, work: dict) -> bool:
+        """Открывал ли исполнитель сессию в этой рабочей копии, в том числе в своём чате."""
+        return db.execute("""
+            SELECT 1 FROM dispatch_runs WHERE cwd = ?
+            AND (session_id IS NOT NULL OR turn_id IS NOT NULL) LIMIT 1
+        """, (work["cwd"],)).fetchone() is not None
+
+    def workspace_used(self, work: dict) -> bool:
+        with self.connection() as db:
+            return self._used(db, work)
+
     def prepare_workspace(self, tasks_dir: Path, task_id: str) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -963,11 +976,7 @@ class Store:
                     SELECT state, resolution, detail FROM dispatch_runs
                     WHERE cwd = ? AND state != 'queued' ORDER BY id DESC LIMIT 1
                 """, (work["cwd"],)).fetchone()
-                started = db.execute("""
-                    SELECT 1 FROM dispatch_runs WHERE cwd = ?
-                    AND (session_id IS NOT NULL OR turn_id IS NOT NULL) LIMIT 1
-                """, (work["cwd"],)).fetchone()
-                if not started and (not prior or (prior["state"] == "failed" and (
+                if not self._used(db, work) and (not prior or (prior["state"] == "failed" and (
                         prior["resolution"] == "environment" or
                         (prior["detail"] or "").startswith("Не удалось проверить окружение:")))):
                     base = dispatch_git.refresh_unstarted(work)
@@ -1281,6 +1290,22 @@ class Store:
             INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, kind, request_id) DO NOTHING
         """, (run_id, kind, text, key, event_time())).rowcount)
+
+    def record_environment(self, run: dict, names: list[str]) -> None:
+        with self.connection() as db:
+            # Ход в ключе связывает обновление со следующим сообщением исполнителю.
+            self._event(db, run["id"], ENVIRONMENT_UPDATED,
+                        "Taskmark обновил в рабочей копии файлы из основной папки: " + ", ".join(names) + ".",
+                        request_id=f"{run['turn_id']}:{uuid4().hex}")
+
+    def environment_note(self, run_id: int, turn_id: str | None) -> str:
+        """Указание исполнителю об обновлениях после хода turn_id."""
+        with self.connection() as db:
+            texts = [row["text"] for row in db.execute("""
+                SELECT text FROM dispatch_events WHERE run_id = ? AND kind = ?
+                AND substr(request_id, 1, length(?)) = ? ORDER BY id
+            """, (run_id, ENVIRONMENT_UPDATED, f"{turn_id}:", f"{turn_id}:"))]
+        return _environment_note(texts)
 
     def observe_participant(self, session: str, state: str, model: str | None = None,
                             chat_name: str | None = None, reasoning_effort: str | None = None) -> None:
@@ -2270,6 +2295,8 @@ DELIVERY_PHASES = {
     "delivered", "confirmed",
 }
 STARTABLE_WORKSPACES = {"working", "ready", "blocked", "delivered", "confirmed"}
+# Здесь окружение копии можно обновить: сданный результат и открытый конфликт не меняются.
+UPDATABLE_WORKSPACES = {"working", "prepared", "publishing", "published", "discard_blocked"}
 
 
 def snapshot(run: dict | None) -> dict | None:
@@ -2849,22 +2876,30 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
         if not source or harness not in LEAD_HARNESSES or not ADAPTERS[harness].trusted(tasks_dir.parent):
             raise DispatchError("Для поручения откройте Codex или Claude Code в доверенной папке проекта.")
         attach_lead(harness, source, tasks_dir)
+        updated = []
         try:
-            work = store.prepare_workspace(tasks_dir, task_id)
+            store.prepare_workspace(tasks_dir, task_id)
+            work = store.workspace(tasks_dir, task_id)
             # У --local нет фонового запуска, который мог бы остановить выдачу.
             if local:
-                dispatch_git.check_instructions(tasks_dir, Path(work["cwd"]), harness, work=work)
+                updated = dispatch_git.check_instructions(
+                    tasks_dir, Path(work["cwd"]), harness, work=work,
+                    transfer=work["phase"] in UPDATABLE_WORKSPACES and store.workspace_used(work))
             run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local,
                                 lead_harness=harness, harness=executor_harness)
         except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
             raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
+        if updated:
+            store.record_environment(run, updated)
     if source and run["session_id"] == source:
         if work is not None:
             try:
                 process.ensure()
             except OSError as exc:
                 raise DispatchError("Рабочая папка сохранена. Диспетчер недоступен.", 503) from exc
-            return {"route": "local", "cwd": work["cwd"], "branch": work["branch"]}
+            note = store.environment_note(run["id"], run["turn_id"]).strip()
+            return {"route": "local", "cwd": work["cwd"], "branch": work["branch"],
+                    **({"guidance": note} if note else {})}
         return {"route": "local"}  # Поручение, выданное до появления рабочих копий.
     if run["queue_id"] is not None and run["source_session_id"] != source:
         raise DispatchError("Задача уже выдана ведущему чату прохода по очереди.")
@@ -3331,6 +3366,13 @@ def _is_offramp(work: dict) -> bool:
     return pipeline.is_offramp(task["meta"].get("status", ""))
 
 
+def _environment_note(texts: list[str]) -> str:
+    if not texts:
+        return ""
+    return ("\n\n" + "\n".join(texts) + "\nПеречитай эти файлы целиком с диска до продолжения: прежние версии устарели. "
+            "Это не правка задачи. Не отменяй и не коммить её, при сдаче Taskmark учтёт это сам.")
+
+
 def _reply_text(reply: dict) -> str:
     # Среда может не вернуть ID сообщения после потери подтверждения,
     # поэтому попытка названа и в самом тексте.
@@ -3512,7 +3554,8 @@ class Worker:
         if (changed or queued) and self.on_change is not None:
             self.on_change()
 
-    def _environment_problem(self, run: dict) -> str | None:
+    def _environment_problem(self, run: dict, *, returning: bool = False) -> str | None:
+        """Сверить окружение перед ходом. Отставшие файлы начатой работы обновляются здесь же."""
         tasks = Path(run["tasks_dir"])
         try:
             # Переключатель управляет новыми поручениями, начатую работу доводим до конца.
@@ -3525,7 +3568,14 @@ class Worker:
             cwd = Path(run["cwd"])
             if work and dispatch_git.verify(work) != cwd:
                 return "Рабочая папка поручения изменилась. Сверьте запуск."
-            dispatch_git.check_instructions(tasks, cwd, run["harness"], any_mode=started, work=work)
+            updatable = bool(started and work and (work["phase"] in UPDATABLE_WORKSPACES
+                                                   or returning and work["phase"] == "delivered"))
+            updated = dispatch_git.check_instructions(tasks, cwd, run["harness"], any_mode=started, work=work,
+                                                      transfer=updatable)
+            if updated:
+                self.store.record_environment(run, updated)
+                if self.on_change is not None:
+                    self.on_change()
         except (dispatch_git.WorkspaceError, OSError, ValueError) as exc:
             return f"Не удалось проверить окружение: {exc}"
         return None
@@ -3590,7 +3640,7 @@ class Worker:
         else:
             self.store.update(run_id, state="starting", session_id=session, detail=None)
         try:
-            turn_id = self._agent(run).send(session, _prompt(run))
+            turn_id = self._agent(run).send(session, _prompt(run) + self.store.environment_note(run_id, run["turn_id"]))
         except Rejected:
             self._fail(run, f"{agent_name(run)} отклонил запуск хода.")
         except Unavailable:
@@ -3966,8 +4016,7 @@ class Worker:
         if self.store.move_lead_event(event["id"], event["delivery"], "inbox", event["source_session_id"]) and self.on_change is not None:
             self.on_change()
 
-    @staticmethod
-    def _lead_prompt(run: dict, action: dict) -> str:
+    def _lead_prompt(self, run: dict, action: dict) -> str:
         task_id = run["task_id"]
         if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
             instruction = (f"Лимит {agent_name(run)} восстановлен. Продолжи в этой сессии с сохранённого шага. "
@@ -3997,7 +4046,8 @@ class Worker:
         else:
             instruction = ("Пользователь просит продолжить прерванную работу в этой сессии. "
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
-        return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}"
+        return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}" + self.store.environment_note(
+            run["id"], run["turn_id"])
 
     @staticmethod
     def _may_deliver(run: dict) -> bool:
@@ -4026,10 +4076,9 @@ class Worker:
             return False
         latest = snapshot.latest
         kind = action["kind"]
-        message = self._lead_prompt(run, action)
         state = action["state"]
         if state == "verifying":
-            turn = snapshot.input_turn(message)
+            turn = snapshot.input_turn(self._lead_prompt(run, action))
             if turn:
                 self.store.update_lead_action(action, "started", turn.id)
                 self._confirm_turn(run, turn.id)
@@ -4076,7 +4125,7 @@ class Worker:
                     or not self._agent(run).trusted(tasks_dir.parent)):
                 self.store.update_lead_action(action, "failed", detail="Автономное продолжение стало недоступно.")
                 return False
-        problem = self._environment_problem(run)
+        problem = self._environment_problem(run, returning=kind == "return")
         if problem:
             self.store.update_lead_action(action, "failed", detail=problem)
             return False
@@ -4090,7 +4139,8 @@ class Worker:
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            turn_id = self._agent(run).send(run["session_id"], message, permissions=permissions)
+            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
+                                            permissions=permissions)
         except SessionBusy:
             self.store.update_lead_action(action, "queued")
         except Rejected as exc:
@@ -4120,7 +4170,7 @@ class Worker:
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )
             if reply["state"] == "verifying":
-                turn = snapshot.input_turn(message)
+                turn = snapshot.input_turn(message + self.store.environment_note(run["id"], run["turn_id"]))
                 if turn:
                     if self.store.set_reply_state(reply, "delivered"):
                         self._confirm_turn(run, turn.id)
@@ -4147,7 +4197,8 @@ class Worker:
                 claimed = self.store.claim_reply(reply)
                 if not claimed:
                     continue
-                turn_id = self._agent(run).send(run["session_id"], message)
+                turn_id = self._agent(run).send(
+                    run["session_id"], message + self.store.environment_note(run["id"], run["turn_id"]))
             except SessionBusy:
                 self.store.set_reply_state(reply, "queued")
                 return True
@@ -4178,7 +4229,8 @@ class Worker:
             state = message["state"]
             if state == "verifying":
                 expected = message["delivery_turn"] or (message["attempt_turn"] if message["steered"] else None)
-                accepted = snapshot.message_turn(message, expected)
+                note = "" if message["steered"] else self.store.environment_note(run["id"], message["attempt_turn"])
+                accepted = snapshot.message_turn({**message, "text": message["text"] + note}, expected)
                 if accepted:
                     changed |= self.store.update_message(message, "delivered", accepted)
                     message["delivery_turn"] = accepted
@@ -4290,6 +4342,8 @@ class Worker:
         if not self.store.claim_message(message, turn.id, active):
             return False
         session_id = message["session_id"]
+        if not active:
+            message = {**message, "text": message["text"] + self.store.environment_note(run["id"], turn.id)}
         try:
             turn_id = self._agent(run).send_message(session_id, message, turn.id if active else None)
         except (Rejected, NotSent):

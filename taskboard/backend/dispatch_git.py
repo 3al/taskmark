@@ -23,6 +23,9 @@ CACHE_FILES = {
     "__pycache__": re.compile(r"[^/]+\.py[co]"),
     ".pytest_cache": re.compile(r"\.gitignore|CACHEDIR\.TAG|README\.md|v/(?:[^/.]+/)*[^/.]+"),
 }
+# Коммит с версиями файлов окружения, которые Taskmark сам перенёс в эту копию.
+# Ссылка принадлежит рабочей копии и исчезает вместе с ней.
+TRANSFERRED = "refs/worktree/taskmark-environment"
 CLEANUP_BUSY_DETAIL = "Очистка ждёт освобождения рабочей папки. Закройте приложение, которое её удерживает."
 
 
@@ -240,15 +243,87 @@ def _committed_text(cwd: Path, revision: str, name: str) -> str | None:
     return None if result.returncode else result.stdout.removeprefix("\ufeff")
 
 
-def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False,
-                       work: dict | None = None) -> None:
-    """Сверить поставку и видимые исполнителю файлы без обновления проекта.
+def _transferred(cwd: Path) -> dict[str, tuple[str, str]]:
+    """Перенесённые Taskmark файлы: имя → режим и blob. Удалённый файл отмечен нулями."""
+    if git(cwd, "rev-parse", "--verify", "--quiet", TRANSFERRED, check=False).returncode:
+        return {}
+    fields = git(cwd, "diff-tree", "-r", "-z", "--no-renames", TRANSFERRED + "^", TRANSFERRED).stdout.split("\0")
+    return {name: (entry.split()[1], entry.split()[3]) for entry, name in zip(fields[::2], fields[1::2])}
 
-    work — рабочая копия поручения: по её базе правка правил, сделанная самой
-    задачей, отличается от отставания копии.
+
+def _forget_transfer(cwd: Path) -> None:
+    git(cwd, "update-ref", "-d", TRANSFERRED)
+
+
+def _overlay(cwd: Path, base: str, changes: dict[str, tuple[str, str]]) -> str:
+    """Коммит поверх base, где файлы changes заменены указанными версиями."""
+    index = cwd / value(cwd, "rev-parse", "--git-path", f"taskmark-index-{uuid4().hex}")
+    try:
+        git(cwd, "read-tree", base, index=index)
+        git(cwd, "update-index", "-z", "--index-info", index=index,
+            data="".join(f"{mode} {blob}\t{name}\0" for name, (mode, blob) in changes.items()))
+        tree = git(cwd, "write-tree", index=index).stdout.strip()
+    finally:
+        index.unlink(missing_ok=True)
+    return commit(cwd, tree, base, "Окружение из основной папки")
+
+
+def _task_base(work: dict) -> str:
+    """База, относительно которой в копии остаются только правки самой задачи."""
+    cwd, base = Path(work["cwd"]), included_base(work)
+    changes = _transferred(cwd)
+    return _overlay(cwd, base, changes) if changes else base
+
+
+def _transfer(work: dict, names: list[str]) -> None:
+    """Обновить файлы окружения в копии. Версия запоминается, чтобы не попасть в коммит задачи."""
+    cwd, root = Path(work["cwd"]), Path(work["tasks_dir"]).parent
+    base, changes = included_base(work), _transferred(cwd)
+    for name in names:
+        if os.path.realpath(cwd / name) != str(cwd / name):
+            raise WorkspaceError(f"Файл окружения перенаправлен ссылкой: {name}.")
+        if (root / name).is_file():
+            entry = value(cwd, "ls-tree", base, "--", name).split()
+            blob = value(cwd, "hash-object", "-w", f"--path={name}", "--", str(root / name))
+            changes[name] = (entry[0] if entry else "100644", blob)
+        else:
+            changes[name] = ("0", "0" * len(base))
+    # Запись раньше файлов: после обрыва копия выглядит отставшей, а не правленной задачей.
+    git(cwd, "update-ref", TRANSFERRED, _overlay(cwd, base, changes))
+    for name in names:
+        if (root / name).is_file():
+            (cwd / name).parent.mkdir(parents=True, exist_ok=True)
+            (cwd / name).write_bytes((root / name).read_bytes())
+        else:
+            (cwd / name).unlink(missing_ok=True)
+
+
+def _undo_transfer(cwd: Path, tree: str) -> None:
+    """Вернуть перенесённым файлам версию из tree. Файлы, которые потом правили, остаются."""
+    for name, (_mode, blob) in _transferred(cwd).items():
+        path = cwd / name
+        current = value(cwd, "hash-object", f"--path={name}", "--", str(path)) if path.is_file() else "0" * len(blob)
+        if current != blob:
+            continue
+        if value(cwd, "ls-tree", tree, "--", name):
+            git(cwd, "restore", f"--source={tree}", "--worktree", "--", name)
+        else:
+            path.unlink(missing_ok=True)
+    _forget_transfer(cwd)
+
+
+def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False,
+                       work: dict | None = None, transfer: bool = False) -> list[str]:
+    """Сверить поставку и видимые исполнителю файлы.
+
+    work — рабочая копия поручения: по её базе правка окружения, сделанная
+    самой задачей, отличается от отставания копии.
 
     any_mode — работа уже начата: расхождения, которые целиком объясняет
     переключатель автономности, её не останавливают.
+
+    transfer — обновить в копии файлы из Git, которые отстали от основной
+    папки, если остальное в порядке. Возвращает имена обновлённых файлов.
     """
     root = tasks.parent
     cfg = config.load_project_config(tasks)
@@ -275,46 +350,62 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
             continue
         label = labels.get(issue["part"], "Скрипты")
         groups.setdefault(label, []).extend(issue["names"])
-    hints = ["Попросите пользователя проверить баннеры."] if groups else []
-    rules = {root / name for name in ("AGENTS.md", "CLAUDE.md")
+    paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
              if (root / name).exists() or (cwd / name).exists()}
-    paths = set(rules)
+    # Эти файлы сверяются только ради обновления: сами по себе работу они не останавливают.
+    optional = set()
+    registration = set()
     if selected:
-        missing = scaffold.hooks_unregistered(cwd, cfg)
-        if missing:
-            groups["Регистрация хуков в рабочей копии"] = missing
-            hints = ["Попросите пользователя проверить баннеры."]
+        registration = {root / name for name in scaffold.hooks_unregistered(cwd, cfg)}
         parts = ["skills", "hooks"]
         if selected["opencode"]:
             parts.append("commands")
         for part in parts:
             paths.update(path for _, path, _ in scaffold.part_targets(root, part, cfg))
-    base, outdated, both = None, [], []
-    for path in sorted(paths):
-        relative = path.relative_to(root)
-        copy = cwd / relative
-        if not path.is_file() and not copy.is_file() and selected:
+        if transfer:
+            optional = {root / path.relative_to(cwd) for path in scaffold.removable_files(cwd, cfg)}
+            optional = {path for path in optional if not path.exists()}
+            if scaffold.uses_vault(root, cfg):
+                optional.update(path for _, path, _ in scaffold.part_targets(root, "vault", cfg)
+                                if (cwd / path.relative_to(root)).is_file())
+    revisions, outdated, both = None, [], []
+    for path in sorted(paths | optional | registration):
+        name = path.relative_to(root).as_posix()
+        copy = cwd / name
+        if not path.is_file() and not copy.is_file() and selected and path not in registration:
             continue  # Отсутствие в поставке уже перечислено выше.
         current, copied = _text(path), _text(copy)
 
         def same(other: str | None) -> bool:
             return current == other or (any_mode and scaffold.differ_by_mode(root, path, current, other, cfg))
 
-        if current is not None and same(copied):
+        if current is not None and same(copied) and path not in registration:
             continue
-        # Без файла правил исполнителю работать нельзя, даже если его удалила сама задача.
-        if work and path in rules and copied is not None:
-            base = base or included_base(work)
-            original = _committed_text(cwd, base, relative.as_posix())
-            if same(original):
-                continue  # Основная папка прежняя, правку внесла задача.
-            if original is not None:
-                (outdated if copied == original else both).append(str(relative))
+        if work and current != copied and (transfer or path not in registration):
+            if revisions is None:
+                moved = _transferred(cwd)
+                revisions = [included_base(work)]
+            known = [_committed_text(cwd, revision, name)
+                     for revision in ([TRANSFERRED] if name in moved else []) + revisions]
+            if copied in known and (copied is not None or (
+                    transfer and git(cwd, "check-ignore", "-q", "--", name, check=False).returncode)):
+                outdated.append(name)
                 continue
-        groups.setdefault("Расхождения в рабочей копии", []).append(str(relative))
+            if copied is not None and path not in registration and any(map(same, known)):
+                continue  # Основная папка прежняя, правку внесла задача.
+            if copied is not None and any(text is not None for text in known):
+                both.append(name)
+                continue
+        if path in registration:
+            groups.setdefault("Регистрация хуков в рабочей копии", []).append(name)
+        elif path not in optional:
+            groups.setdefault("Расхождения в рабочей копии", []).append(name)
+    hints = []
+    if set(groups) - {"Расхождения в рабочей копии"}:
+        hints.append("Попросите пользователя проверить баннеры.")
     if "Расхождения в рабочей копии" in groups:
         hints.append("Сверьте обе папки перед повтором.")
-    if outdated:
+    if outdated and not transfer:
         groups["Устарели в рабочей папке"] = outdated
         hints.append("Перенесите обновление этих файлов из основной папки в рабочую и повторите." if any_mode else
                      f"Зафиксируйте обновление этих файлов в ветке «{_branch_name(work)}» и повторите.")
@@ -327,6 +418,9 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
         details = "\n".join(f"{label}: {', '.join(dict.fromkeys(names))}."
                             for label, names in groups.items())
         raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n{' '.join(hints)}")
+    if outdated:
+        _transfer(work, outdated)
+    return outdated
 
 
 def refresh_unstarted(work: dict) -> str:
@@ -402,6 +496,17 @@ def commit(cwd: Path, tree: str, parent: str, message: str) -> str:
     return git(cwd, "commit-tree", tree, "-p", parent, data=message + "\n").stdout.strip()
 
 
+def _incoming(cwd: Path, tip: str, source: str) -> str:
+    """Вершина ветки проекта для слияния со снимком задачи.
+
+    У снимка с перенесённым окружением своя база. Вершина с тем же родителем
+    показывает Git, что перенесённые файлы задача не меняла.
+    """
+    if not _transferred(cwd):
+        return tip
+    return commit(cwd, value(cwd, "rev-parse", tip + "^{tree}"), head(cwd, source + "^"), "Ветка проекта")
+
+
 def prepare(work: dict) -> tuple[str, str, str | None]:
     """Вычислить результат слияния в Git; конфликт оставляет ветку проекта нетронутой."""
     cwd = verify(work)
@@ -409,8 +514,8 @@ def prepare(work: dict) -> tuple[str, str, str | None]:
     tip = head(root, work["target"])
     if snapshot(work) != work["review_tree"]:
         raise WorkspaceError("Рабочие файлы изменились после проверки. Передайте результат на проверку заново.")
-    source = commit(cwd, work["review_tree"], included_base(work), f"{work['task_id']}: рабочий снимок")
-    merged = git(cwd, "merge-tree", "--write-tree", tip, source, check=False)
+    source = commit(cwd, work["review_tree"], _task_base(work), f"{work['task_id']}: рабочий снимок")
+    merged = git(cwd, "merge-tree", "--write-tree", _incoming(cwd, tip, source), source, check=False)
     if merged.returncode not in {0, 1} or not merged.stdout.splitlines():
         raise WorkspaceError("Git не смог сравнить правки. Нужен Git с поддержкой merge-tree --write-tree.")
     return tip, source, merged.stdout.splitlines()[0] if merged.returncode == 0 else None
@@ -421,14 +526,15 @@ def open_conflict(work: dict) -> None:
     _check_incoming(work, work["merge_tip"])
     merging = git(cwd, "rev-parse", "--verify", "MERGE_HEAD", check=False)
     if merging.returncode == 0:
-        if merging.stdout.strip() != work["merge_tip"]:
+        if value(cwd, "rev-parse", "MERGE_HEAD^{tree}") != value(cwd, "rev-parse", work["merge_tip"] + "^{tree}"):
             raise WorkspaceError("В папке задачи уже начато другое слияние.")
         return
     if snapshot(work) != work["review_tree"]:
         raise WorkspaceError("Рабочие файлы изменились после проверки.")
     git(cwd, "reset", "--soft", work["source_commit"])
     git(cwd, "read-tree", work["review_tree"])
-    result = git(cwd, "merge", "--no-ff", "--no-commit", work["merge_tip"], check=False)
+    result = git(cwd, "merge", "--no-ff", "--no-commit",
+                 _incoming(cwd, work["merge_tip"], work["source_commit"]), check=False)
     if result.returncode and not value(cwd, "ls-files", "-u"):
         raise WorkspaceError("Git не удалось открыть конфликт в рабочей папке задачи.")
 
@@ -440,6 +546,7 @@ def stage_delivery(work: dict) -> str:
     _check_incoming(work, target_tree)
     current = snapshot(work)
     if current == target_tree:
+        _forget_transfer(cwd)
         return target_tree
     if current != work["review_tree"]:
         raise WorkspaceError("Файлы изменились во время подготовки. Рабочие правки сохранены.")
@@ -448,6 +555,7 @@ def stage_delivery(work: dict) -> str:
     # Без сверки с диском Git считает файлы изменёнными и отказывается их обновить.
     git(cwd, "update-index", "-q", "--refresh", check=False)
     git(cwd, "read-tree", "-m", "-u", work["review_tree"], target_tree)
+    _forget_transfer(cwd)
     return target_tree
 
 
@@ -457,6 +565,7 @@ def finish_conflict(work: dict) -> str:
     if git(cwd, "rev-parse", "--verify", "MERGE_HEAD", check=False).returncode == 0:
         git(cwd, "merge", "--quit")
     git(cwd, "read-tree", merged)
+    _forget_transfer(cwd)
     return merged
 
 
@@ -498,6 +607,8 @@ def cleanup(work: dict, *, idle_server=None) -> None:
             if not _shared_link(shared, tasks_dir):
                 # Очистка могла прерваться после снятия ссылки.
                 _link_tasks(shared, tasks_dir)
+            if snapshot(work) != work["review_tree"]:
+                _undo_transfer(cwd, work["review_tree"])
             current_tree = snapshot(work)
             if current_tree != work["review_tree"]:
                 reason = "Рабочая папка сохранена: в ней есть правки после приёмки."
@@ -690,6 +801,7 @@ def discard_cancelled(work: dict) -> None:
             raise WorkspaceError("Ветка или регистрация рабочей папки изменилась.")
         shared = cwd / tasks_dir.name
         has_link = _shared_link(shared, tasks_dir)
+        _undo_transfer(cwd, "HEAD")
         files = _local_status(cwd, shared, has_shared_link=has_link)
         ignored = _ignored_file(files)
         if ignored is not None:

@@ -1389,6 +1389,11 @@ def _extra_targets(project_root: Path,
     return out
 
 
+def removable_files(project_root: Path, cfg: dict | None = None) -> list[Path]:
+    """Развёрнутые файлы, которые баннер предлагает убрать целиком."""
+    return [path for part, _name, path in _extra_targets(project_root, cfg) if part != "rules"]
+
+
 def _foreign_rules_targets(project_root: Path, cfg: dict | None = None
                            ) -> list[tuple[str, Path, int, int, str]]:
     """(имя, путь, начало, конец, заголовок) посторонних секций в файлах правил.

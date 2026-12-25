@@ -188,6 +188,25 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertEqual(self.state()["session_id"], session)
         self.assertIn("Команда из задачи", (cwd / "CLAUDE.md").read_text(encoding="utf-8"))
 
+    def test_outdated_rules_are_updated_before_the_next_turn(self):
+        rules = self.tasks.parent / "CLAUDE.md"
+        rules.write_text("Правила проекта\n", encoding="utf-8")
+        self.git("add", "CLAUDE.md")
+        self.git("commit", "-m", "Правила")
+        session = self.launch("ОБРЫВ")
+        cwd = Path(self.until(lambda run: run["state"] == "failed")["cwd"])
+        self.task("TASK-042", "development")
+        rules.write_text("Новые правила\n", encoding="utf-8")
+        self.request_run("resume", request_id="new-rules")
+        self.until(lambda run: len(self.transcript()) == 2 and run["state"] == "idle")
+        self.assertEqual((cwd / "CLAUDE.md").read_text(encoding="utf-8"), "Новые правила\n")
+        note = "файлы из основной папки: CLAUDE.md.\nПеречитай эти файлы целиком"
+        self.assertIn(note, self.transcript()[1]["text"])
+        self.send_reply(self.ask(session))
+        self.until(lambda run: len(self.transcript()) == 3 and run["state"] == "waiting")
+        self.assertNotIn("Перечитай эти файлы", self.transcript()[2]["text"])
+        self.assertEqual(self.state()["session_id"], session)
+
     def test_reasons_are_visible_and_nothing_is_repeated(self):
         for text, expected in (("ОТКАЗ", "Bash"), ("ЛИМИТ", "Лимит исчерпан"),
                                ("НЕ_ЗАПУСТИЛСЯ", "Команда запуска недоступна")):
