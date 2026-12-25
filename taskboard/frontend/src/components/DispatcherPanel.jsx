@@ -163,41 +163,190 @@ function Hint({ label, symbol, className = '', children, onActivate }) {
   )
 }
 
-function Queue({ queue, project, onOpenTask, children }) {
+const PASS_MODES = { automatic: 'автоматический', confirm: 'с подтверждением' }
+const inRevision = run => run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
+
+// Что держит проход. Обычный ход словом не называем
+function passStatus({ state, detail, candidate, occupant }, runs, taken) {
+  const busy = occupant && runs.find(run => run.run_id === occupant.run_id)
+  if (state === 'paused') {
+    const reason = detail?.replace(/^Выдача приостановлена\.\s*/, '')
+    return { warn: true, text: 'Приостановлен. ' + (reason
+      || (occupant ? 'Текущая задача завершится, новые не начнутся' : 'Новые задачи не начнутся')) }
+  }
+  if (state === 'confirming') {
+    const now = occupant && `. Сейчас ${busy && inRevision(busy) ? 'дорабатывается' : 'выполняется'} ${occupant.task_id}`
+    return { warn: true, text: `Следующая ${candidate}, нужно ваше согласие${now || ''}` }
+  }
+  if (state === 'approved') {
+    return { text: `Запуск ${candidate} подтверждён` + (occupant ? `. Ожидается завершение ${occupant.task_id}` : '') }
+  }
+  if (detail) return { warn: true, text: detail }
+  if (occupant && !taken.some(run => run.run_id === occupant.run_id)) {
+    return { text: `Следующая начнётся после ${occupant.task_id}` }
+  }
+  return null
+}
+
+function PassTasks({ label, className, tasks, onOpen }) {
+  if (!tasks.length) return null
+  return (
+    <details className={`dispatcher-pass-tasks ${className || ''}`}>
+      <summary>{label}: {tasks.length}</summary>
+      <ul>
+        {tasks.map(task => (
+          <li key={task.id}>
+            <TaskLink id={task.id} onOpen={onOpen} />
+            <span>{task.title}</span>
+            {task.state === 'other' && <small>{task.detail}</small>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
+}
+
+// Контейнер прохода: взятые задачи внутри, остальные остаются в To Do
+function QueuePass({ queue, runs, taken, onOpen, onShowQueue, children }) {
+  const { id, all_tasks, members, counts, started, max_tasks } = queue.composition
+  const status = passStatus(queue, runs, taken)
+  const launches = `запусков ${started}${max_tasks != null ? ` из ${max_tasks}` : ''}`
+  const summary = all_tasks ? `Вся очередь · ${launches}`
+    : `Принято ${counts.accepted} из ${members.length}${max_tasks != null ? ` · ${launches}` : ''}`
+  const visible = new Set(taken.map(run => run.task_id))
+  const accepted = members.filter(task => task.state === 'accepted')
+  const outside = members.filter(task => task.state === 'other' && !visible.has(task.id))
+  const waiting = members.filter(task => task.state === 'waiting').length
+  const tones = taken.map(run => (STATES[badgeState(run)] || STATES.unknown)[1])
+  const marks = [
+    ...accepted.map(() => 'accepted'),
+    ...tones.filter(tone => tone === 'green'),
+    ...tones.filter(tone => tone !== 'green'),
+  ].slice(0, members.length)
+  return (
+    <section className="dispatcher-pass" aria-label={`Проход №${id}`}>
+      <header>
+        <div className="dispatcher-pass-title">
+          <strong>Проход №{id}</strong>
+          <span>{PASS_MODES[queue.mode]}</span>
+          <Hint label="О проходе">
+            {queue.request && <span className="dispatcher-pass-request">Исходная просьба: {queue.request}</span>}
+            {QUEUE_MODES[queue.mode][1]}
+          </Hint>
+        </div>
+        {!all_tasks && (
+          <div className="dispatcher-pass-bar" aria-hidden="true">
+            {members.map((task, index) => <i key={task.id} data-tone={marks[index]} />)}
+          </div>
+        )}
+        <p>{summary}</p>
+        {status && <p className={status.warn ? 'dispatcher-pass-warning' : undefined}>{status.text}</p>}
+      </header>
+      {children}
+      <PassTasks label="✓ Принятые" className="dispatcher-pass-accepted" tasks={accepted} onOpen={onOpen} />
+      <PassTasks label="Вне To Do" tasks={outside} onOpen={onOpen} />
+      {(all_tasks || waiting > 0) && (
+        <button type="button" className="dispatcher-pass-more" onClick={onShowQueue}>
+          {all_tasks ? 'Очередь To Do' : `Ещё ${waiting} в To Do`} <span aria-hidden="true">↓</span>
+        </button>
+      )}
+    </section>
+  )
+}
+
+function TaskLink({ id, onOpen }) {
+  return (
+    <button type="button" className="dispatcher-task-link" aria-label={`Открыть ${id}`}
+            aria-haspopup="dialog" onClick={() => onOpen(id)}>
+      {id.replace(/^TASK-/, '')}
+    </button>
+  )
+}
+
+function QueueTasks({ tasks, candidate, onOpen }) {
+  return (
+    <ol>
+      {tasks.map(task => (
+        <li key={task.id} data-next={task.id === candidate || undefined}>
+          <TaskLink id={task.id} onOpen={onOpen} />
+          <span>{task.title}</span>
+          <span className="dispatcher-marks">
+            {!!task.blocked_by?.length && <Hint label="Блокировка" symbol="⛔" className="dispatcher-block-mark">
+              Ждёт {task.blocked_by.join(', ')}
+            </Hint>}
+            {task.paused && <Hint label="Пауза" symbol={<PauseMark />}>
+              {task.paused}
+            </Hint>}
+          </span>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+function Queue({ project, grouped, selected, onSelect, onOpenTask }) {
+  const { queue, runs, name } = project
+  const [onlyPass, setOnlyPass] = useState(false)
+  const list = useRef(null)
+  const bracket = useRef(null)
+  const { composition } = queue
+  // Разовый запуск выглядит как отдельное поручение
+  const pass = composition && queue.mode !== 'once'
+  const members = new Map(pass ? composition.members.map(task => [task.id, task.state]) : [])
+  const taken = runs.filter(run => members.has(run.task_id) && members.get(run.task_id) !== 'waiting')
+  const separate = runs.filter(run => !taken.includes(run))
+  const limited = pass && !composition.all_tasks
+  const own = limited ? queue.tasks.filter(task => ['waiting', 'open'].includes(members.get(task.id))) : []
+  const rest = queue.tasks.filter(task => !own.includes(task))
+  const filtered = limited && onlyPass
   const [mode, description] = QUEUE_MODES[queue.mode] || QUEUE_MODES.once
+  const open = id => onOpenTask(name, id)
+  const assignments = items => items.map(run => (
+    <Assignment key={run.run_id} project={name} run={run} selected={run.run_id === selected} onSelect={onSelect} />
+  ))
+  function showQueue() {
+    list.current.open = true
+    list.current.querySelector('summary').focus({ preventScroll: true })
+    ;(bracket.current || list.current).scrollIntoView({ block: 'start' })
+  }
   return (
     <>
-      <Hint label={mode} symbol={mode} className="dispatcher-mode">{description}</Hint>
-      {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
-      {queue.state === 'confirming' && <p className="dispatcher-queue-state">Ждёт подтверждения следующей задачи</p>}
-      {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
-      {children}
-      <details className="dispatcher-queue">
+      {pass ? (
+        <QueuePass queue={queue} runs={runs} taken={taken} onOpen={open} onShowQueue={showQueue}>
+          {!grouped && taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(taken)}</div>}
+        </QueuePass>
+      ) : <>
+        <Hint label={mode} symbol={mode} className="dispatcher-mode">{description}</Hint>
+        {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
+        {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
+      </>}
+      {!grouped && separate.length > 0 && <>
+        {pass && <h5>Отдельные поручения</h5>}
+        {assignments(separate)}
+      </>}
+      <details ref={list} className="dispatcher-queue">
         <summary>
           To Do <span>{countText(queue.total || 0, 'задача', 'задачи', 'задач')}</span>
         </summary>
         <p>Доступно {queue.available || 0} · стоят {queue.stalled || 0}</p>
-        {queue.tasks.length ? (
-          <ol>
-            {queue.tasks.map(task => (
-              <li key={task.id}>
-                <button type="button" className="dispatcher-task-link" aria-label={`Открыть ${task.id}`}
-                        aria-haspopup="dialog" onClick={() => onOpenTask(project, task.id)}>
-                  {task.id.replace(/^TASK-/, '')}
-                </button>
-                <span>{task.title}</span>
-                <span className="dispatcher-marks">
-                  {!!task.blocked_by?.length && <Hint label="Блокировка" symbol="⛔" className="dispatcher-block-mark">
-                    Ждёт {task.blocked_by.join(', ')}
-                  </Hint>}
-                  {task.paused && <Hint label="Пауза" symbol={<PauseMark />}>
-                    {task.paused}
-                  </Hint>}
-                </span>
-              </li>
-            ))}
-          </ol>
-        ) : <p className="mt-2 text-xs text-zinc-400">Очередь пуста</p>}
+        {limited && (
+          <div role="group" aria-label="Задачи в списке To Do" className="dispatcher-grouping">
+            <button type="button" className="dispatcher-control" aria-pressed={!onlyPass}
+                    onClick={() => setOnlyPass(false)}>Вся очередь</button>
+            <button type="button" className="dispatcher-control" aria-pressed={onlyPass}
+                    onClick={() => setOnlyPass(true)}>Только задачи прохода</button>
+          </div>
+        )}
+        {own.length > 0 && (filtered
+          ? <QueueTasks tasks={own} candidate={queue.candidate} onOpen={open} />
+          : <div ref={bracket} role="group" aria-label={`Проход №${composition.id} в To Do`} className="dispatcher-bracket">
+              <b aria-hidden="true">Проход №{composition.id}</b>
+              <QueueTasks tasks={own} candidate={queue.candidate} onOpen={open} />
+            </div>)}
+        {!filtered && rest.length > 0 && <QueueTasks tasks={rest} candidate={queue.candidate} onOpen={open} />}
+        {(filtered ? !own.length : !queue.tasks.length) && (
+          <p className="mt-2 text-xs text-zinc-400">{filtered ? 'В To Do нет задач прохода' : 'Очередь пуста'}</p>
+        )}
       </details>
     </>
   )
@@ -218,7 +367,7 @@ function RunNumber({ id }) {
 }
 
 function Assignment({ project, run, selected, onSelect, showProject }) {
-  const revision = run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
+  const revision = inRevision(run)
   return (
     <button type="button" className="dispatcher-assignment" aria-pressed={selected}
             onClick={() => onSelect({ project, run })}>
@@ -297,10 +446,10 @@ function LeadQueue({ project, id }) {
   const progress = composition?.id !== id ? '' : composition.all_tasks
     ? ` · запусков: ${composition.started}`
     : ` · ${composition.counts.accepted} из ${composition.members.length} принято`
-  const status = state === 'confirming' ? `Ожидает подтверждения ${candidate || ''}`
-    : state === 'paused' ? 'Приостановлен' : 'Активен'
+  const status = state === 'confirming' ? ` · Ожидает подтверждения ${candidate || ''}`
+    : state === 'paused' ? ' · Приостановлен' : ''
   return <span className="dispatcher-leader-activity">
-    {project.name} · Проход №{id}{progress} · {status}
+    {project.name} · Проход №{id}{progress}{status}
   </span>
 }
 
@@ -853,12 +1002,8 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                       <section key={project.name} className="dispatcher-project">
                         <h4>{project.name}</h4>
                         <TransferHistory project={project} />
-                        <Queue queue={project.queue} project={project.name} onOpenTask={openCard}>
-                          {grouping === 'tasks' && project.runs.map(run => (
-                            <Assignment key={run.run_id} project={project.name} run={run}
-                                        selected={run.run_id === selected?.run.run_id} onSelect={setSelection} />
-                          ))}
-                        </Queue>
+                        <Queue project={project} grouped={grouping === 'leads'} selected={selected?.run.run_id}
+                               onSelect={setSelection} onOpenTask={openCard} />
                       </section>
                     ))}
                   </div>

@@ -1933,11 +1933,16 @@ class Store:
             """, (run["id"], queue_id))
 
     @staticmethod
-    def _project_busy(db, tasks_dir: Path) -> bool:
+    def _occupant(db, tasks_dir: Path):
+        """Поручение, из-за которого проект сейчас не принимает новую задачу."""
         return db.execute(f"""
-            SELECT 1 FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND {OCCUPIES}
-                AND kind <> 'discard' LIMIT 1
-        """, (str(tasks_dir), str(tasks_dir.parent))).fetchone() is not None
+            SELECT id, task_id FROM dispatch_runs WHERE (tasks_dir = ? OR cwd = ?) AND {OCCUPIES}
+                AND kind <> 'discard' ORDER BY id LIMIT 1
+        """, (str(tasks_dir), str(tasks_dir.parent))).fetchone()
+
+    @staticmethod
+    def _project_busy(db, tasks_dir: Path) -> bool:
+        return Store._occupant(db, tasks_dir) is not None
 
     def check_queue_launch(self, run: dict, session: str | None = None) -> bool:
         """Сверить выбор, а с открытой сессией зафиксировать отправку до RPC."""

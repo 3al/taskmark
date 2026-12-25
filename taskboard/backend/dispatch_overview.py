@@ -126,10 +126,12 @@ def _read_overview() -> tuple[list, list, dict, dict]:
         """)]
         queues = {row["tasks_dir"]: dict(row) for row in db.execute("""
             SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, source_session_id, mode, state, detail, candidate,
-                   proposal_id, approved, current_run
+                   proposal_id, approved, current_run, request
             FROM dispatch_queues WHERE state <> 'finished'
         """)}
         for queue in queues.values():
+            occupant = dispatch.Store._occupant(db, Path(queue["tasks_dir"]))
+            queue["occupant"] = occupant and {"run_id": occupant["id"], "task_id": occupant["task_id"]}
             queue["history"] = dispatch.Store._queue_history(db, queue["id"])
             queue["accepted"] = {row[0] for row in db.execute("""
                 SELECT run.id FROM dispatch_runs run JOIN dispatch_events event ON event.run_id = run.id
@@ -202,12 +204,14 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None) -> dict:
                               if key in task})
     stalled = sum(bool(task.get("stalled")) for task in tasks)
     state = current["state"] if current else "idle"
-    if state == "active" and current["proposal_id"] and not current["approved"]:
-        state = "confirming"
+    if state == "active" and current["proposal_id"]:
+        state = "approved" if current["approved"] else "confirming"
     return {"composition": _composition(tasks_dir, pipeline, current, tasks) if current else None,
             "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled, "stalled": stalled,
             "state": state, "mode": current["mode"] if current else None,
-            "candidate": current["candidate"] if state == "confirming" else None,
+            "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
+            "request": current["request"] if current else None,
+            "occupant": current["occupant"] if current else None,
             "detail": current["detail"] if current else None}
 
 
