@@ -4,6 +4,7 @@ import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
 import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
+import Hint from './Hint'
 import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
@@ -98,76 +99,6 @@ function StateBadge({ state, revision = false, onAnswer }) {
     )
   }
   return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
-}
-
-function Hint({ label, symbol, className = '', children, onActivate }) {
-  const [hint, setHint] = useState(null)
-  const button = useRef(null)
-  const pointer = useRef('')
-  const timeout = useRef(null)
-  const id = useId()
-  function show(trigger) {
-    clearTimeout(timeout.current)
-    setHint({ trigger, rect: button.current.getBoundingClientRect() })
-  }
-  function close() {
-    clearTimeout(timeout.current)
-    setHint(null)
-  }
-  function leave() {
-    if (hint?.trigger === 'hover') timeout.current = setTimeout(close, 120)
-  }
-  useEffect(() => {
-    if (!hint) return
-    const dismissOutside = event => {
-      if (!button.current?.contains(event.target) && !document.getElementById(id)?.contains(event.target)) close()
-    }
-    window.addEventListener('pointerdown', dismissOutside)
-    window.addEventListener('scroll', close, true)
-    window.addEventListener('resize', close)
-    return () => {
-      clearTimeout(timeout.current)
-      window.removeEventListener('pointerdown', dismissOutside)
-      window.removeEventListener('scroll', close, true)
-      window.removeEventListener('resize', close)
-    }
-  }, [hint, id])
-  const width = Math.min(250, window.innerWidth - 16)
-  return (
-    <>
-      <button type="button" ref={button} className={`dispatcher-hint-button ${className}`} aria-label={label}
-              aria-describedby={hint ? id : undefined} onPointerDown={event => { pointer.current = event.pointerType }}
-              onPointerEnter={event => { if (event.pointerType === 'mouse') show('hover') }}
-              onPointerLeave={leave} onFocus={() => { if (pointer.current !== 'touch') show('focus') }}
-              onBlur={() => { pointer.current = ''; close() }}
-              onClick={() => {
-                if (onActivate) { close(); onActivate() }
-                else if (hint?.trigger === 'tap') close()
-                else show('tap')
-              }}
-              onKeyDown={event => {
-                if (event.key === 'Escape' && hint) { event.stopPropagation(); close() }
-              }}>
-        {symbol && <span aria-hidden="true" className="inline-flex">{symbol}</span>}
-        {(!symbol || symbol === label) && (
-          <svg width="15" height="15" aria-hidden="true" viewBox="0 0 16 16" fill="none">
-            <circle cx="8" cy="8" r="6.5" stroke="currentColor" strokeWidth="1.25" />
-            <circle cx="8" cy="5" r="1" fill="currentColor" />
-            <path d="M8 7.5v4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          </svg>
-        )}
-      </button>
-      {hint && createPortal(
-        <span id={id} role="tooltip" className="dispatcher-tooltip"
-              onPointerEnter={() => clearTimeout(timeout.current)} onPointerLeave={leave}
-              style={{ width, left: Math.max(8, Math.min(hint.rect.left, window.innerWidth - width - 8)),
-                ...(window.innerHeight - hint.rect.bottom < 120
-                  ? { bottom: window.innerHeight - hint.rect.top + 4 }
-                  : { top: hint.rect.bottom + 4 }) }}>{children}</span>,
-        document.body,
-      )}
-    </>
-  )
 }
 
 const PASS_MODES = { automatic: 'автоматический', confirm: 'с подтверждением' }
@@ -324,7 +255,7 @@ function Queue({ project, grouped, selected, onSelect, onAnswer, onOpenTask }) {
           {!grouped && taken.length > 0 && <div className="dispatcher-pass-runs">{assignments(taken)}</div>}
         </QueuePass>
       ) : <>
-        <Hint label={mode} symbol={mode} className="dispatcher-mode">{description}</Hint>
+        <p className="dispatcher-mode">{mode}<Hint label="О режиме запуска">{description}</Hint></p>
         {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
         {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
       </>}

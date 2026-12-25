@@ -731,16 +731,13 @@
   font-size: 12px;
   line-height: 1;
 }
-.dispatcher-hint-button.dispatcher-mode {
-  display: inline-flex;
+.dispatcher-mode {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  margin: 0;
-  padding: 1px 0;
+  gap: 2px;
   color: #b9c3cf;
-  text-align: left;
+  font-size: 12px;
   line-height: 1.45;
-  cursor: help;
 }
 .dispatcher-hint-button > svg { color: #95c7e5; flex: none; }
 .dispatcher-hint-button:is(:hover, :focus-visible) > svg { color: #d0eeff; }
