@@ -117,6 +117,11 @@ def _hand_over(db, run, harness: str, key: str) -> None:
     db.execute("UPDATE dispatch_queues SET current_run = ?, stop_turn = NULL WHERE id = ? AND current_run = ?",
                (new["id"], run["queue_id"], run["id"]))
     Store._replaced_event(db, run, new, key)
+    remarks = not run["session_id"] and db.execute(
+        "SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'returned' ORDER BY id LIMIT 1",
+        (run["id"],)).fetchone()
+    if remarks:  # Замечаний ещё никто не видел, карточка может оставаться на проверке.
+        Store._fact(db, new["id"], "returned", remarks["text"], key)
     if run["question_id"]:
         version = Store._event(db, new["id"], "question", run["question"], run["question_id"])
         db.execute("UPDATE dispatch_runs SET question = ?, question_id = ?, question_version = ? WHERE id = ?",

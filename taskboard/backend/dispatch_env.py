@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from uuid import uuid4
 
 from backend import scaffold
 from backend.config import stored_project_config
@@ -65,10 +66,59 @@ def _identity(path, root, name):
     raise EnvironmentError(f"Изменилась цель или тип подключения: {path}")
 
 
+def _pending(record):
+    """Файл, который Taskmark как раз заменял: обрыв между заменой и слепком не выглядит чужой правкой."""
+    return record.with_name("taskmark-env-pending.json")
+
+
+def _load(cwd, root, record):
+    owned = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+    pending = _pending(record)
+    if pending.exists():
+        for name, saved in json.loads(pending.read_text(encoding="utf-8")).items():
+            if name in owned and name in FILES and _identity(cwd / name, root, name) == saved:
+                owned[name] = saved
+    return owned
+
+
+def refresh(cwd, root, record, active, git):
+    """Дописать в файлы регистрации копии недостающие записи поставки, сохранив остальное.
+
+    Файл, который Taskmark создал сам, остаётся на его учёте. Правленный кем-то
+    другим с учёта снимается: очистка больше не удалит его вместе с правками.
+    Файлы под Git обновляет перенос окружения, иначе записи попали бы в коммит задачи.
+    """
+    owned = _load(cwd, root, record)
+    for key, name in scaffold.HOOK_REGISTRATION_FILE.items():
+        path = cwd / name
+        if not active or not active[key] or not path.is_file() or not _plain(path):
+            continue
+        current = _identity(path, root, name)
+        if name in owned and owned[name] != current:
+            del owned[name]
+            record.write_text(json.dumps(owned), encoding="utf-8")
+        data = scaffold._read_settings(cwd, key)
+        content = None if data is None or scaffold.hook_registered(cwd, key) else scaffold.with_hooks(data, key)
+        if (content is None or git(cwd, "ls-files", "--", name).stdout
+                or git(cwd, "check-ignore", "-q", "--", name, check=False).returncode):
+            continue
+        fresh = record.with_name(f"taskmark-{key}-{uuid4().hex}.json")
+        try:
+            fresh.write_bytes(content.encode("utf-8"))
+            if name in owned:
+                info = fresh.lstat()
+                owned[name] = [info.st_dev, info.st_ino, hashlib.sha256(fresh.read_bytes()).hexdigest()]
+                _pending(record).write_text(json.dumps({name: owned[name]}), encoding="utf-8")
+            os.replace(fresh, path)
+        finally:
+            fresh.unlink(missing_ok=True)
+        if name in owned:
+            record.write_text(json.dumps(owned), encoding="utf-8")
+            _pending(record).unlink(missing_ok=True)
+
+
 def verify(cwd, root, record):
-    if not record.exists():
-        return {}
-    owned = json.loads(record.read_text(encoding="utf-8"))
+    owned = _load(cwd, root, record)
     for name, saved in owned.items():
         if name not in LINKS | FILES or _identity(cwd / name, root, name) != saved:
             raise EnvironmentError(f"Изменилось подключение среды: {name}")

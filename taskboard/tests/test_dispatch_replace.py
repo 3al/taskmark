@@ -1,12 +1,13 @@
 """Смена исполнителя вместе с передачей управления и отдельной просьбой."""
 
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from backend import app as api, dispatch
+from backend import app as api, dispatch, scaffold
 from backend.notes import append_note
 from tests import test_dispatch, test_dispatch_claude
 
@@ -292,6 +293,89 @@ class ReplaceExecutorTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM dispatch_runs").fetchone()[0], 3)
         _, message = self.started()
         self.assertIn("вместо прежнего исполнителя", message)
+
+    def outdate(self, begin):
+        """Создать рабочую копию при прежней поставке, затем обновить основную папку, как это делает баннер."""
+        root, harnesses = self.tasks.parent, {"codex": True, "claude": True}
+        old = {key: tuple(spec for spec in specs if not spec["script"].startswith("dispatch-"))
+               for key, specs in scaffold.HOOK_REGISTRATIONS.items()}
+        with patch.object(scaffold, "HOOK_REGISTRATIONS", old):
+            self.enable()
+            api.api_scaffold(api.ScaffoldIn(harnesses=harnesses))
+            self.git("add", "AGENTS.md", "CLAUDE.md")
+            self.git("commit", "-m", "Правила")
+            run = begin()
+        cwd = Path(run["cwd"])
+        for name in scaffold.HOOK_REGISTRATION_FILE.values():
+            self.assertNotIn("dispatch-", (cwd / name).read_text("utf-8"))
+        scaffold.register_hook(root, {"harnesses": harnesses})
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            with (root / name).open("a", encoding="utf-8") as stream:
+                stream.write("\nНовое правило проекта\n")
+        return run, cwd
+
+    def check_updated(self, cwd):
+        for harness, name in scaffold.HOOK_REGISTRATION_FILE.items():
+            self.assertTrue(scaffold.hook_registered(cwd, harness), name)
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn("Новое правило проекта", (cwd / name).read_text("utf-8"))
+        self.assertEqual((cwd / "message.txt").read_text("utf-8"), "правка\n")
+
+    def test_claude_code_starts_in_an_outdated_copy_of_codex(self):
+        run, cwd = self.outdate(self.begin)
+        settings = cwd / ".claude/settings.json"
+        data = json.loads(settings.read_text("utf-8"))
+        own = {"matcher": "Edit", "hooks": [{"type": "command", "command": "py own.py"}]}
+        data["hooks"]["Stop"].append(own)
+        settings.write_text(json.dumps({**data, "model": "opus"}), encoding="utf-8")
+        self.limit(run)
+        self.take_over()
+        _, message = self.started()
+        self.check_updated(cwd)
+        self.assertIn("файлы из основной папки: AGENTS.md, CLAUDE.md", message)
+        data = json.loads(settings.read_text("utf-8"))
+        self.assertEqual(data["model"], "opus")
+        self.assertIn(own, data["hooks"]["Stop"])
+
+    def test_codex_starts_in_an_outdated_copy_of_claude_code(self):
+        def begin():
+            self.lead()
+            self.script("start", "TASK-042", "Возьми TASK-042")
+            run = self.until(lambda run: run["state"] == "idle")
+            self.task("TASK-042", "development")
+            (Path(run["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+            return run
+
+        _, cwd = self.outdate(begin)
+        self.take_over(call=self.codex_script)
+        self.until(lambda run: run["harness"] == "codex" and run["turn_id"])
+        self.check_updated(cwd)
+        (_, message), = self.codex.sent
+        self.assertIn("файлы из основной папки: AGENTS.md, CLAUDE.md", message)
+
+    def test_refused_launch_names_the_fix_and_is_repeated_with_the_same_remarks(self):
+        run, cwd = self.outdate(self.deliver)
+        settings = cwd / ".claude/settings.json"
+        saved = settings.read_bytes()
+        settings.write_text("{", encoding="utf-8")
+        self.queue_board("TASK-041")
+        board = self.tasks / "board.md"
+        board.write_text(board.read_text("utf-8").replace(
+            "## Testing\n\n_(нет)_", "## Testing\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)"), encoding="utf-8")
+        self.take_over()
+        self.script("return", "TASK-042", "Поправь отступ", "--request-id", "r1")
+        failed = self.until(lambda run: run["state"] == "failed")
+        self.assertIn(f"Исправьте JSON в {settings}", failed["detail"])
+        self.assertNotIn("баннер", failed["detail"])
+        self.script("replace", "TASK-042", "--executor", "claude", "--request-id", "x1")
+        again = self.until(lambda run: run["state"] == "failed" and run["run_id"] != failed["run_id"])
+        self.assertIn("Исправьте JSON", again["detail"])
+        settings.write_bytes(saved)
+        self.script("return", "TASK-042", "", "--request-id", "r2")
+        run, message = self.started()
+        self.assertEqual(Path(run["cwd"]), cwd)
+        for part in ("Поправь отступ", "Без новых зависимостей", "Цвет из макета", "вместо прежнего исполнителя"):
+            self.assertIn(part, message)
 
     def shown_to_self(self):
         chat, self.chat = self.chat, "11111111-1111-1111-1111-111111111111"

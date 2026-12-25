@@ -173,6 +173,9 @@ def _exclude(root: Path, *ignores: str) -> None:
 def _environment(cwd: Path, tasks: Path, action: str = "verify") -> dict:
     record = Path(value(cwd, "rev-parse", "--absolute-git-dir")) / "taskmark-env.json"
     try:
+        if action == "refresh":
+            active = scaffold.harness_choice(config.load_project_config(tasks))
+            dispatch_env.refresh(cwd, tasks.parent, record, active, git)
         if action == "provision":
             dispatch_env.provision(cwd, tasks, record, git, _link_tasks, _unlink_tasks, _exclude)
         owned = dispatch_env.verify(cwd, tasks.parent, record)
@@ -206,7 +209,7 @@ def provision(work: dict) -> None:
     shared = cwd / tasks_dir.name
     if not shared.exists() and not shared.is_symlink():
         _link_tasks(shared, tasks_dir)
-    verify(work)
+    verify(work, refresh=True)
     _environment(cwd, tasks_dir, "provision")
 
 
@@ -381,7 +384,7 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
 
         if current is not None and same(copied) and path not in registration:
             continue
-        if work and current != copied and (transfer or path not in registration):
+        if work and current != copied:
             if revisions is None:
                 moved = _transferred(cwd)
                 revisions = [included_base(work)]
@@ -401,8 +404,20 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
         elif path not in optional:
             groups.setdefault("Расхождения в рабочей копии", []).append(name)
     hints = []
-    if set(groups) - {"Расхождения в рабочей копии"}:
+    unregistered = [root / name for name in groups.get("Регистрация хуков", [])]
+    broken = [path for path in unregistered if path.is_file() and scaffold.hooks_unreadable(path)]
+    # Баннер обновляет только основную папку и не трогает файл, который не может прочитать.
+    if (set(groups) - {"Расхождения в рабочей копии", "Регистрация хуков в рабочей копии", "Регистрация хуков"}
+            or len(broken) < len(unregistered)):
         hints.append("Попросите пользователя проверить баннеры.")
+    if not unregistered:
+        for name in groups.get("Регистрация хуков в рабочей копии", []):
+            if (cwd / name).is_file() and scaffold.hooks_unreadable(cwd / name):
+                broken.append(cwd / name)
+            else:
+                hints.append(f"Добавьте в {cwd / name} записи хуков Taskmark из такого же файла основной папки "
+                             "и повторите. Остальное в файле сохраните.")
+    hints += [f"Исправьте JSON в {path} и повторите." for path in broken]
     if "Расхождения в рабочей копии" in groups:
         hints.append("Сверьте обе папки перед повтором.")
     if outdated and not transfer:
@@ -445,14 +460,15 @@ def refresh_unstarted(work: dict) -> str:
     return head(cwd)
 
 
-def verify(work: dict) -> Path:
+def verify(work: dict, *, refresh: bool = False) -> Path:
+    """Сверить копию с поручением. refresh — заодно дописать в неё новые записи хуков."""
     tasks_dir = Path(work["tasks_dir"])
     cwd = Path(work["cwd"])
     if (cwd.resolve() != cwd or (cwd / tasks_dir.name).resolve() != tasks_dir
             or registered_worktrees(tasks_dir.parent).get("refs/heads/" + work["branch"]) != cwd
             or value(cwd, "symbolic-ref", "-q", "HEAD") != "refs/heads/" + work["branch"]):
         raise WorkspaceError("Рабочая папка, общая папка задач или ветка задачи изменилась.")
-    _environment(cwd, tasks_dir)
+    _environment(cwd, tasks_dir, "refresh" if refresh else "verify")
     return cwd
 
 
