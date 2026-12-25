@@ -8,13 +8,12 @@ const SIZES = {
   sm: { box: 'w-4 h-4', icon: 'w-3 h-3' },
 }
 
-// Маленькая кнопка-иконка «копировать в буфер» с галочкой-подтверждением
-export default function CopyButton({ text, title = 'Скопировать', size = 'md',
-                                     className = '', label = '' }) {
+// Копирование в буфер с подтверждением на 1,2 секунды. При отказе браузера
+// подтверждения нет
+export function useCopy(text) {
   const [copied, setCopied] = useState(false)
   const timer = useRef(null)
   useEffect(() => () => clearTimeout(timer.current), [])
-  const { box, icon } = SIZES[size] || SIZES.md
 
   const copy = async (e) => {
     e.stopPropagation()
@@ -25,6 +24,14 @@ export default function CopyButton({ text, title = 'Скопировать', siz
       timer.current = setTimeout(() => setCopied(false), 1200)
     } catch { setCopied(false) }
   }
+  return [copied, copy]
+}
+
+// Маленькая кнопка-иконка «копировать в буфер» с галочкой-подтверждением
+export default function CopyButton({ text, title = 'Скопировать', size = 'md',
+                                     className = '', label = '' }) {
+  const [copied, copy] = useCopy(text)
+  const { box, icon } = SIZES[size] || SIZES.md
 
   return (
     <button

@@ -4,7 +4,7 @@ import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
 import { api } from '../api'
 import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
-import CopyButton from './CopyButton'
+import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
 import { HARNESS_NAMES, chatOpening, harnessName } from '../harness'
@@ -203,11 +203,25 @@ function Queue({ queue, project, onOpenTask, children }) {
   )
 }
 
+function RunNumber({ id }) {
+  const [copied, copy] = useCopy(String(id))
+  return (
+    <>
+      <button type="button" className="dispatcher-run-number" title="Скопировать номер поручения" onClick={copy}>
+        Поручение №{id}
+      </button>
+      <span role="status" className="dispatcher-run-copied">
+        {copied && <><span aria-hidden="true">✓ </span><span>Скопировано</span></>}
+      </span>
+    </>
+  )
+}
+
 function Assignment({ project, run, selected, onSelect, showProject }) {
   const revision = run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
   return (
     <button type="button" className="dispatcher-assignment" aria-pressed={selected}
-            onClick={() => onSelect(run.run_id)}>
+            onClick={() => onSelect({ project, run })}>
       <span className="dispatcher-code">
         {showProject ? `${project} · ` : ''}{run.task_id}
       </span>
@@ -531,6 +545,7 @@ function History({ run, stage, onShowAll }) {
                 <small>
                   {[event.source || 'Источник неизвестен',
                     run.stages.find(step => step.id === event.stage)?.label].filter(Boolean).join(' · ')}
+                  {event.run_id && event.run_id !== run.run_id && <> · <RunNumber id={event.run_id} /></>}
                 </small>
                 {event.important && <strong>Препятствие</strong>}
                 <span>{event.text}</span>
@@ -621,7 +636,7 @@ function AssignmentDetails({ project, run, onOpenTask }) {
     <article className="dispatcher-task">
       <header className="dispatcher-task-header">
         <div>
-          <span className="dispatcher-code">{project} · {run.task_id}</span>
+          <span className="dispatcher-code">{project} · {run.task_id} · <RunNumber id={run.run_id} /></span>
           <h3>{run.title}</h3>
         </div>
         <button type="button" className="dispatcher-control" onClick={() => onOpenTask(project, run.task_id)}>
@@ -758,7 +773,10 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
     setTransfer(group)
   }
   const assignments = projects.flatMap(project => project.runs.map(run => ({ project: project.name, run })))
-  const selected = assignments.find(({ run }) => run.run_id === selection) || assignments[0]
+  // Новый запуск получает новый номер, но выбранной остаётся та же задача
+  const selected = assignments.find(({ run }) => run.run_id === selection?.run.run_id)
+    || assignments.find(({ project, run }) => project === selection?.project && run.task_id === selection.run.task_id)
+    || assignments[0]
   const folders = data?.workspaces || []
   const service = data?.service
   const inactive = !open || covered

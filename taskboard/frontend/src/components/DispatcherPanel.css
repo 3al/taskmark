@@ -321,6 +321,10 @@
 .dispatcher-badge--neutral { background: var(--subtle); color: var(--quiet); }
 
 .dispatcher-code { color: var(--quiet); font: 11px/1.45 ui-monospace, monospace; overflow-wrap: anywhere; }
+.dispatcher-run-number { border-radius: 3px; font: inherit; color: inherit; cursor: pointer; }
+.dispatcher-run-number:hover { color: var(--ink); text-decoration: underline; }
+.dispatcher-run-copied { color: var(--green); }
+.dispatcher-run-copied:not(:empty) { margin-left: 6px; }
 .dispatcher-panel summary { cursor: pointer; font-size: 13px; }
 .dispatcher-queue { margin-top: 13px; }
 .dispatcher-queue summary span, .dispatcher-cleanup summary span { float: right; color: #9f9fac; font-size: 12px; }
