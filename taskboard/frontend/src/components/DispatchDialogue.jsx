@@ -1,23 +1,25 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
 import { harnessName } from '../harness'
 import { mdComponents } from '../markdown'
+import { moment } from '../when'
 
+// Доставка — обычный исход, о ней не сообщаем: видны только ожидание и сбой
 const replyLabels = (agent) => ({
-  queued: `Принято, ждём свободного хода ${agent}`,
-  verifying: 'Сверяем доставку',
-  delivered: 'Доставлено',
+  queued: `принято, ждём свободного хода ${agent}`,
+  verifying: 'сверяем доставку',
   failed: `${agent} отклонил ответ`,
-  superseded: 'Вопрос изменился до доставки',
+  superseded: 'вопрос изменился до доставки',
 })
 
 const MESSAGE_LABELS = {
-  queued: 'Ожидает доставки',
-  verifying: 'Ожидает доставки',
-  delivered: 'Доставлено',
-  failed: 'Не доставлено',
+  queued: 'ожидает доставки',
+  verifying: 'ожидает доставки',
+  failed: 'не доставлено',
 }
+
+const UNDELIVERED = ['failed', 'superseded']
 
 const dialogueMarkdown = {
   ...mdComponents,
@@ -88,25 +90,25 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
               setMenuOpen(false)
               menuButton.current?.focus()
             }
-          }} className="space-y-2 border-t border-zinc-700 p-3">
+          }} className="space-y-2 border-t border-[#2f2f36] p-3">
       <label htmlFor={field}>Сообщение исполнителю</label>
       {run.consultation && <p className="text-zinc-400">Консультация · Только чтение</p>}
       <textarea id={field}
                 value={text} rows={2} maxLength={4000}
                 onChange={(event) => setText(event.target.value)} disabled={sending}
-                className="block w-full resize-y rounded border border-zinc-700 bg-zinc-900 p-2 text-zinc-100
+                className="block w-full resize-y rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-zinc-100
                            placeholder:text-zinc-500 focus:border-amber-400 focus:outline-none" />
       {error && <p role="alert" className="text-red-300">{error}</p>}
       <div className="flex items-center gap-1">
         <button type="submit" disabled={sending || !text.trim() || (replyAction && !canReply)}
-                className="rounded border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 text-amber-200
+                className="rounded border border-[#b4831e] bg-[#2a2110] px-3 py-1 text-amber-200
                            enabled:hover:bg-amber-500/20 disabled:opacity-50">
           {sending ? 'Отправляем…' : buttonLabel}
         </button>
         {replyAction && canMessage && (
           <button ref={menuButton} type="button" aria-label="Действия с сообщением"
                   aria-expanded={menuOpen} aria-controls={menuId} disabled={sending}
-                  className="rounded border border-amber-500/60 px-2 py-1.5 text-amber-200 hover:bg-amber-500/20"
+                  className="rounded border border-[#b4831e] bg-[#2a2110] px-2 py-1 text-amber-200 hover:bg-amber-500/20"
                   onClick={() => setMenuOpen(!menuOpen)}>
             <span aria-hidden="true">▾</span>
           </button>
@@ -115,7 +117,7 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
       {menuOpen && replyAction && canMessage && (
         <div id={menuId}>
           <button type="button" disabled={sending || !text.trim()} onClick={() => send(false)}
-                  className="rounded border border-zinc-700 px-3 py-1.5 text-zinc-100 hover:bg-zinc-800 disabled:opacity-50">
+                  className="rounded border border-zinc-700 px-3 py-1 text-zinc-200 enabled:hover:bg-zinc-800 disabled:opacity-50">
             Отправить без закрытия вопроса
           </button>
         </div>
@@ -125,9 +127,9 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
 }
 
 const AUTHORS = {
-  agent: { label: 'Агент', block: 'bg-[#191919]', text: 'text-[#fcd566]' },
-  lead: { label: 'Ведущий', block: 'bg-[#251c33]', text: 'text-[#c4a0ff]' },
-  user: { label: 'Вы', block: 'bg-[#122536]', text: 'text-[#7dd3fc]' },
+  agent: { label: 'Исполнитель', role: 'role-executor' },
+  lead: { label: 'Ведущий', role: 'role-lead' },
+  user: { label: 'Вы', role: 'role-user' },
 }
 
 function entryAuthor(entry) {
@@ -135,29 +137,43 @@ function entryAuthor(entry) {
   return ['question', 'reaction', 'agent'].includes(entry.kind) ? AUTHORS.agent : AUTHORS.user
 }
 
-function DialogueEntries({ entries, agent, label = 'Диалог с исполнителем' }) {
+function DialogueEntries({ entries, agent, openQuestion, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
   }, [entries.length])
 
+  let day = null
   return (
-    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 space-y-2 overflow-y-auto p-2.5">
+    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto py-1">
       {entries.map((entry) => {
         const author = entryAuthor(entry)
         const state = (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
+        const at = moment(entry.occurred_at)
+        // Реплика без времени остаётся в текущем дне: своего у неё нет
+        const newDay = at && at.day !== day
+        if (newDay) day = at.day
         return (
-          <li key={entry.id} className={`rounded-md px-3 py-2 ${author.block}`}>
-            <div className="flex flex-wrap gap-x-2">
-              <span className={`font-semibold ${author.text}`}>{author.label}</span>
-              {entry.source === 'telegram' && <span className="text-zinc-400">Из Telegram</span>}
-              {state && <span className="text-zinc-400">{state}</span>}
-              {entry.detail && <span className="text-zinc-400">{entry.detail}</span>}
-            </div>
-            <div className="dispatch-entry-text md-body mt-1 break-words text-[#dedee3]">
-              <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
-            </div>
-          </li>
+          <Fragment key={entry.id}>
+            {newDay && <li className="day-divider">{at.day}</li>}
+            <li className={`thread-entry ${author.role}`}>
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <span className="role-name">{author.label}</span>
+                {at && <time className="entry-time" dateTime={at.iso} title={at.full}>{at.time}</time>}
+                {entry.source === 'telegram' && <span className="entry-mark text-zinc-400">Из Telegram</span>}
+                {entry.kind === 'question' && entry.id === openQuestion && (
+                  <span className="entry-mark text-amber-300">вопрос</span>
+                )}
+                {state && (
+                  <span className={`entry-mark ${UNDELIVERED.includes(entry.state) ? 'text-rose-300' : 'text-zinc-400'}`}>{state}</span>
+                )}
+                {entry.detail && <span className="entry-mark text-zinc-400">{entry.detail}</span>}
+              </div>
+              <div className="dispatch-entry-text md-body break-words">
+                <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
+              </div>
+            </li>
+          </Fragment>
         )
       })}
     </ol>
@@ -177,7 +193,7 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
     [...old.filter((row) => row.id !== entry.id && !history.some((saved) => saved.id === row.id)), entry])
 
   return (
-    <div className="dispatcher-thread overflow-hidden rounded-md border border-zinc-700 bg-[#0b0b0b] font-mono text-[13px] leading-relaxed">
+    <div className="dispatcher-thread overflow-hidden rounded-md border border-[#2f2f36] bg-[#0b0b0d] font-mono text-[13px] leading-[1.55] text-[#dedee3]">
       {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-[#191919] px-3 py-2">
         <span className="font-semibold text-zinc-100">{agent}</span>
         <span className="break-all text-zinc-400">{run.session_id}</span>
@@ -188,7 +204,10 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
           <DialogueEntries entries={previous} agent={agent} label="Диалог предыдущих поручений" />
         </details>
       )}
-      {entries.length > 0 && <DialogueEntries entries={entries} agent={agent} />}
+      {entries.length > 0 && (
+        <DialogueEntries entries={entries} agent={agent}
+                         openQuestion={run.question && !answered ? run.question_version : null} />
+      )}
       {(canReply || canMessage) && (
         <DispatchForm taskId={taskId} project={project} run={run}
                       canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />

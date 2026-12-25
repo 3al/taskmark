@@ -162,7 +162,7 @@ class ManualSignatureTest(Project):
         self.assertIsNotNone(m, "MOVE_SOURCE не найдена")
         source = re.compile(m.group(1))
 
-        self.assertIsNotNone(source.search(" · скрипт вручную (Claude Opus 5) · "))
+        self.assertIsNotNone(source.search("скрипт вручную (Claude Opus 5)"))
 
 
 class MomentLineTest(Project):

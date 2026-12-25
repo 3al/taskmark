@@ -1,6 +1,7 @@
 // Плагины и переопределения рендера markdown для файлов задач и справки.
 
 import { statusStyleByLabel } from './statuses'
+import { moment } from './when'
 
 function MarkdownLink({ node, href, children, ...props }) {
   const external = /^(?:https?:)?\/\//i.test(href || '')
@@ -48,103 +49,147 @@ export function logMarkdownComponents(onOpenLog, relative = false) {
   }
 }
 
-// Метка заметки агента: «2026-07-28 21:05 · Claude Opus 5 · суть».
-// Дата и модель — служебная шапка строки; выделять её незачем, а вот
-// приглушить стоит, иначе она спорит с сутью, ради которой заметку и читают.
+// Строка комментария: «**2026-07-28 21:05** · Claude Opus 5 · суть». Шаблон узкий
+// (жирная дата со временем в начале пункта), поэтому обычные списки описаний
+// под него не попадают и остаются как есть.
 const NOTE_DATE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/
-// Хвост метки: « · Модель · » до начала сути
-const NOTE_TAIL = /^(\s*·\s*[^·]+·\s*)/
+// Хвост метки: « · Подпись · » до начала сути
+const NOTE_AUTHOR = /^\s*·\s*([^·]+?)\s*·\s*/
+// Роль и режим дописывает set_status.py: у комментария в скобках, у перехода и
+// решения пользователя — через запятую внутри скобок. В старых записях режим
+// бывает и в имени модели, поэтому метки снимаются с конца, пока они есть
+const NOTE_LABELS = '(?:(?:ведущий|исполнитель)(?:, автономный режим (?:включён|выключен))?'
+  + '|автономный режим (?:включён|выключен))'
+const NOTE_LABELS_TAIL = new RegExp(`(?:,\\s*${NOTE_LABELS}|\\s*\\(${NOTE_LABELS}\\))$`)
+const NOTE_DECISION = /^решение пользователя(?: \(записал (.+)\))?$/
+// Кем подписано действие по задаче — источником, а не моделью. Зеркало
+// TRANSITION_RE в backend/notes.py: там же сказано, почему одной стрелки для
+// опознания перехода мало и почему содержимое скобок не разбирается (имя модели
+// задаёт человек, и скобки внутри него законны)
+const MOVE_SOURCE = /^(доска|скрипт(?: вручную)?)(?: \(([^·]+)\))?$/
+const MOVE_TEXT = /^([^·→,«»]+) → ([^·→,«»]+)$/
+const ROLE_CLASS = { ведущий: 'role-lead', исполнитель: 'role-executor' }
+const BLOCK_TAG = /^(?:p|ul|ol|pre|blockquote|table|div|hr|h[1-6])$/
 
 function textOf(node) {
   if (node.type === 'text') return node.value
   return (node.children || []).map(textOf).join('')
 }
 
-// Приглушить метку в пунктах списка. Шаблон узкий (дата со временем в начале
-// строки), поэтому обычные списки в описаниях — «- **Абзац — одна мысль.** …» —
-// под него не попадают и остаются как есть
-export function rehypeNoteMeta() {
-  return (tree) => {
-    const visit = (node) => {
-      for (const child of node.children || []) {
-        if (child.type === 'element' && child.tagName === 'li') markNote(child)
-        else visit(child)
-      }
-    }
+const element = (tagName, className, children, properties = {}) => ({
+  type: 'element', tagName, properties: { ...properties, className },
+  children: children.map((child) => (typeof child === 'string' ? { type: 'text', value: child } : child)),
+})
 
-    const markNote = (li) => {
-      // В «просторном» списке содержимое обёрнуто в <p>
-      const host = li.children?.[0]?.tagName === 'p' ? li.children[0] : li
-      const [head, tail] = host.children || []
-      if (!head || head.type !== 'element' || head.tagName !== 'strong') return
-      if (!NOTE_DATE.test(textOf(head).trim())) return
-
-      const meta = { type: 'element', tagName: 'span',
-                     properties: { className: ['note-meta'] },
-                     children: [{ type: 'text', value: textOf(head) }] }
-
-      if (tail && tail.type === 'text') {
-        const m = NOTE_TAIL.exec(tail.value)
-        if (m) {
-          // Модель и разделители — часть метки, поэтому уезжают внутрь span
-          meta.children.push({ type: 'text', value: m[1] })
-          tail.value = tail.value.slice(m[1].length)
-        }
-      }
-      host.children[0] = meta
-    }
-
-    visit(tree)
+function splitLabels(text) {
+  let [name, role, mode] = [text, null, null]
+  for (let m; (m = NOTE_LABELS_TAIL.exec(name)); name = name.slice(0, m.index)) {
+    role ||= /ведущий|исполнитель/.exec(m[0])?.[0]
+    mode ||= /включён|выключен/.exec(m[0])?.[0]
   }
+  return { name, role, mode }
 }
 
-// Кем подписан перевод статуса — источником, а не моделью. Зеркало
-// TRANSITION_RE в backend/notes.py: там же сказано, почему одной стрелки для
-// опознания мало и почему содержимое скобок не разбирается (имя модели задаёт
-// человек, и скобки внутри него законны)
-const MOVE_SOURCE = /·\s*(доска|скрипт(\s+вручную)?(\s*\([^·]+\))?)\s*·\s*$/
-const MOVE_TEXT = /^([^·→,«»]+) → ([^·→,«»]+)$/
+// Подпись → что показать: имя с цветом роли, приглушённое уточнение и режим
+// проекта на момент записи. Чего в подписи нет, то остаётся неизвестным
+function readSignature(signature) {
+  const decision = NOTE_DECISION.exec(signature)
+  if (decision) {
+    const { name, role, mode } = splitLabels(decision[1] || '')
+    const writer = role || name
+    return { label: 'решение пользователя', detail: writer && `записал ${writer}`, color: 'role-user', mode }
+  }
+  const source = MOVE_SOURCE.exec(signature)
+  if (source) {
+    const { mode } = splitLabels(source[2] || '')
+    return { label: source[1], color: 'role-system', mode, source: source[1] }
+  }
+  const { name, role, mode } = splitLabels(signature)
+  return role ? { label: role, detail: name, color: ROLE_CLASS[role], mode }
+    : { label: name, color: 'role-unknown', mode }
+}
 
-// Перевод статуса — событие, а не мысль агента: в хронологии их разделяет глаз,
-// а не чтение. Поэтому статусы красятся цветом своих колонок, а сам пункт
-// получает класс — он убирает маркер списка и приглушает строку.
-//
-// Плагин идёт ПОСЛЕ rehypeNoteMeta: тот уже унёс дату с подписью в свой span,
-// и в тексте остаётся ровно переход. Разбирать полную строку самим значило бы
-// повторять чужой разбор и ломаться от каждой его правки.
-export function rehypeStatusMove() {
+// Перевод статуса — событие, а не мысль агента: статусы красятся цветом своих колонок
+function moveChips(text) {
+  const m = MOVE_TEXT.exec(text.trim())
+  if (!m) return null
+  const chip = (label) => {
+    const style = statusStyleByLabel(label)
+    return element('span', style ? ['status-chip', style.header] : ['status-chip'], [label])
+  }
+  return [chip(m[1]), ' → ', chip(m[2])]
+}
+
+function readNote(li) {
+  if (li.type !== 'element' || li.tagName !== 'li') return null
+  // В «просторном» списке содержимое обёрнуто в <p>
+  const loose = li.children?.[0]?.tagName === 'p'
+  const [head, ...rest] = (loose ? li.children[0] : li).children || []
+  if (head?.tagName !== 'strong') return null
+  const date = textOf(head).trim()
+  if (!NOTE_DATE.test(date)) return null
+
+  let signature = ''
+  if (rest[0]?.type === 'text') {
+    const m = NOTE_AUTHOR.exec(rest[0].value)
+    signature = m?.[1] || ''
+    rest[0] = { ...rest[0], value: rest[0].value.slice(m ? m[0].length : 0).replace(/^\s*·\s*/, '') }
+  }
+  const block = loose ? -1 : rest.findIndex((node) => BLOCK_TAG.test(node.tagName))
+  const text = block < 0 ? rest : rest.slice(0, block)
+  return { date, signature, text, tail: loose ? li.children.slice(1) : block < 0 ? [] : rest.slice(block) }
+}
+
+// Комментарии карточки: над текстом время, автор цветом своей роли и модель, день
+// и смена автономного режима — разделителями. Полная подпись остаётся в подсказке,
+// файл задачи не меняется.
+export function rehypeNotes() {
   return (tree) => {
+    let day = null
+    let mode = null
+
+    const row = (note) => {
+      const { label, detail, color, source, mode: noted } = readSignature(note.signature)
+      const at = moment(note.date.replace(' ', 'T'))
+      const rows = []
+      if (at && at.day !== day) {
+        day = at.day
+        rows.push(element('li', ['day-divider'], [day]))
+      }
+      // Где режим неизвестен, смены не видно: сравниваем с последним известным
+      if (noted && mode && noted !== mode) {
+        rows.push(element('li', ['mode-divider'], [`автономный режим ${noted}`]))
+      }
+      mode = noted || mode
+
+      const chips = source && note.text.every((node) => node.type === 'text')
+        ? moveChips(note.text.map(textOf).join('')) : null
+      const head = [element('time', ['entry-time'], [at ? at.time : note.date], at ? { dateTime: at.iso, title: at.full } : {})]
+      if (label) head.push(element('span', ['role-name'], [label]))
+      if (detail) head.push(element('span', ['note-detail'], [detail]))
+      const oneLine = chips || source?.startsWith('скрипт')
+      rows.push(element('li', ['note', color, ...(oneLine ? ['note-line'] : [])], [
+        element('div', ['note-head'], head, { title: note.signature || undefined }),
+        element('p', [], chips || note.text),
+        ...note.tail,
+      ]))
+      return rows
+    }
+
     const visit = (node) => {
       for (const child of node.children || []) {
-        if (child.type === 'element' && child.tagName === 'li') markMove(child)
-        else visit(child)
+        if (child.type !== 'element' || child.tagName === 'li') continue
+        // Разделители считаются внутри своей секции
+        if (child.tagName === 'h2') [day, mode] = [null, null]
+        const notes = child.tagName === 'ul' ? child.children.map(readNote) : []
+        if (notes.some(Boolean)) {
+          child.properties = { ...child.properties, className: ['notes'] }
+          child.children = child.children.flatMap((item, i) => (notes[i] ? row(notes[i]) : [item]))
+        } else {
+          visit(child)
+        }
       }
     }
-
-    const chip = (label) => {
-      const style = statusStyleByLabel(label)
-      return {
-        type: 'element', tagName: 'span',
-        properties: { className: style ? ['status-chip', style.header] : ['status-chip'] },
-        children: [{ type: 'text', value: label }],
-      }
-    }
-
-    const markMove = (li) => {
-      const host = li.children?.[0]?.tagName === 'p' ? li.children[0] : li
-      const [meta, tail] = host.children || []
-      if (!meta || meta.properties?.className?.[0] !== 'note-meta') return
-      if (!MOVE_SOURCE.test(textOf(meta))) return
-      if (!tail || tail.type !== 'text') return
-
-      const m = MOVE_TEXT.exec(tail.value.trim())
-      if (!m) return
-
-      host.children.splice(1, 1, chip(m[1]), { type: 'text', value: ' → ' }, chip(m[2]))
-      li.properties = li.properties || {}
-      li.properties.className = [...(li.properties.className || []), 'status-move']
-    }
-
     visit(tree)
   }
 }

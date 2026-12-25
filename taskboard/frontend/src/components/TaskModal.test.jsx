@@ -139,26 +139,26 @@ test('карточка отправляет первое сообщение и �
   fireEvent.change(await screen.findByRole('textbox', { name: 'Сообщение исполнителю' }),
     { target: { value: 'Покажи промежуточный результат' } })
   fireEvent.click(screen.getByRole('button', { name: 'Отправить сообщение' }))
-  expect(await screen.findByText('Ожидает доставки')).toBeTruthy()
+  expect(await screen.findByText('ожидает доставки')).toBeTruthy()
   expect(sent).toEqual([{ run_id: 7, session_id: 'executor', request_id: expect.any(String),
                          text: 'Покажи промежуточный результат' }])
 
   view.unmount()
   const waiting = open()
-  expect(await screen.findByText('Ожидает доставки')).toBeTruthy()
+  expect(await screen.findByText('ожидает доставки')).toBeTruthy()
   waiting.unmount()
   const [message] = dispatch.dialogue
   dispatch = { ...dispatch, dialogue: [{ ...message, state: 'delivered' },
                                        { kind: 'reaction', id: 'r1', text: 'Понял, покажу.' }] }
   const delivered = open()
   expect(await screen.findByText('Понял, покажу.')).toBeTruthy()
-  expect(screen.getByText('Доставлено')).toBeTruthy()
+  expect(screen.queryByText(/доставлено/i)).toBeNull()
   delivered.unmount()
 
   dispatch = { ...dispatch, run_id: 8, session_id: 'replacement', dialogue: [],
                previous_dialogue: [{ ...message, state: 'failed' }] }
   open()
-  expect(await screen.findByText('Не доставлено')).toBeTruthy()
+  expect(await screen.findByText('не доставлено')).toBeTruthy()
 })
 
 test('карточка форматирует реплику и показывает локальную ссылку как подпись', async () => {
@@ -226,7 +226,7 @@ test('карточка отправляет ответ в указанную с�
   expect(input.value).toBe('')
   fireEvent.change(input, { target: { value: 'Синий' } })
   fireEvent.click(screen.getByRole('button', { name: 'Ответить на вопрос' }))
-  expect(await screen.findByText('Сверяем доставку')).toBeTruthy()
+  expect(await screen.findByText('сверяем доставку')).toBeTruthy()
   expect(sent).toEqual([{ run_id: 7, session_id: 'session-local', question_id: 'q1',
                           question_version: 11, text: 'Синий', request_id: expect.any(String) }])
 
@@ -242,9 +242,9 @@ test('карточка отправляет ответ в указанную с�
   expect(await screen.findByText('Какой оттенок?')).toBeTruthy()
   expect(screen.getByText('Какой цвет используем?')).toBeTruthy()
   expect(screen.getByText('Синий')).toBeTruthy()
-  expect(screen.getAllByText('Доставлено')).toHaveLength(2)
+  expect(screen.queryByText(/доставлено/i)).toBeNull()
   expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
-  expect(screen.getAllByText('Агент')).toHaveLength(2)
+  expect(screen.getAllByText('Исполнитель')).toHaveLength(2)
   expect(screen.getAllByText('Вы')).toHaveLength(3)
 })
 
@@ -297,9 +297,8 @@ test('на проверке отчёт и диалог сворачиваютс�
   expect(within(readyBlock).getByText(dispatch.cwd)).toBeTruthy()
   expect(screen.getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
   const log = within(dialogue).getByRole('list', { name: 'Диалог с исполнителем' })
-  expect(log.closest('.dispatcher-thread').classList.contains('bg-[#0b0b0b]')).toBe(true)
-  expect(within(log).getByText('Агент').closest('li').classList.contains('bg-[#191919]')).toBe(true)
-  expect(within(log).getByText('Вы').closest('li').classList.contains('bg-[#122536]')).toBe(true)
+  expect(within(log).getByText('Исполнитель').closest('li').className).toBe('thread-entry role-executor')
+  expect(within(log).getByText('Вы').closest('li').className).toBe('thread-entry role-user')
 
   const readyToggle = within(readyBlock).getByRole('button', { name: 'Готово к проверке' })
   const dialogueToggle = within(dialogue).getByRole('button', { name: 'Диалог с исполнителем' })
@@ -789,4 +788,106 @@ test('текст, диалог и правка раздела идут во вс
   } finally {
     style.remove()
   }
+})
+
+test('у реплик видны время, день и пометка только у открытого вопроса', async () => {
+  const year = new Date().getFullYear()
+  const at = (day, hour, minute) => new Date(year, 2, day, hour, minute).toISOString()
+  const dispatch = {
+    state: 'waiting', harness: 'claude', run_id: 7, session_id: 'executor', can_reply: true, can_message: true,
+    question: 'Какой оттенок?', question_id: 'q2', question_version: 15,
+    dialogue: [
+      { kind: 'question', id: 11, text: 'Какой цвет?', occurred_at: at(4, 23, 50) },
+      { kind: 'reply', id: 'r1', question_version: 11, text: 'Синий', source: 'lead', state: 'delivered', occurred_at: at(4, 23, 58) },
+      { kind: 'message', id: 'm0', text: 'Старая реплика', state: 'failed' },
+      { kind: 'message', id: 'm1', text: 'как поживает?', state: 'queued', occurred_at: at(5, 0, 10) },
+      { kind: 'question', id: 15, text: 'Какой оттенок?', occurred_at: at(5, 0, 12) },
+    ],
+  }
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  const thread = await screen.findByRole('list', { name: 'Диалог с исполнителем' })
+  const rows = [...thread.children].map((li) => (li.className === 'day-divider' ? li : li.firstElementChild).textContent)
+  expect(rows).toEqual(['4 марта', 'Исполнитель23:50', 'Ведущий23:58', 'Выне доставлено', '5 марта',
+                        'Вы00:10ожидает доставки', 'Исполнитель00:12вопрос'])
+  expect(within(thread).getByText('23:50').title).toContain(`4 марта ${year}`)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Действия с сообщением' }))
+  expect(screen.getByRole('button', { name: 'Отправить без закрытия вопроса' }).className).not.toContain('amber')
+  expect(screen.getByRole('button', { name: 'Ответить на вопрос' }).className).toContain('amber')
+})
+
+async function showNotes(lines) {
+  const body = `## Описание\n\n- **2020-01-01** обычный список\n\n## Комментарии\n\n${lines.join('\n')}\n\n## История коммитов\n`
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), body }) }))
+  open()
+  await screen.findByText('Комментарии')
+  return document.querySelector('ul.notes')
+}
+const noteRows = (list) => [...list.children].map((li) => {
+  const cells = li.classList.contains('note') ? [...li.firstElementChild.children, ...[...li.children].slice(1)] : [li]
+  return cells.map((cell) => cell.textContent).join(' | ')
+})
+
+test('комментарии: роль цветом, модель рядом, режим и день разделителями', async () => {
+  const year = new Date().getFullYear()
+  const list = await showNotes([
+    `- **${year}-03-04 22:57** · скрипт (Claude Opus 5.6, исполнитель, автономный режим включён) · Testing → Development`,
+    `- **${year}-03-04 23:13** · Claude Opus 5.6 (исполнитель, автономный режим включён) · Готов разбор в \`dispatch.py\``,
+    `- **${year}-03-04 23:20** · решение пользователя (записал Claude Opus 5.6, ведущий, автономный режим включён) · Оба места ведут к ответу.`,
+    `- **${year}-03-05 00:02** · Codex (GPT-6) (ведущий, автономный режим выключен) · Проверил.`,
+    `- **${year}-03-05 00:03** · скрипт вручную (Codex (GPT-6), автономный режим выключен) · Development → Testing`,
+    `- **${year}-03-05 00:04** · решение пользователя (записал Claude Opus 5.6, автономный режим выключен) · Без роли.`,
+  ])
+  expect(noteRows(list)).toEqual([
+    '4 марта',
+    '22:57 | скрипт | Testing → Development',
+    '23:13 | исполнитель | Claude Opus 5.6 | Готов разбор в dispatch.py',
+    '23:20 | решение пользователя | записал ведущий | Оба места ведут к ответу.',
+    '5 марта',
+    'автономный режим выключен',
+    '00:02 | ведущий | Codex (GPT-6) | Проверил.',
+    '00:03 | скрипт вручную | Development → Testing',
+    '00:04 | решение пользователя | записал Claude Opus 5.6 | Без роли.',
+  ])
+  const classOf = (text) => within(list).getByText(text).closest('li').className
+  expect(classOf('исполнитель')).toBe('note role-executor')
+  expect(classOf('ведущий')).toBe('note role-lead')
+  expect(classOf('Без роли.')).toBe('note role-user')
+  expect(classOf('скрипт')).toBe('note role-system note-line')
+  expect(within(list).getAllByText('Testing')[0].className).toContain('status-chip')
+  expect(within(list).getByText('dispatch.py').tagName).toBe('CODE')
+  // Полная подпись из файла остаётся под рукой
+  expect(within(list).getByText('исполнитель').parentElement.title)
+    .toBe('Claude Opus 5.6 (исполнитель, автономный режим включён)')
+})
+
+test('старые комментарии: неизвестные роль и режим не придуманы, вложенный текст цел', async () => {
+  const list = await showNotes([
+    '- **2020-07-28 14:32** · Claude Opus 5 · причина бага в парсере',
+    '  - первая находка',
+    '  - вторая находка',
+    '- **2020-07-28 15:04** · доска · Development → Testing',
+    '- **2020-07-28 15:05** · доска · проверил, замечаний нет',
+    '- **2020-07-28 15:06** · Claude Opus 5.6 (автономный режим включён) (исполнитель, автономный режим включён) · Двойная метка.',
+    '- **2020-07-28 15:07** · скрипт (Claude Opus 5) · секция → «Комментарии», миграция',
+    '- **2020-07-28 15:08** · Codex (GPT-6) (автономный режим включён) · Только режим.',
+    '- **2020-07-28 15:09** · запись без подписи',
+    '- строка от руки',
+  ])
+  expect(noteRows(list)).toEqual([
+    '28 июля 2020 г.',
+    expect.stringMatching(/^14:32 \| Claude Opus 5 \| причина бага в парсере\s* \|/),
+    '15:04 | доска | Development → Testing',
+    '15:05 | доска | проверил, замечаний нет',
+    '15:06 | исполнитель | Claude Opus 5.6 | Двойная метка.',
+    '15:07 | скрипт | секция → «Комментарии», миграция',
+    '15:08 | Codex (GPT-6) | Только режим.',
+    '15:09 | запись без подписи',
+    'строка от руки',
+  ])
+  expect(list.querySelectorAll('.role-unknown')).toHaveLength(3)
+  expect(list.querySelectorAll('.role-unknown > ul > li')).toHaveLength(2)
+  expect(within(list).getByText('проверил, замечаний нет').closest('li').className).toBe('note role-system')
+  expect(document.querySelectorAll('.notes')).toHaveLength(1)
 })

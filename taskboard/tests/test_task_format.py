@@ -204,9 +204,9 @@ class TaskRenderingTest(unittest.TestCase):
         и читают. Шаблон узкий, чтобы обычные списки описания не задело.
         """
         src = (FRONTEND / "components" / "TaskModal.jsx").read_text(encoding="utf-8")
-        self.assertIn("rehypeNoteMeta", src, "метка заметки не оформляется")
+        self.assertIn("rehypeNotes", src, "метка заметки не оформляется")
         css = (FRONTEND / "index.css").read_text(encoding="utf-8")
-        self.assertIn(".note-meta", css, "нет стиля приглушённой метки")
+        self.assertIn(".note-detail", css, "нет стиля приглушённой метки")
 
     def test_checklist_rendered_as_checkboxes(self) -> None:
         """Чеклист должен быть чекбоксами, а не текстом `[x]`: это GFM-разметка."""

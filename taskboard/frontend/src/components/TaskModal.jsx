@@ -9,7 +9,7 @@ import { statusLabel, statusStyle } from '../statuses'
 import { TASK_TYPES, taskType } from '../taskTypes'
 import { TASK_SIZES, taskSize } from '../taskSizes'
 import { highlight, rehypeHighlight } from '../highlight'
-import { logMarkdownComponents, rehypeNoteMeta, rehypeScenarios, rehypeStatusMove } from '../markdown'
+import { logMarkdownComponents, rehypeNotes, rehypeScenarios } from '../markdown'
 import { INLINE_FIELD } from '../fields'
 import { useListKeys } from '../listKeys'
 import { taskBody, taskCopyText } from '../taskText'
@@ -340,8 +340,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
   // перерисовывает всё дерево на каждый рендер модалки
   const rehypePlugins = useMemo(
     () => (query?.trim()
-      ? [rehypeNoteMeta, rehypeStatusMove, rehypeScenarios, rehypeHighlight(query)]
-      : [rehypeNoteMeta, rehypeStatusMove, rehypeScenarios]),
+      ? [rehypeNotes, rehypeScenarios, rehypeHighlight(query)]
+      : [rehypeNotes, rehypeScenarios]),
     [query],
   )
   // Оттенок шапки модалки в цвет статуса задачи (применится после загрузки)

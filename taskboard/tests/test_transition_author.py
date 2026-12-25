@@ -71,12 +71,12 @@ class MirrorTest(unittest.TestCase):
         return re.compile(m.group(1))
 
     def test_front_recognises_nested_parentheses(self) -> None:
-        tail = f" · {NESTED} · "
-        self.assertIsNotNone(self.move_source().search(tail), tail)
+        # Фронт сверяет подпись, уже вырезанную из строки
+        self.assertIsNotNone(self.move_source().search(NESTED), NESTED)
 
     def test_front_still_rejects_a_plain_author(self) -> None:
         """Подпись обычного комментария переводом не считается и на фронте."""
-        self.assertIsNone(self.move_source().search(" · Claude Opus 5 · "))
+        self.assertIsNone(self.move_source().search("Claude Opus 5"))
 
     def test_both_sides_forbid_the_separator_inside(self) -> None:
         """Границей подписи остаётся ` · ` — иначе разбор съест соседнее поле."""

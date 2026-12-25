@@ -431,7 +431,7 @@ class Store:
             run = dict(row)
             if with_events:
                 events = db.execute(f"""
-                    SELECT id, run_id, kind, text, question_id, request_id FROM dispatch_events
+                    SELECT id, run_id, kind, text, question_id, request_id, occurred_at FROM dispatch_events
                     WHERE run_id = ? AND kind NOT IN {PANEL_EVENTS} ORDER BY id
                 """, (run["id"],))
                 run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
@@ -442,7 +442,8 @@ class Store:
                     SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages WHERE run_id = ?
                 """, (run["id"],))]
                 run["previous_dialogue"] = [dict(entry) for entry in db.execute("""
-                    SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state, message.detail
+                    SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state, message.detail,
+                           event.occurred_at
                     FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
                     LEFT JOIN dispatch_messages message ON message.event_id = event.id
                     WHERE run.tasks_dir = ? AND run.task_id = ? AND run.id <> ?
@@ -2948,12 +2949,12 @@ def workspace_view(tasks_dir: Path, task_id: str) -> dict | None:
 def _dialogue_entry(kind: str, entry: dict) -> dict:
     kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
     return {"kind": kind, "id": entry["id"], "text": entry["text"],
-            **{key: entry[key] for key in ("state", "detail", "source") if entry.get(key)}}
+            **{key: entry[key] for key in ("state", "detail", "source", "occurred_at") if entry.get(key)}}
 
 
 def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
-    reply_order = {event.get("request_id"): event["id"] for event in events
-                   if event["kind"] in {"reply", "lead_reply", "telegram_reply"}}
+    reply_events = {event.get("request_id"): event for event in events
+                    if event["kind"] in {"reply", "lead_reply", "telegram_reply"}}
     by_event = {message["event_id"]: message for message in messages}
     dialogue = []
     for event in events:
@@ -2966,11 +2967,13 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
         elif kind in DIALOGUE_EVENTS:
             entry = by_event.get(event_id) if kind == "message" else event
             if entry:
-                dialogue.append(((event_id, 0), _dialogue_entry(kind, entry)))
+                dialogue.append(((event_id, 0), _dialogue_entry(kind, {**entry, "occurred_at": event["occurred_at"]})))
     for reply in replies:
         version = reply["question_version"]
-        dialogue.append(((reply_order.get(reply["id"], version), 1),
-                         {**_dialogue_entry("reply", reply), "question_version": version}))
+        # Ответ без события остаётся без времени: придумывать его нельзя.
+        event = reply_events.get(reply["id"], {"id": version, "occurred_at": None})
+        entry = _dialogue_entry("reply", {**reply, "occurred_at": event["occurred_at"]})
+        dialogue.append(((event["id"], 1), {**entry, "question_version": version}))
     # В старых базах открытый вопрос мог предшествовать журналу.
     version = run["question_version"]
     if run["question"] and not any(entry["kind"] == "question" and entry["id"] == version

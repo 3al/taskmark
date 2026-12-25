@@ -721,11 +721,7 @@
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
 .dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }
 .dispatcher-dialogue .dispatcher-thread { border: 0; }
-.dispatcher-dialogue form label { display: block; color: var(--blue); }
 .dispatcher-dialogue p[role="alert"] { color: var(--red); }
-.dispatcher-dialogue form { padding: 10px 14px; border-color: #28282d; }
-.dispatcher-dialogue textarea { padding: 6px 9px; background: #121215; border-color: #38383e; }
-.dispatcher-dialogue form button { border-color: #705420; background: #291f12; color: var(--amber); padding: 5px 10px; }
 
 .dispatcher-hint-button {
   display: inline-grid;
