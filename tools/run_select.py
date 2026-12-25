@@ -1,0 +1,494 @@
+"""Какие тесты нужны правке: карта «тест → строки» и выбор по ней.
+
+Карту записывает полный прогон: для каждого теста — строки проекта, которые он
+выполнил, и файлы, которые он прочитал. Она привязана к коммиту. Правка задачи
+сравнивается с интеграционной веткой, номера строк переводятся в номера карты.
+"""
+
+from __future__ import annotations
+
+import ast
+import gzip
+import json
+import os
+import re
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from run_trace import mask
+
+MAP = "map.json.gz"
+# Сколько уже существующих тестов проверяют каждую изменённую строку. В опыте TASK-483 на
+# четырёх настоящих правках один тест на строку пропускал часть намеренных поломок, а от
+# трёх пропусков не было. Пять взято с запасом.
+SEVERAL = 5
+# Правке в одну строку пяти тестов мало: они часто проходят функцию одним путём. Поэтому
+# выбор пополняется тестами, которые идут иначе, пока сумма их времени не дойдёт до этой,
+# в секундах. На восьми процессах это около 15 секунд. Из 25 поломок правкой в одну строку
+# выбор ловил 19 без добора и не меньше 23 с ним, больший добор ничего не добавлял.
+EXTRA = 100.0
+# От этих файлов зависят все тесты сразу
+COMMON = {"taskboard/requirements.txt", "taskboard/tests/__init__.py", "tools/run_trace.py"}
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
+
+
+class Unknown(Exception):
+    """Выбрать тесты нельзя, нужен весь набор. Текст — причина."""
+
+
+def git(root: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=root, check=True,
+                          stdin=subprocess.DEVNULL, capture_output=True)
+    return done.stdout.decode("utf-8", "replace")
+
+
+# --- Карта ----------------------------------------------------------------
+
+
+def save_map(path: Path, commit: str, deps: dict[str, dict], times: dict, loads: dict, broken: set) -> None:
+    """Записать карту полного прогона. Упавшие и пропущенные тесты в неё не входят и потому запустятся."""
+    tests = {}
+    for name, found in deps.items():
+        if name not in broken:
+            tests[name] = {**found, "time": round(times.get(name, 0), 3)}
+    text = json.dumps({"commit": commit, "tests": tests, "loads": loads}, ensure_ascii=False)
+    draft = path.with_suffix(f".{os.getpid()}")
+    draft.write_bytes(gzip.compress(text.encode("utf-8"), 5))
+    os.replace(draft, path)
+
+
+def load_map(shared: Path | None) -> dict:
+    if shared is None:
+        raise Unknown("проект не в репозитории Git")
+    try:
+        found = json.loads(gzip.decompress((shared / MAP).read_bytes()))
+        for test in found["tests"].values():
+            test["lines"] = {name: int(bits, 16) for name, bits in test["lines"].items()}
+        return found
+    except FileNotFoundError:
+        raise Unknown("карты связей ещё нет, её запишет полный прогон") from None
+    except (OSError, ValueError, KeyError, TypeError, EOFError):
+        raise Unknown("карта связей не читается") from None
+
+
+# --- Разбор кода -----------------------------------------------------------
+
+
+class Source:
+    """Файл Python: какие строки составляют одну инструкцию и что в них названо."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text.splitlines()
+        self.simple: list[tuple[int, int]] = []          # инструкции внутри функций
+        self.functions: list[tuple[int, int, int, str, ast.AST]] = []  # начало, тело, конец, имя, узел
+        self.outer: list[tuple[int, int, set, ast.AST]] = []  # инструкции модуля и классов
+        self.body(ast.parse(text).body, "", False)
+
+    def body(self, nodes: list, prefix: str, inner: bool) -> None:
+        for node in nodes:
+            start = min([node.lineno, *(item.lineno for item in getattr(node, "decorator_list", ()))])
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not inner:
+                first = node.body[0]
+                doc = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+                head = (first.end_lineno + 1) if doc else first.lineno
+                self.functions.append((start, head, node.end_lineno, prefix + node.name, node))
+                self.body(node.body, prefix, True)
+            elif isinstance(node, ast.ClassDef) and not inner:
+                self.outer.append((start, node.body[0].lineno - 1, {node.name}, node))
+                self.body(node.body, prefix + node.name + ".", False)
+            elif inner:
+                blocks = [getattr(node, name) for name in ("body", "orelse", "finalbody") if getattr(node, name, None)]
+                blocks += [item.body for item in (*getattr(node, "handlers", ()), *getattr(node, "cases", ()))]
+                blocks = [block for block in blocks if isinstance(block, list)]
+                self.simple.append((start, blocks[0][0].lineno - 1 if blocks else node.end_lineno))
+                for block in blocks:
+                    self.body(block, prefix, True)
+            else:
+                self.outer.append((start, node.end_lineno, bound(node), node))
+
+    def function(self, line: int):
+        return next((item for item in self.functions if item[0] <= line <= item[2]), None)
+
+    def statement(self, line: int) -> tuple[int, int]:
+        """Границы инструкции внутри функции."""
+        around = [item for item in self.simple if item[0] <= line <= item[1]]
+        return max(around, default=(line, line))
+
+    def blank(self, line: int) -> bool:
+        text = self.text[line - 1].strip() if 0 < line <= len(self.text) else ""
+        return not text or text.startswith("#")
+
+
+def bound(node: ast.AST) -> set[str]:
+    """Имена, которые инструкция модуля или класса даёт остальному коду."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return {(item.asname or item.name).split(".")[0] for item in node.names}
+    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)}
+
+
+def imported(node: ast.AST) -> set[str]:
+    module = f"{getattr(node, 'level', 0)}{getattr(node, 'module', '')}"
+    return {f"{module}:{item.name}:{item.asname}" for item in node.names}
+
+
+# --- Правка ----------------------------------------------------------------
+
+
+class Change:
+    """Правка задачи относительно интеграционной ветки вместе с незакоммиченным."""
+
+    def __init__(self, root: Path) -> None:
+        settings = root / "tasks/.taskboard.json"
+        stored = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
+        self.root = root
+        self.base = git(root, "merge-base", "HEAD", stored.get("integration_branch") or "dev").strip()
+        self.files: dict[str, str] = {}
+        parts = git(root, "diff", "--name-status", "--no-renames", "-z", self.base).split("\0")[:-1]
+        self.files.update(zip(parts[1::2], parts[::2]))
+        for name in git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")[:-1]:
+            if not name.startswith("tasks/"):
+                self.files[name] = "A"
+
+    def hunks(self, name: str) -> list[tuple[int, int, int, int]]:
+        """Изменённые места: начало и длина в основе, начало и длина в рабочем файле."""
+        if self.files[name] == "A":
+            return [(0, 0, 1, len(self.current(name).splitlines()))]
+        return hunks(git(self.root, "diff", "-U0", "--no-renames", "--no-ext-diff", self.base, "--", name))
+
+    def current(self, name: str) -> str:
+        path = self.root / name
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def hunks(text: str) -> list[tuple[int, int, int, int]]:
+    return [(int(a), int(b or 1), int(c), int(d or 1)) for a, b, c, d in HUNK.findall(text)]
+
+
+def translate(moved: list[tuple], start: int, end: int) -> int:
+    """Строки основы битами в номерах карты. Место, изменённое после карты, берётся целиком."""
+    found, shift = 0, 0
+    pieces = []
+    line = start
+    for old, count, new, size in moved:
+        # У вставки и удаления без строк позиция указывает на строку перед местом
+        first = new if size else new + 1
+        if first > end and size:
+            break
+        if line < first:
+            pieces.append((line + shift, min(end, first - 1) + shift))
+            line = min(end + 1, first)
+        if size and line <= min(end, first + size - 1):
+            pieces.append((old if count else old, old + max(count - 1, 0) if count else old + 1))
+            line = first + size
+        shift = (old + count if count else old + 1) - (first + size)
+        if line > end:
+            break
+    if line <= end:
+        pieces.append((line + shift, end + shift))
+    for first, last in pieces:
+        first = max(first, 1)
+        if last >= first:
+            found |= ((1 << (last - first + 1)) - 1) << first
+    return found
+
+
+# --- Выбор -----------------------------------------------------------------
+
+
+class Selection:
+    def __init__(self, root: Path, shared: Path | None, tests: list[str], several: int = SEVERAL,
+                 extra: float = EXTRA) -> None:
+        self.root, self.several, self.extra, self.ids = root, several, extra, tests
+        self.touched: set[tuple[str, int, int]] = set()  # функции с изменёнными строками
+        self.why: dict[str, str] = {}
+        try:
+            self.change = Change(root)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise Unknown("не удалось узнать изменённые файлы") from None
+        self.map = load_map(shared)
+        common = sorted(COMMON & set(self.change.files))
+        if common:
+            raise Unknown(f"изменён {common[0]}, от него зависят все тесты")
+        self.known = {name: self.map["tests"][name] for name in tests if name in self.map["tests"]}
+        self.sources: dict[str, Source | None] = {}
+        self.moves: dict[str, list] = {}
+        self.places: dict[str, dict[str, int]] = {}
+        self.loose: list[str] = []
+        try:
+            self.choose()
+        except (subprocess.SubprocessError, OSError, SyntaxError, UnicodeError) as error:
+            raise Unknown(f"правку не удалось разобрать ({type(error).__name__})") from None
+
+    def add(self, names, reason: str) -> None:
+        for name in names:
+            self.why.setdefault(name, reason)
+
+    def choose(self) -> None:
+        self.add((name for name in self.ids if name not in self.known), "новые или без записи в карте")
+        if not self.change.files:
+            return
+        self.add((name for name, test in self.known.items() if test["unknown"]), "связь с кодом неизвестна")
+        units: list[set[str]] = []
+        for name, status in self.change.files.items():
+            linked = self.readers(name, status)
+            if name.endswith(".py"):
+                found = self.code(name)
+                # Установку скрипта в проект проверяют несколько тестов, его работу — выполненные строки
+                if deploying := {test for test, links in self.known.items() if name in links["deployed"]}:
+                    found.append(deploying)
+                units += found
+                linked |= set().union(*found) if found else set()
+            if not linked and status != "A":
+                self.loose.append(name)
+        self.cover(units)
+
+    def readers(self, name: str, status: str) -> set[str]:
+        """Тесты, связанные с файлом целиком: прочитали его или запустили в его папке программу."""
+        folder = name.rpartition("/")[0]
+        modules = {module for module, reads in self.map["loads"].items() if name in reads}
+        found = set()
+        for test, links in self.known.items():
+            lines = links["lines"]
+            if (name in links["whole"] or name in links["reads"] and name not in lines
+                    or status != "M" and folder in links["dirs"]
+                    or any(name.startswith(item + "/") for item in links["folders"])
+                    or modules and any(item in lines for item in modules)):
+                found.add(test)
+        self.add(found, "читают изменённые файлы")
+        return found
+
+    # --- Изменённые строки ---
+
+    def source(self, name: str) -> Source | None:
+        """Файл в том виде, от которого отходит правка; None — его там не было."""
+        if name not in self.sources:
+            try:
+                text = git(self.root, "show", f"{self.change.base}:{name}")
+            except subprocess.CalledProcessError:
+                text = None
+            self.sources[name] = None if text is None else Source(text)
+        return self.sources[name]
+
+    def at(self, name: str, start: int, end: int) -> set[str]:
+        """Тесты, которые выполняли эти строки."""
+        if name not in self.moves:
+            self.moves[name] = hunks(git(self.root, "diff", "-U0", "--no-renames", "--no-ext-diff",
+                                         self.map["commit"], self.change.base, "--", name))
+            self.places[name] = {test: links["lines"][name] for test, links in self.known.items()
+                                 if name in links["lines"]}
+        wanted = translate(self.moves[name], start, end)
+        return {test for test, bits in self.places[name].items() if bits & wanted}
+
+    def code(self, name: str) -> list[set[str]]:
+        """Тесты каждого изменённого места файла."""
+        old = self.source(name)
+        if old is None:
+            return []
+        text = self.change.current(name)
+        new = Source(text) if text else None
+        spans: set[tuple[str, int, int]] = set()
+        names: set[tuple[str, bool]] = set()
+        for start, count, first, size in self.change.hunks(name):
+            if count:
+                lines = [line for line in range(start, start + count) if not old.blank(line)]
+            else:
+                # Вставка: её выполнят тесты, проходящие рядом в той же функции
+                near = new.function(first) if new else None
+                lines = [line for line in (start, start + 1) if near and not old.blank(line)
+                         and (found := old.function(line)) and found[3] == near[3]]
+            for line in lines:
+                self.place(name, old, new, line, spans, names)
+            if new:
+                self.fresh_names(old, new, first, size, names)
+        for word, member in names:
+            self.references(name, word, member, spans, {(name, word)})
+        units = []
+        for where, start, end in sorted(spans):
+            tests = self.at(where, start, end)
+            function = self.source(where).function(start)
+            if tests and function:
+                self.touched.add((where, function[0], function[2]))
+            if where == name and function and function[3].rpartition(".")[2].startswith("test") \
+                    and where.startswith("taskboard/tests/"):
+                self.add(tests, "новые или изменённые")
+            if tests:
+                units.append(tests)
+        return units
+
+    def place(self, name: str, old: Source, new: Source | None, line: int, spans: set, names: set) -> None:
+        function = old.function(line)
+        if function:
+            start, head, end, title, node = function
+            if line >= head:
+                spans.add((name, *old.statement(line)))
+                return
+            # Подпись, декоратор или описание: важны все, кто вызывает функцию
+            spans.add((name, head, end))
+            for item in node.decorator_list:
+                names.update((word.id, False) for word in ast.walk(item) if isinstance(word, ast.Name))
+            return
+        for start, end, words, node in old.outer:
+            if start <= line <= end:
+                if isinstance(node, ast.ClassDef):
+                    spans.add((name, start, node.end_lineno))
+                    return
+                spans.add((name, start, end))
+                member = node.col_offset > 0
+                names.update((word, member) for word in changed_names(words, node, new))
+                return
+
+    @staticmethod
+    def fresh_names(old: Source, new: Source, first: int, size: int, names: set) -> None:
+        """Появившееся определение могло заменить прежнее с тем же именем."""
+        before = {item[3] for item in old.functions}
+        for start, _, _, title, _ in new.functions:
+            if first <= start < first + size and title not in before:
+                names.add((title.rpartition(".")[2], "." in title))
+
+    def references(self, origin: str, word: str, member: bool, spans: set, seen: set) -> None:
+        """Места, где используется имя уровня модуля или класса."""
+        if word.startswith("__") or word.startswith("test_"):
+            return
+        stem = Path(origin).stem
+        pattern = re.compile(rf"\b{re.escape(word)}\b")
+        for name in self.python_files():
+            source = None
+            if name != origin and name not in self.sources and not self.mentions(name, word, stem, member):
+                continue
+            source = self.source(name)
+            if source is None or name != origin and not member and not any(stem in text for text in source.text):
+                continue
+            dotted = re.compile(rf"\.{re.escape(word)}\b") if member and name != origin else pattern
+            for line, text in enumerate(source.text, 1):
+                if not dotted.search(text) or source.blank(line):
+                    continue
+                function = source.function(line)
+                if function:
+                    if line >= function[1]:
+                        spans.add((name, *source.statement(line)))
+                    else:
+                        spans.add((name, function[1], function[2]))
+                    continue
+                for start, end, words, node in source.outer:
+                    if start <= line <= end and not isinstance(node, (ast.ClassDef, ast.Import, ast.ImportFrom)):
+                        for other in words - {word}:
+                            if (name, other) not in seen:
+                                seen.add((name, other))
+                                self.references(name, other, node.col_offset > 0, spans, seen)
+
+    def python_files(self) -> list[str]:
+        if not hasattr(self, "_files"):
+            self._files = [name for name in git(self.root, "ls-tree", "-r", "-z", "--name-only", self.change.base).split("\0")
+                           if name.endswith(".py")]
+        return self._files
+
+    def mentions(self, name: str, word: str, stem: str, member: bool) -> bool:
+        """Дешёвая проверка до разбора файла. Изменённые в задаче уже разобраны."""
+        path = self.root / name
+        if not path.is_file():
+            return True
+        text = path.read_text(encoding="utf-8", errors="replace")
+        return word in text and (member or stem in text)
+
+    def cover(self, units: list[set[str]]) -> None:
+        """Набрать тесты на изменённые места: сперва несколько на каждое, потом добор на отведённое время."""
+        reason = "проходят через изменённые строки"
+        left = []
+        for unit in map(frozenset, set(map(frozenset, units))):
+            need = min(self.several, len(unit)) - len(unit & self.why.keys())
+            if need > 0:
+                left.append([need, unit])
+        where = defaultdict(list)
+        for item in left:
+            for test in item[1]:
+                where[test].append(item)
+        spent = 0.0
+        while left:
+            best = max((test for test in where if test not in self.why),
+                       key=lambda test: (sum(item[0] > 0 for item in where[test]) / (self.known[test]["time"] + 0.5), test))
+            self.why[best] = reason
+            spent += self.known[best]["time"]
+            for item in where[best]:
+                item[0] -= 1
+            left = [item for item in left if item[0] > 0]
+        for test in self.varied(set().union(*units) if units else set()):
+            spent += self.known[test]["time"]
+            if spent > self.extra:
+                break
+            self.why[test] = reason
+
+    def varied(self, tests: set[str]):
+        """Остальные тесты изменённых мест: вперёд те, что проходят изменённые функции иначе, чем уже выбранные."""
+        paths: dict[str, set] = {test: set() for test in tests}
+        for number, (name, start, end) in enumerate(sorted(self.touched)):
+            wanted = translate(self.moves[name], start, end)
+            for test, bits in self.places[name].items():
+                if test in paths and bits & wanted:
+                    paths[test].add((number, bits & wanted))
+        seen = set().union(*(paths[test] for test in tests & self.why.keys()))
+        rest = sorted(tests - self.why.keys(), key=lambda test: (self.known[test]["time"], test))
+        while rest:
+            # Новый путь через функцию ценнее, при равенстве тест дешевле
+            best = max(rest, key=lambda test: (bool(paths[test] - seen), -self.known[test]["time"]))
+            if not paths[best] - seen:
+                yield from rest
+                return
+            seen |= paths[best]
+            rest.remove(best)
+            yield best
+
+    # --- Что осталось без проверки ---
+
+    def unchecked(self, executed: dict[str, int]) -> list[tuple[str, list[int]]]:
+        """Изменённые строки кода, которые не выполнил ни один запущенный тест."""
+        found = []
+        for name in sorted(self.change.files):
+            if not name.endswith(".py") or name.startswith("taskboard/tests/") or not (self.root / name).is_file():
+                continue
+            code = executable(self.change.current(name), name)
+            changed = {line for _, _, first, size in self.change.hunks(name) for line in range(first, first + size)}
+            missed = sorted(line for line in changed & code if not executed.get(name, 0) >> line & 1)
+            if missed:
+                found.append((name, missed))
+        return found
+
+
+def changed_names(words: set[str], node: ast.AST, new: Source | None) -> set[str]:
+    """Имена инструкции, значение которых в новом файле стало другим."""
+    if new is None:
+        return words
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        now = set().union(*(imported(item[3]) for item in new.outer if isinstance(item[3], (ast.Import, ast.ImportFrom))))
+        return {(part.rsplit(":", 1)[1] if not part.endswith(":None") else part.split(":")[-2]).split(".")[0]
+                for part in imported(node) - now}
+    same = {ast.dump(item[3]) for item in new.outer}
+    return set() if ast.dump(node) in same else words
+
+
+def executable(text: str, name: str) -> set[int]:
+    """Строки, о которых Python сообщает при выполнении."""
+    found, queue = set(), [compile(text, name, "exec", dont_inherit=True)]
+    while queue:
+        code = queue.pop()
+        found |= {line for _, _, line in code.co_lines() if line}
+        found.discard(code.co_firstlineno if code.co_name != "<module>" else 0)
+        queue += [item for item in code.co_consts if hasattr(item, "co_lines")]
+    return found
+
+
+def ranges(lines: list[int]) -> str:
+    """Номера строк коротко: 3–5, 9."""
+    parts: list[list[int]] = []
+    for line in lines:
+        if parts and line == parts[-1][1] + 1:
+            parts[-1][1] = line
+        else:
+            parts.append([line, line])
+    return ", ".join(str(a) if a == b else f"{a}–{b}" for a, b in parts)
+
+
+def pack(found: dict) -> dict:
+    """Связи теста в виде, пригодном для передачи и записи."""
+    return {"lines": {name: hex(mask(numbers)) for name, numbers in found["lines"].items()},
+            **{key: sorted(found[key]) for key in ("reads", "deployed", "dirs", "whole", "folders")}, "unknown": found["unknown"]}

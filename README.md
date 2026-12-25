@@ -203,8 +203,9 @@ npm install                    # зависимости фронтенда
 npm run build                  # пересборка (dist коммитится)
 
 # тесты (из корня репозитория; запускает и тесты компонентов)
-py tools/run_tests.py          # тесты диспетчера идут, только если правки его касаются
+py tools/run_tests.py          # тесты, которые проходят через изменённые строки
 py tools/run_tests.py --all    # полный набор
+py tools/background_tests.py   # полный набор в фоне на ветке dev
 cd taskboard/frontend && npm test   # только тесты компонентов (Vitest + jsdom)
 ```
 

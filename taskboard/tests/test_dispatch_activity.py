@@ -192,16 +192,22 @@ class ClaudeActivityTest(Clock, unittest.TestCase):
             self.until(lambda run: run["activity"]["programs"])
 
     def settle(self):
-        """Дождаться замера, в котором программа уже только ждёт."""
-        time.sleep(1)
-        for _ in range(2):
-            self.worker.tick()
-            time.sleep(.4)
-        self.worker.tick()
+        """Дождаться двух замеров подряд, в которых программа уже только ждёт."""
+        idle = 0
+        for _ in range(60):
+            time.sleep(.4)  # Замер не чаще PROGRAM_PROBE, поэтому каждый проход видит новый.
+            idle = idle + 1 if self.until(lambda run: run["activity"])["activity"]["programs"] is False else 0
+            if idle == 2:
+                return
+        self.fail("Программа не затихла")
 
     def work_minutes(self, count):
-        for _ in range(count):
-            time.sleep(.1)  # Программе нужно время, чтобы потратить процессор.
+        for number in range(count):
+            # На занятой машине работа программы видна не в каждом замере, а молчанием
+            # диспетчер считает десять минут подряд без неё.
+            if number % 4 == 0:
+                self.until(lambda run: run["activity"]["programs"])
+            time.sleep(.1)
             self.minutes(1)
 
     def test_busy_command_is_long_but_alive(self):

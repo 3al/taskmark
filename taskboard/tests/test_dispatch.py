@@ -25,6 +25,7 @@ from backend import app as api, config, dispatch, dispatch_codex, dispatch_git, 
 from backend.agents.codex import CodexAgent
 from backend.notes import append_note
 from backend.statuses import PRESETS
+from tests import script_copy
 from tests.git_sample import repository
 
 
@@ -223,7 +224,7 @@ class DispatchTest(unittest.TestCase):
     def project(self, name, activate=False):
         tasks = self.home / name / "tasks"
         tasks.mkdir(parents=True)
-        (tasks / "set_status.py").write_bytes(STATUS_SCRIPT.read_bytes())
+        script_copy.install(STATUS_SCRIPT, tasks)
         root = tasks.parent
         repository(root)
         config.save_project_config(tasks, {"pipeline": ["backlog", "todo", "development", "testing", "done"],
@@ -3525,7 +3526,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(len(self.codex.sent), 1)
         self.assertIn("set_status.py", self.state()["detail"])
         self.assertEqual(self.state()["question_id"], target["question_id"])
-        (self.tasks / "set_status.py").write_bytes(STATUS_SCRIPT.read_bytes())
+        script_copy.install(STATUS_SCRIPT, self.tasks)
         self.worker.tick()
         self.assertEqual(len(self.codex.sent), 2)
 

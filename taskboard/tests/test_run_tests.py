@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,18 @@ import unittest
 
 TESTS = Path(__file__).resolve().parent
 SCRIPT = TESTS.parents[1] / "tools/run_tests.py"
+_folder = tempfile.TemporaryDirectory(prefix="taskmark-run-tests-", ignore_cleanup_errors=True)
+
+
+def _run(top: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), "--top", str(top), "--jobs", "2", *args],
+                          capture_output=True, encoding="utf-8", timeout=100,
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                   cwd=root, check=True, capture_output=True)
 
 
 class RunTestsTest(unittest.TestCase):
@@ -33,9 +46,7 @@ class RunTestsTest(unittest.TestCase):
         (self.top / f"tests/test_{name}.py").write_text(text, encoding="utf-8")
 
     def run_tests(self, *args: str, code: int) -> str:
-        done = subprocess.run(
-            [sys.executable, str(SCRIPT), "--top", str(self.top), "--jobs", "2", *args],
-            capture_output=True, encoding="utf-8", timeout=100, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        done = _run(self.top, *args)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done.stdout
 
@@ -142,47 +153,6 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("долгих 0", output)
         self.assertNotIn("БЮДЖЕТ", self.run_tests("test_sum", "--budget", "0.5", code=0))
 
-    def test_dispatcher_tests_run_only_when_the_change_concerns_it(self) -> None:
-        repo, self.top = self.top, self.top / "taskboard"
-        self.top.mkdir()
-        (repo / "tests").rename(self.top / "tests")
-        for name in ("dispatch", "other"):
-            self.module(name, """
-                class Some(unittest.TestCase):
-                    def test_it(self): pass
-                """)
-        backend = self.top / "backend"
-        backend.mkdir()
-        api = "def api_board():\n    return 1\n" + "\n" * 9 + "def api_dispatch():\n    return 1\n"
-        (backend / "app.py").write_text(api, encoding="utf-8")
-
-        def git(*args: str) -> None:
-            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-                           cwd=repo, check=True, capture_output=True)
-
-        git("init", "--initial-branch=dev")
-        git("add", ".")
-        git("commit", "-m", "Основа")
-        git("switch", "-c", "task")
-        skipped = "Не запускались тесты диспетчера: 1. Изменённые файлы его не касаются"
-
-        (backend / "app.py").write_text(api.replace("1", "2", 1), encoding="utf-8")
-        output = self.run_tests(code=0)
-        self.assertIn(skipped, output)
-        self.assertIn("тестов 1,", output)
-        self.assertIn("Полный набор: ключ --all", self.run_tests("--all", code=0))
-        self.assertIn("тестов 1,", self.run_tests("test_dispatch", code=0))
-
-        (backend / "app.py").write_text(api.replace("return 1\n", "return 2\n"), encoding="utf-8")
-        git("commit", "-am", "Правка задачи")
-        self.assertIn("изменения в taskboard/backend/app.py касаются диспетчера", self.run_tests(code=0))
-        git("switch", "dev")
-        self.assertIn(skipped, self.run_tests(code=0))
-        (backend / "dispatch_git.py").touch()
-        output = self.run_tests(code=0)
-        self.assertIn("изменён taskboard/backend/dispatch_git.py", output)
-        self.assertIn("тестов 2,", output)
-
     def test_process_that_dies_at_start_is_reported_at_once(self) -> None:
         self.module("start", """
             import os
@@ -203,6 +173,171 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("СОБРАНЫ ДВАЖДЫ: 1", output)
         self.assertNotIn("Тестов: ", output, "прогон остановлен до запуска тестов")
         self.assertIn("test_first.First.test_it", self.ending(output))
+
+
+@lru_cache(maxsize=None)
+def _project() -> Path:
+    """Репозиторий с маленьким набором, для которого полный прогон уже записал карту."""
+    root = Path(_folder.name) / "project"
+    top = root / "taskboard"
+    (top / "tests").mkdir(parents=True)
+    (top / "tests/__init__.py").touch()
+    shutil.copy(TESTS / "slow.py", top / "tests")
+    files = {
+        "backend/__init__.py": "",
+        "backend/app.py": """
+            LIMIT = 10
+
+            def shared(value):
+                if value > LIMIT:
+                    return LIMIT
+                return value
+
+            def other():
+                return 1
+
+            def alone():
+                return 2
+            """,
+        "templates/tool.py": """
+            import sys
+
+            def answer():
+                return "да"
+
+            def unused():
+                return "нет"
+
+            if sys.argv[1:] == ["answer"]:
+                print(answer())
+            """,
+        "notes.md": "первая строка\n",
+        "tests/test_shared.py": "import unittest\nfrom backend import app\n\nclass Shared(unittest.TestCase):\n" + "".join(
+            f"    def test_{number}(self): self.assertEqual(app.shared({number}), {number})\n" for number in range(8)),
+        "tests/test_rest.py": """
+            import shutil, subprocess, sys, tempfile, unittest
+            from pathlib import Path
+            from backend import app
+
+            TOP = Path(__file__).resolve().parents[1]
+
+            class Rest(unittest.TestCase):
+                def test_other(self): self.assertEqual(app.other(), 1)
+                def test_limit(self): self.assertEqual(app.shared(99), 10)
+                def test_notes(self): self.assertIn("строка", (TOP / "notes.md").read_text("utf-8"))
+                def test_tool(self):
+                    with tempfile.TemporaryDirectory() as folder:
+                        copy = shutil.copy(TOP / "templates/tool.py", folder)
+                        done = subprocess.run([sys.executable, copy, "answer"], capture_output=True)
+                    self.assertEqual(done.returncode, 0)
+            """,
+        "tests/test_strange.py": """
+            import subprocess, sys, unittest
+
+            class Strange(unittest.TestCase):
+                def test_unknown(self): subprocess.run([sys.executable, "-I", "-c", "pass"], check=True)
+            """,
+    }
+    for name, text in files.items():
+        path = top / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+    _git(root, "init", "--initial-branch=dev", "--template=")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "Основа")
+    done = _run(top, "--all")
+    assert done.returncode == 0, done.stdout + done.stderr
+    return root
+
+
+@unittest.skipUnless(hasattr(sys, "monitoring"), "карту связей пишет Python 3.12 и новее")
+class SelectionTest(unittest.TestCase):
+    """Какие тесты идут перед сдачей задачи."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "project"
+        shutil.copytree(_project(), self.root)
+        self.top = self.root / "taskboard"
+        _git(self.root, "switch", "-c", "task")
+
+    def edit(self, name: str, old: str, new: str) -> None:
+        path = self.top / name
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    def run_tests(self, *args: str, code: int = 0) -> str:
+        done = _run(self.top, *args)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout
+
+    def test_changed_line_is_checked_by_several_tests_and_the_rest_is_named(self) -> None:
+        self.edit("backend/app.py", "    return value", "    return value + 0")
+        output = self.run_tests("--extra", "0")
+        self.assertIn("   5  проходят через изменённые строки", output)
+        self.assertIn("   1  связь с кодом неизвестна", output)
+        self.assertIn("Не запускаются: 7.", output)
+        self.assertIn("Весь набор пройдёт в фоне после сдачи", output)
+        self.assertIn("тестов 6,", output)
+        self.assertIn("   8  проходят через изменённые строки", self.run_tests(), "на дешёвые тесты время есть")
+
+        # Поломка видна сразу, закоммичена она или нет
+        self.edit("backend/app.py", "    return value + 0", "    return value + 1")
+        _git(self.root, "commit", "-am", "Правка задачи")
+        self.assertIn("упало 5", self.run_tests("--extra", "0", code=1))
+
+    def test_constant_is_checked_where_it_is_used(self) -> None:
+        self.edit("backend/app.py", "LIMIT = 10", "LIMIT = 11")
+        self.assertIn("test_limit", self.run_tests(code=1))
+
+    def test_new_and_changed_tests_run_and_unchecked_lines_are_named(self) -> None:
+        self.edit("backend/app.py", "    return 2", "    value = 3\n    return value")
+        self.edit("tests/test_rest.py", "app.other(), 1)", "app.other(), 1, 'другое')")
+        (self.top / "tests/test_new.py").write_text(
+            "import unittest\nclass New(unittest.TestCase):\n    def test_new(self): pass\n", encoding="utf-8")
+        output = self.run_tests()
+        self.assertIn("   1  новые или без записи в карте", output)
+        self.assertIn("   1  новые или изменённые", output)
+        self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/backend/app.py: 12–13", output)
+        self.assertIn("тестов 3,", output)
+
+    def test_files_and_programs_lead_to_their_tests(self) -> None:
+        self.edit("notes.md", "первая", "другая")
+        self.edit("templates/tool.py", '"да"', "1 / 0")
+        output = self.run_tests(code=1)
+        self.assertIn("test_tool", output)
+        self.assertIn("   1  читают изменённые файлы", output)
+        self.assertIn("тестов 3,", output)
+
+        _git(self.root, "checkout", ".")
+        (self.top / "unread.md").write_text("текст", encoding="utf-8")
+        _git(self.root, "add", ".")
+        self.edit("templates/tool.py", '"нет"', '"никогда"')
+        output = self.run_tests()
+        self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/templates/tool.py: 7", output)
+
+    def test_suite_growth_does_not_change_the_choice(self) -> None:
+        _git(self.root, "switch", "dev")
+        (self.top / "tests/test_many.py").write_text(
+            "import unittest\nclass Many(unittest.TestCase):\n"
+            + "".join(f"    def test_{number}(self): pass\n" for number in range(100)), encoding="utf-8")
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", "Сотня тестов")
+        self.assertIn("тестов 113,", self.run_tests("--all"))
+        _git(self.root, "switch", "-c", "next")
+        self.edit("backend/app.py", "    return value", "    return value + 0")
+        output = self.run_tests("--extra", "0")
+        self.assertIn("Не запускаются: 107.", output)
+        self.assertIn("тестов 6,", output)
+
+    def test_without_a_map_the_whole_suite_runs(self) -> None:
+        (self.root / ".git/taskmark-tests/map.json.gz").unlink()
+        self.edit("backend/app.py", "    return value", "    return value + 0")
+        output = self.run_tests()
+        self.assertIn("Полный набор: карты связей ещё нет", output)
+        self.assertIn("тестов 13,", output)
 
 
 if __name__ == "__main__":
