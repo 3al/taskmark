@@ -656,6 +656,10 @@ test('во время лимита проход называет, что и ко
   await act(async () => changed())
   expect(await pass.findByText('Ждёт TASK-009')).toBeTruthy()
   expect(pass.queryByText('Лимит исчерпан')).toBeNull()
+
+  Object.assign(p.runs[0], { display_state: 'network', waits: { kind: 'network' } })
+  await act(async () => changed())
+  expect(await pass.findByText('Ждёт сети')).toBeTruthy()
 })
 
 test('деления полосы называют состояние задачи при наведении и с клавиатуры', async () => {

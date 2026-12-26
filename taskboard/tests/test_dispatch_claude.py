@@ -595,6 +595,108 @@ class ClaudeDispatchTest(unittest.TestCase):
                 self.close_all()
                 self.task("TASK-042")
 
+    PROXY = "Ошибка прокси: Tunnel connection failed: 502 Bad Gateway"
+
+    def offline(self, text=PROXY, name="offline"):
+        (self.fake / name).write_text(text, encoding="utf-8")
+
+    def attempts(self):
+        folder = self.root / self.state()["session_id"] / "messages"
+        return len(list(folder.glob("*/[0-9]*")))
+
+    def network_wait(self):
+        return self.until(lambda run: run["waits"] == {"kind": "network"})
+
+    def test_launch_is_repeated_until_the_network_returns(self):
+        self.offline()
+        start = int(time.time())
+        clock = self.at(start)
+        self.launch()
+        run = self.network_wait()
+        for count, pause in enumerate((60, 120, 300, 600, 900, 900), 1):
+            due = self.panel()["next_probe"]
+            self.assertEqual(due, start + pause)
+            self.assertEqual((self.attempts(), self.panel()["display_state"]), (count, "network"))
+            self.assertIn(f"502 Bad Gateway. Следующая попытка в {time.strftime('%H:%M', time.localtime(due))}.",
+                          self.state()["detail"])
+            clock.stop()
+            clock = self.at(due - 1)
+            self.ticks()
+            self.assertEqual(self.attempts(), count)
+            clock.stop()
+            self.restart()
+            clock, start = self.at(due), due
+            if count == 6:
+                (self.fake / "offline").unlink()
+                break
+            self.until(lambda run: self.attempts() == count + 1 and run["waits"])
+        # Ведущего зовут один раз, когда сети нет уже полчаса.
+        self.assertEqual([kind for kind, _ in self.delivery()], ["blocked"])
+        done = self.until(lambda run: run["state"] == "idle" and not run["waits"])
+        self.assertEqual(done["session_id"], run["session_id"])
+        self.assertEqual(len(self.transcript()), 1)
+
+    def test_lost_connection_to_the_service_is_repeated_without_wrapper(self):
+        for text in ("API Error: Connection error.", "API Error: Unable to connect to API (ENOTFOUND)"):
+            with self.subTest(text):
+                self.offline(text, "no_api")
+                self.launch()
+                self.network_wait()
+                due = self.panel()["next_probe"]
+                self.assertEqual(len(self.transcript()), 1)
+                (self.fake / "no_api").unlink()
+                clock = self.at(due)
+                self.until(lambda run: run["state"] == "idle" and not run["waits"])
+                clock.stop()
+                self.assertEqual(len(self.transcript()), 2)
+                self.assertIn("не было связи. Выполни его", self.transcript()[1]["text"])
+                self.close_all()
+
+    def test_other_launch_failures_stop_at_once(self):
+        for text in ("Ошибка прокси: Tunnel connection failed: 407 Proxy Authentication Required",
+                     "Ошибка прокси: Выходной IP отличается от ожидаемого", "Что-то пошло не так"):
+            with self.subTest(text):
+                self.offline(text)
+                self.launch()
+                run = self.until(lambda run: run["state"] == "failed")
+                self.assertIn(text, run["detail"])
+                self.at(time.time() + 9000)
+                self.ticks()
+                self.assertEqual(self.attempts(), 1)
+                self.close_all()
+
+    def test_person_ends_or_hurries_waiting_for_network(self):
+        self.offline()
+        self.launch()
+        self.network_wait()
+        self.task("TASK-042", "development", extra="paused: Ждём\n")
+        self.until(lambda run: run["state"] == "suspended")
+        clock = self.at(time.time() + 9000)
+        self.ticks()
+        self.assertEqual(self.attempts(), 1)
+        clock.stop()
+        self.task("TASK-042", "development")
+        self.until(lambda run: self.attempts() == 2 and run["waits"])
+        (self.fake / "offline").unlink()
+        self.request_run("resume", request_id="hurry")
+        self.until(lambda run: len(self.transcript()) == 1 and run["state"] == "idle" and not run["waits"])
+        self.assertIn("Возьми TASK-042", self.transcript()[0]["text"])
+
+    def test_queue_keeps_the_place_and_stop_ends_retries(self):
+        self.lead()
+        self.queue_board("TASK-042", "TASK-041")
+        self.offline()
+        queue = self.script("queue", "start", "Разбери", "--mode", "automatic", "--all", "--request-id", "q1")["queue"]
+        run = self.network_wait()
+        self.ticks()
+        self.assertIsNone(self.request_run("status", task_id="TASK-041")["dispatch"])
+        self.script("queue", "stop", "--queue-id", str(queue["id"]), "--run-id", str(run["run_id"]),
+                    "--turn-id", run["turn_id"], "--request-id", "q2")
+        self.until(lambda run: (run["recovery"] or {}).get("reason") == "stopped")
+        self.at(time.time() + 9000)
+        self.ticks()
+        self.assertEqual(self.attempts(), 1)
+
     def test_limit_stops_the_pass_but_not_the_other_harness(self):
         self.lead()
         self.queue_board("TASK-042", "TASK-041")

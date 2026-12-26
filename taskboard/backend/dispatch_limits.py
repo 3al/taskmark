@@ -8,7 +8,7 @@ import json
 import re
 from typing import NamedTuple
 
-from backend import dispatch_codex
+from backend import dispatch_codex, dispatch_network
 
 # Срок неизвестен: с таким промежутком пробуем продолжить одну остановленную задачу.
 PROBE_EVERY = 30 * 60
@@ -47,14 +47,14 @@ _AFTER = re.compile(r"(?:Продолжится|Работа начнётся) �
 
 
 def waits(run) -> dict | None:
-    """Чего ждёт поручение без хода: лимита своей среды или задачи, занявшей проект."""
+    """Чего ждёт поручение без хода: лимита своей среды, сети или задачи, занявшей проект."""
     detail = run["detail"] or ""
     if run["state"] in {"queued", "suspended", "returning"} and _HELD.match(detail):
         return {"kind": "limit"}
     after = _AFTER.fullmatch(detail)
     if after and (run["state"] == "suspended" or run["state"] == "idle" and run["recovery_event"]):
         return {"kind": "place", "task_id": after[1]}
-    return None
+    return {"kind": "network"} if dispatch_network.waits(run) else None
 
 
 def cause(error: dict) -> str:

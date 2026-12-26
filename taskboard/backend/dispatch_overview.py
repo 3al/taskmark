@@ -269,6 +269,7 @@ _EXECUTOR_DETAILS = {
     "stopped": "Ход остановлен по команде пользователя",
     "limit": "Лимит исчерпан",
     "limit_wait": "Ждёт восстановления лимита",
+    "network": "Ждёт, когда появится сеть",
     "place": "Ждёт, когда освободится проект",
     "ready": "Передал результат на проверку",
 }
@@ -302,7 +303,7 @@ def _state(run: dict) -> str:
         return "question"
     reason = (run["recovery"] or {}).get("reason")
     if waits := dispatch.dispatch_limits.waits(run):
-        return "limit_wait" if waits["kind"] == "limit" else "place"
+        return "limit_wait" if waits["kind"] == "limit" else waits["kind"]
     if _interrupted(run):
         return "interrupted"
     if reason == "stopped":

@@ -191,7 +191,7 @@ class ClaudeExecutor:
                 cause = f"Отказано в разрешении: {', '.join(state.denied)}."
             found.append((moment, state.model, ClaudeTurn(
                 id=mid, state="running" if state.stage in RUNNING else _TURN_STATES[state.stage],
-                limit=state.reason == "limit", cause=cause, declined=bool(state.denied),
+                limit=state.reason == "limit", network=state.reason == "network", cause=cause, declined=bool(state.denied),
                 answered=bool(state.answer), answer=state.answer, resets_at=state.resets_at)))
         chat = self.agent._chat(folder)
         for path in (folder / "chat/turns").glob("*.json"):
@@ -248,6 +248,18 @@ class ClaudeExecutor:
 
     def send(self, session: str, text: str, *, permissions: dict | None = None) -> str:
         return self._send(session, text)
+
+    def retry(self, session: str, turn_id: str) -> str:
+        """Повторить запуск, который сорвался из-за сети."""
+        address = self._address(session)
+        state = self.agent.snapshot(address).messages[turn_id]
+        if state.stage == "not_started":
+            # Сообщение до Claude Code не дошло, отправляем его же.
+            saved = read_json(self.agent.root / address.session / "messages" / turn_id / "message.json")
+            return self._deliver(address, Message(turn_id, saved["text"], origin=saved["origin"]))
+        # Сообщение уже в переписке, повторное с тем же ID среда пропустила бы.
+        return self._send(session, f"Taskmark, продолжение после сбоя сети ({turn_id}).\n\n"
+                                   "Предыдущее сообщение в этой сессии осталось без ответа: не было связи. Выполни его.")
 
     def send_event(self, session: str, payload: dict) -> str:
         """Открытый чат покажет событие сам, закрытый продолжится фоновым ходом."""
