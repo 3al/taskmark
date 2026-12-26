@@ -74,6 +74,26 @@ class DispatchReopenTest(unittest.TestCase):
         self.run_script(task_id, "testing", "--via", "handoff-task", source=session)
         self.finish_turn(task_id)
 
+    def hand_in(self, task_id="TASK-042", *, finish=True):
+        """Сдача без правок и переноса в ветку. Перенос дороже всего остального и нужен не каждому тесту."""
+        run = self.run_of(task_id)
+        self.request_run("checked", "Проверено", source=run["session_id"], task_id=task_id)
+        dispatch.store.change_workspace(dispatch.store.workspace(self.tasks, task_id), phase="delivered",
+                                        integration_commit=self.git("rev-parse", "dev"),
+                                        review_tree=self.git("rev-parse", "dev^{tree}"))
+        if self.status(task_id) == "todo":
+            self.move(task_id, "development")
+        self.move(task_id, "testing")
+        if finish:
+            self.finish_turn(task_id)
+            self.assertEqual(self.run_of(task_id)["state"], "ready")
+
+    def quickly_accepted(self):
+        self.request_run()
+        self.worker.tick()
+        self.hand_in()
+        self.accept(clean=False)
+
     def commits(self, task_id="TASK-042"):
         text = (self.tasks / f"{task_id}-fixture.md").read_text(encoding="utf-8")
         return [line for line in text.partition("## История коммитов")[2].splitlines() if line.startswith("- `")]
@@ -105,7 +125,7 @@ class DispatchReopenTest(unittest.TestCase):
             self.assertIn(part, message)
 
     def test_history_continues_and_acceptance_repeats(self):
-        self.accepted()
+        self.accepted(clean=False)
         first = self.commits()
         self.give_back("TASK-042", "Поправь отступ", "r1")
         self.worker.tick()
@@ -128,10 +148,18 @@ class DispatchReopenTest(unittest.TestCase):
         self.assertEqual(self.commits()[:len(first)], first)
         self.assertEqual(len(self.commits()), len(first) + 1)
         self.assertEqual(api.api_dispatch_statistics(*PERIOD)["accepted"], 1)
-        # Третий заход ничем не отличается от второго.
+
+    def test_task_can_be_reopened_again(self):
+        self.quickly_accepted()
+        self.give_back("TASK-042", "Поправь отступ", "r1")
+        self.worker.tick()
+        self.hand_in()
+        self.accept(clean=False)
         self.give_back("TASK-042", "Ещё раз", "r3")
         self.worker.tick()
-        self.assertEqual([step["label"] for step in self.panel("TASK-042")["stages"]].count("Принято"), 3)
+        self.assertEqual([step["label"] for step in self.panel("TASK-042")["stages"]],
+                         ["Запуск", "Работа", "Проверка", "Принято", "Доработка", "Повторная проверка", "Принято",
+                          "Доработка", "Повторная проверка", "Принято"])
 
     def test_release_stages_allow_return_and_approved_one_needs_consent(self):
         self.accepted()
@@ -260,14 +288,17 @@ class DispatchReopenTest(unittest.TestCase):
         [project] = api.api_dispatch_overview()["projects"]
         return next((item for item in (project["queue"], *project["finished"]) if item["composition"]), None)
 
-    def test_pass_counter_follows_return_and_new_acceptance(self):
-        self.start_queue(allowed_task_ids=["TASK-041", "TASK-042"])
-        for task_id in ("TASK-041", "TASK-042"):
+    def handed_in_pass(self, *task_ids):
+        """Проход, все задачи которого взяты и сданы на проверку."""
+        self.start_queue(allowed_task_ids=list(task_ids))
+        for task_id in task_ids:
             self.tick_queue()
-            self.queue_handoff(task_id, f"{task_id}.txt")
-            self.finish_turn(task_id)
+            self.hand_in(task_id)
         self.tick_queue()
-        self.accept("TASK-041")
+
+    def test_pass_counter_follows_return_of_accepted_task(self):
+        self.handed_in_pass("TASK-041", "TASK-042")
+        self.accept("TASK-041", clean=False)
         before = self.pass_view()["composition"]
         self.assertEqual((before["counts"]["accepted"], before["started"]), (1, 2))
 
@@ -278,18 +309,32 @@ class DispatchReopenTest(unittest.TestCase):
         member = next(item for item in composition["members"] if item["id"] == "TASK-041")
         self.assertEqual((member["state"], member["run_id"]), ("open", self.run_of("TASK-041")["run_id"]))
 
+        # Приёмка соседней задачи не возвращает прежнюю приёмку этой.
+        self.accept("TASK-042", clean=False)
+        self.assertEqual(self.pass_view()["composition"]["counts"]["accepted"], 1)
+
+    def test_pass_waits_for_new_acceptance_of_returned_task(self):
+        self.handed_in_pass("TASK-041")
+        self.accept("TASK-041", clean=False)
+        self.give_back("TASK-041", "Поправь отступ", "r1")
+        self.tick_queue()
         # Проход не объявляет, что приняты все задачи, пока возвращённую не примут снова.
-        self.accept("TASK-042")
+        self.assertEqual(self.pass_view()["composition"]["counts"]["accepted"], 0)
+        self.assertFalse(self.finished_events())
+        self.hand_in("TASK-041")
         self.tick_queue()
         self.assertIsNotNone(self.pass_view())
         self.assertFalse(self.finished_events())
-        self.rework("TASK-041")
-        self.assertEqual(self.pass_view()["composition"]["counts"]["accepted"], 1)
-        self.accept("TASK-041")
+        self.accept("TASK-041", clean=False)
         self.tick_queue()
         self.assertEqual(len(self.finished_events()), 1)
 
-        # Проход уже ушёл с экрана: возврат его не возвращает.
+    def test_return_does_not_bring_finished_pass_back(self):
+        self.handed_in_pass("TASK-042")
+        self.accept("TASK-042", clean=False)
+        self.tick_queue()
+        self.assertEqual(len(self.finished_events()), 1)
+        self.assertIsNone(self.pass_view())
         self.give_back("TASK-042", "Поправь цвет", "r2")
         self.tick_queue()
         self.assertIsNone(self.pass_view())
@@ -314,10 +359,10 @@ class DispatchReopenTest(unittest.TestCase):
         self.assertEqual([path.name for path in (self.tasks.parent / ".taskmark-worktrees").iterdir()], [])
 
     def test_usual_return_after_reopening_can_be_withdrawn(self):
-        self.accepted()
+        self.quickly_accepted()
         self.give_back("TASK-042", "Поправь отступ", "r1")
         self.worker.tick()
-        self.rework()
+        self.hand_in()
         cwd = self.run_of("TASK-042")["cwd"]
         self.give_back("TASK-042", "Ещё цвет", "r2")
         self.command("withdraw", "TASK-042", "--request-id", "w2")
@@ -330,14 +375,14 @@ class DispatchReopenTest(unittest.TestCase):
     def test_unfinished_turn_and_unaccepted_work_are_refused(self):
         self.request_run(task_id="TASK-042")
         self.worker.tick()
-        self.queue_handoff("TASK-042", "TASK-042.txt")
+        self.hand_in(finish=False)
         self.command("confirm", "TASK-042", "Проверил")
         self.assertIn("не закончен", self.refuse("return", "Поправь", request_id="r1"))
         self.assertEqual(self.status(), "testing")
         self.finish_turn("TASK-042")
         self.give_back("TASK-042", "Поправь отступ", "r2")
         self.worker.tick()
-        self.rework()
+        self.hand_in()
         # Карточку сдвинули файлом, хотя работу ещё не приняли.
         self.move("TASK-042", "ready_for_release")
         self.assertIn("не приняты", self.refuse("return", "Поправь", request_id="r3"))
