@@ -29,6 +29,7 @@ const STATES = {
   stopped: ['Ход остановлен', 'amber'],
   limit: ['Лимит исчерпан', 'amber'],
   limit_wait: ['Ждёт лимита', 'neutral'],
+  network: ['Ждёт сети', 'amber'],
   failed: ['Запуск или ход завершился ошибкой', 'red'],
   ready: ['Готово к проверке', 'green'],
   working: ['Работает', 'blue'],

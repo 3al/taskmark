@@ -538,6 +538,7 @@ test('при подтверждённом лимите виден срок бе�
 
 test.each([
   ['Ждёт лимита', { kind: 'limit' }, 'Доработка начнётся после восстановления лимита Claude Code, ожидается 25.12.2026 22:50.'],
+  ['Ждёт сети', { kind: 'network' }, 'Claude Code не запустился. Ошибка прокси: 502 Bad Gateway. Следующая попытка в 23:07.'],
   ['Ждёт TASK-414', { kind: 'place', task_id: 'TASK-414' }, 'Продолжится после TASK-414.'],
 ])('карточка называет, чего ждёт поручение: %s', async (heading, waits, detail) => {
   const dispatch = { state: 'suspended', harness: 'claude', detail, waits,

@@ -95,6 +95,7 @@ class Turn:
     id: str | None = None
     state: str = ""  # running · completed · failed · interrupted
     limit: bool = False
+    network: bool = False  # Сбой сети до начала работы: запуск можно повторить.
     cause: str = ""  # Объяснение ошибки словами среды.
     declined: bool = False  # В ходе отклонено действие.
     answered: bool = False  # Есть итоговый ответ, а не только промежуточные реплики.

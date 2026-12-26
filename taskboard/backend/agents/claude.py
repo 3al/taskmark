@@ -13,7 +13,7 @@ import sys
 import time
 from uuid import UUID, uuid4
 
-from backend import config, dispatch_limits
+from backend import config, dispatch_limits, dispatch_network
 from backend.agents import Activity, Address, Message, MessageState, Sent, Snapshot, own_environment
 from backend.agents import programs
 from backend.agents.agent_process import alive, identity, kill_tree, last_error, locked, read_json, write_json
@@ -68,6 +68,7 @@ def _resets_at(info: dict, folder: Path) -> float | None:
 def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     """Состояние одной попытки и попало ли сообщение в переписку."""
     seen = mentioned = False
+    worked = False
     model, denied, limit, result = "", [], None, None
     for item in _events(folder / "out.jsonl"):
         kind = item.get("type")
@@ -79,6 +80,8 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             mentioned = True
         elif kind == "assistant":
             model = (item.get("message") or {}).get("model") or model
+            # Отказ API среда тоже показывает репликой, но с полем error.
+            worked = worked or not item.get("error")
         elif kind == "system" and item.get("subtype") == "permission_denied":
             denied.append(item.get("tool_name") or "")
         elif kind == "rate_limit_event":
@@ -91,7 +94,9 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
         answer = result.get("result") if isinstance(result.get("result"), str) else ""
         if not result.get("is_error"):
             return MessageState("done", answer=answer, **common), True
-        return MessageState("failed", reason="limit" if limit else "error", detail=answer,
+        offline = (not limit and not worked and result.get("terminal_reason") == "api_error"
+                   and dispatch_network.failed(answer))
+        return MessageState("failed", reason="limit" if limit else "network" if offline else "error", detail=answer,
                             resets_at=_resets_at(limit, folder) if limit else None, **common), True
     if alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json")):
         return MessageState("running" if seen else "accepted", **common), seen
@@ -107,7 +112,9 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             pass
     if mentioned:
         return MessageState("unknown", detail="Claude Code не подтвердил запись сообщения."), False
-    return MessageState("not_started", reason="launch", detail=last_error(folder / "err.txt")), False
+    problem = last_error(folder / "err.txt")
+    return MessageState("not_started", reason="network" if dispatch_network.failed(problem) else "launch",
+                        detail=problem), False
 
 
 def _moment(item: dict) -> float | None:

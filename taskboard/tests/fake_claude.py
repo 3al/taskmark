@@ -40,6 +40,8 @@ def main():
     transcript = home / f"{session}.json"
     if "НЕ_ЗАПУСТИЛСЯ" in text and not (home / "fixed").exists():
         sys.exit("Команда запуска недоступна")
+    if (home / "offline").exists():  # Обёртка запуска не дождалась сети.
+        sys.exit((home / "offline").read_text("utf-8"))
     if resume != transcript.exists():
         sys.exit("No conversation found" if resume else "Session ID is already in use")
     history = json.loads(transcript.read_text("utf-8")) if resume else []
@@ -87,6 +89,14 @@ def main():
     if "ОБРЫВ" in text:
         os._exit(1)
     denied, error, answer = [], False, f"ответ {len(history)}"
+    if (home / "no_api").exists():  # Сам Claude Code работает, но связи с сервером нет.
+        answer = (home / "no_api").read_text("utf-8")
+        emit(type="assistant", error="unknown", message={
+            "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": answer}]})
+        emit(type="result", subtype="success", is_error=True, session_id=session, result=answer,
+             terminal_reason="api_error", api_error_status=None, permission_denials=[])
+        lifecycle("completed")
+        return
     if "ОТКАЗ" in text:
         emit(type="system", subtype="permission_denied", tool_name="Bash",
              message="Permission to use Bash has been denied.")

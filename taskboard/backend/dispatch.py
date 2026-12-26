@@ -17,7 +17,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from backend import config, dispatch_activity, dispatch_git, dispatch_limits, notices, registry
+from backend import config, dispatch_activity, dispatch_git, dispatch_limits, dispatch_network, notices, registry
 from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, SessionBusy, Turn, Unavailable
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
@@ -34,7 +34,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 18
+SCHEMA = 19
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -436,6 +436,10 @@ class Store:
                     source_commit TEXT, merge_tip TEXT, integration_commit TEXT
                 )
             """)
+        if version < 19:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            if "network" not in columns:
+                db.execute("ALTER TABLE dispatch_runs ADD COLUMN network TEXT")
             db.execute(f"PRAGMA user_version = {SCHEMA}")
         db.commit()
 
@@ -803,6 +807,40 @@ class Store:
         with self.connection() as db:
             return [dict(row) for row in db.execute(
                 f"SELECT * FROM dispatch_runs WHERE {WAITS_LIMIT} AND kind = 'development' ORDER BY id")]
+
+    def waiting_network(self) -> list[dict]:
+        """Поручения, которые ждут следующей попытки запуска. Паузу и отмену карточки замечают сразу."""
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM dispatch_runs WHERE state = 'idle' AND network IS NOT NULL AND kind = 'development'")
+                if dispatch_network.waits(row)]
+
+    def wait_network(self, run: dict, turn: Turn) -> None:
+        """Назначить следующую попытку запуска, сорвавшегося из-за сети."""
+        now = time()
+        with self.connection() as db:
+            state = dispatch_network.after_failure(json.loads(run["network"] or "null"), turn.id, now)
+            if state["step"] == 0:
+                self._fact(db, run["id"], "network", f"{turn.cause} Taskmark повторит запуск сам.", turn.id)
+            if not state["told"] and now - state["since"] >= dispatch_network.TELL_AFTER:
+                state["told"] = True
+                self._event(db, run["id"], "blocked", "Сеть не появилась за полчаса, работа не начинается. "
+                            f"{turn.cause} Taskmark продолжает попытки сам.", origin="service")
+            moment = now + dispatch_network.pause(state)
+            db.execute(f"""
+                UPDATE dispatch_runs SET state = 'idle', turn_id = ?, detail = ?, network = ?, next_probe = ?,
+                    last_probe = ?, probe_step = 0, recovery_event = NULL WHERE id = ? AND NOT ({FINISHED})
+            """, (turn.id, dispatch_network.description(turn.cause, moment), json.dumps(state), moment, now, run["id"]))
+
+    def network_retried(self, run: dict, turn_id: str) -> None:
+        """Попытка отправлена. Если сорвётся и она, счёт пауз продолжится."""
+        with self.connection() as db:
+            state = json.loads(run["network"] or "null")
+            if state:
+                db.execute("UPDATE dispatch_runs SET network = ? WHERE id = ?",
+                           (json.dumps({**state, "turn": turn_id}), run["id"]))
 
     def suspend(self, run: dict, reason: str) -> bool:
         """Приостановить поручение после завершённого хода."""
@@ -1945,7 +1983,7 @@ class Store:
     def _awaited_in_queue(db, queue_id: int):
         """Поручение прохода, которое на паузе или ждёт лимита и ещё вернётся в него."""
         return db.execute(f"""
-            SELECT task_id, state, detail, recovery_event FROM dispatch_runs WHERE queue_id = ?
+            SELECT task_id, state, detail, recovery_event, next_probe FROM dispatch_runs WHERE queue_id = ?
                 AND resolution IS NOT 'queue_invalidated' AND (state = '{SUSPENDED}' OR {WAITS_LIMIT})
             ORDER BY id LIMIT 1
         """, (queue_id,)).fetchone()
@@ -2024,7 +2062,8 @@ class Store:
                 db.execute("UPDATE dispatch_queues SET approved = 1 WHERE id = ?", (queue_id,))
             elif operation == "stop":
                 run = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (queue["current_run"],)).fetchone()
-                if (not run or run["id"] != run_id or run["state"] not in {"running", "input"}
+                if (not run or run["id"] != run_id
+                        or run["state"] not in {"running", "input"} and not dispatch_network.waits(run)
                         or not turn_id or run["turn_id"] != turn_id):
                     raise DispatchError("Указанный ход уже изменился или завершился. Проверьте состояние прохода.")
                 db.execute("""
@@ -3970,7 +4009,7 @@ class Worker:
                 continue  # Принятый снимок внесём, когда исполнитель закончит сдачу.
             if work["retired"] or not _is_offramp(work):
                 self._integrate(work)
-        for run in self.store.waiting_limit():
+        for run in [*self.store.waiting_limit(), *self.store.waiting_network()]:
             self._follow_card(run)
         self._advance_returns()
         for run in self.store.active(due_only=True):
@@ -4317,6 +4356,28 @@ class Worker:
         if self.store.record_recovery(run, turn_id, reason, state, detail) and self.on_change is not None:
             self.on_change()
 
+    def _retry_launch(self, run: dict, turn: Turn) -> None:
+        """Повторить запуск, который сорвался из-за сети, или назначить следующую попытку."""
+        if not dispatch_network.waits(run):
+            self.store.wait_network(run, turn)
+        elif run["next_probe"] <= time():
+            if problem := self._environment_problem(run):
+                self._fail(run, problem, environment=True)
+                return
+            try:
+                turn_id = self._agent(run).retry(run["session_id"], turn.id)
+            except (SessionBusy, Unavailable):
+                return  # Сверим на следующем опросе.
+            except Rejected as exc:
+                self._fail(run, str(exc))
+                return
+            self.store.network_retried(run, turn_id)
+            self._update_state(run, "running", turn_id=turn_id, detail=None)
+        else:
+            return
+        if self.on_change is not None:
+            self.on_change()
+
     def _check_limit(self, run: dict) -> bool:
         """Продолжить остановленное лимитом поручение, когда наступил срок. False: ничего не изменилось."""
         tasks = Path(run["tasks_dir"])
@@ -4482,6 +4543,10 @@ class Worker:
                                           reset=reset, scope=scope,
                                           details=turn.cause or None) and self.on_change:
                 self.on_change()
+            return
+        if (outcome == "failed" and turn.network and run["manual_stop_turn"] != turn.id
+                and not is_terminal(pipeline, task["meta"].get("status", "")) and not stall_of(task["meta"])["paused"]):
+            self._retry_launch(run, turn)
             return
         if (task["meta"].get("status") == _review_status(pipeline) and not stall_of(task["meta"])["paused"]
                 and run["kind"] in {"development", "local"}):
@@ -4767,8 +4832,13 @@ class Worker:
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
-                                            permissions=permissions)
+            if kind == "resume" and latest.network:
+                # Прежнее сообщение исполнитель не выполнял: повторяем его, а не просьбу продолжить.
+                turn_id = self._agent(run).retry(run["session_id"], latest.id)
+                self.store.network_retried(run, turn_id)
+            else:
+                turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
+                                                permissions=permissions)
         except SessionBusy:
             self.store.update_lead_action(action, "queued")
         except Rejected as exc:
