@@ -704,7 +704,9 @@
 .dispatcher-event-body details { margin-top: 5px; font-size: 12px; color: #b7b7c8; }
 .dispatcher-event-body summary { cursor: pointer; color: #cad5ed; }
 .dispatcher-events time { padding-top: 2px; font: 12px monospace; color: #9999ac; }
-.dispatcher-events--dated li { grid-template-columns: 90px minmax(0, 1fr); }
+/* Колонку задаёт самая длинная дата списка: дата не переносится, тексты стоят ровно */
+.dispatcher-events--dated { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 5px; align-content: start; }
+.dispatcher-events--dated li { grid-column: 1 / -1; grid-template-columns: subgrid; }
 .dispatcher-dialogue {
   margin: 12px 0;
   padding: 0;
