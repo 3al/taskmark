@@ -157,6 +157,7 @@ export default function App() {
   // доске, точка новой версии в шапке)
   const [notices, setNotices] = useState([])
   const noticeSeq = useRef(0)
+  const lastBuild = useRef(null)
   // Помощь: null — закрыта, иначе раздел, на котором её открыли
   const [helpSection, setHelpSection] = useState(null)
   // Живой поиск: строка ввода и результат с бэкенда (id → попадания).
@@ -455,6 +456,19 @@ export default function App() {
     // путём, что и по крестику, вместе с анимацией
     (key) => setNotices((prev) => prev.map(
       (n) => (n.key === key ? { ...n, dismissed: true } : n))),
+    (version) => {
+      const loaded = document.querySelector('meta[name="taskboard-build"]')?.content
+      // Память вкладки переживает переподключение SSE и закрытие карточки.
+      if (!loaded || !version || version === lastBuild.current) return
+      lastBuild.current = version
+      setNotices(prev => {
+        const rest = prev.filter(n => !n.build)
+        if (loaded === version) return rest
+        return [...rest.slice(-4), {
+          id: 'build-' + version, title: 'Сборка обновилась', sticky: true, build: true,
+        }]
+      })
+    },
   ), [refresh, showDispatcher])
 
   const closeNotice = useCallback(
