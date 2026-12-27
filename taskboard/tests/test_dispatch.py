@@ -423,7 +423,7 @@ class DispatchTest(unittest.TestCase):
         self.assertNotIn("action", executor)
         with dispatch.store.connection() as db:
             db.execute("UPDATE dispatch_events SET origin = NULL WHERE run_id = ?", (run,))
-            db.execute("PRAGMA user_version = 11")
+            self.become_old(db, 11)
         self.assertEqual([e["source"] for e in obstacles()],
                          ["Диспетчер", "Источник неизвестен", "Источник неизвестен"])
 
@@ -693,6 +693,12 @@ class DispatchTest(unittest.TestCase):
         return api.api_dispatch_history("TASK-042", project="проект")
 
     @staticmethod
+    def become_old(db, version):
+        """Сделать из новой базы базу прежней версии: триггера версии 20 в ней ещё не было."""
+        db.execute("DROP TRIGGER dispatch_undelivered_message")
+        db.execute(f"PRAGMA user_version = {version}")
+
+    @staticmethod
     def remove_history_migration(db):
         db.execute("DROP INDEX dispatch_dated_events")
         db.execute("DROP INDEX dispatch_event_run")
@@ -707,7 +713,7 @@ class DispatchTest(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM dispatch_events WHERE kind IN ('launch', 'work_started')")
             self.remove_history_migration(db)
-            db.execute("PRAGMA user_version = 5")
+            self.become_old(db, 5)
 
         old_history = self.dispatch_history()["events"]
         self.assertEqual([event["text"] for event in old_history], ["Первый вопрос", "Уточнение"])
@@ -1067,7 +1073,7 @@ class DispatchTest(unittest.TestCase):
             self.remove_history_migration(db)
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN recovery_event")
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN manual_stop_turn")
-            db.execute("PRAGMA user_version = 4")
+            self.become_old(db, 4)
         self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         self.tick_queue()
         self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
@@ -2877,7 +2883,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             for table, column in (("dispatch_runs", "lead_harness"), ("dispatch_queues", "lead_harness"),
                                   ("dispatch_transfers", "target_harness")):
                 db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
-            db.execute("PRAGMA user_version = 13")
+            self.become_old(db, 13)
 
     def test_existing_assignments_belong_to_codex_on_both_sides(self):
         self.queue_board("TASK-042")
@@ -3456,11 +3462,10 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         target = self.state()
         accepted = self.send_message(target, text="Покажи промежуточный результат")
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("DROP TRIGGER dispatch_undelivered_message")
+            self.become_old(db, 8)
             db.execute("ALTER TABLE dispatch_messages DROP COLUMN consultation")
             db.execute("ALTER TABLE dispatch_messages DROP COLUMN detail")
             db.execute("DROP TABLE dispatch_consultation_permissions")
-            db.execute("PRAGMA user_version = 8")
 
         self.worker = dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)})
         [entry] = self.state()["dialogue"]
@@ -4625,7 +4630,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.turn(session, "first", "completed")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE dispatch_runs SET state='failed', detail='Ход Codex прерван.'")
-            db.execute("PRAGMA user_version = 9")
+            self.become_old(db, 9)
         self.worker.tick()
         self.assertEqual(self.state()["state"], "ready")
         self.assertEqual(len(self.codex.sent), 1)
@@ -5176,7 +5181,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 db.execute(f"ALTER TABLE dispatch_runs DROP COLUMN {column}")
             db.execute("DROP INDEX dispatch_runs_queue")
             db.execute("ALTER TABLE dispatch_runs DROP COLUMN queue_id")
-            db.execute("PRAGMA user_version = 1")
+            self.become_old(db, 1)
 
         self.task("TASK-042", "development", extra="paused: Ждём решение\n")
         self.worker.tick()

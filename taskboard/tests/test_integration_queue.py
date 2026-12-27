@@ -449,7 +449,7 @@ class IntegrationQueueTest(unittest.TestCase):
         self.deliver("checked", FIRST, "Проверено")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DROP TABLE dispatch_integrations")
-            db.execute("PRAGMA user_version = 15")  # База прежней версии: очереди в ней ещё не было.
+            test_dispatch.DispatchTest.become_old(db, 15)  # База прежней версии: очереди в ней ещё не было.
         self.deliver("integrate", FIRST)
         self.deliver("delivered", FIRST, "Доска запущена")
         self.assertEqual(self.git("show", f"dev:{FIRST}.txt"), "правка")

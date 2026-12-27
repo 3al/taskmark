@@ -271,6 +271,9 @@ class Store:
         # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
+        # Триггер ссылается на три таблицы. Обновление может их пересоздать, поэтому на это время
+        # его снимаем, а в конце создаём заново: иначе он сорвал бы обновление или пропал с таблицей.
+        db.execute("DROP TRIGGER IF EXISTS dispatch_undelivered_message")
         if version == 0:
             db.execute("ALTER TABLE dispatch_runs ADD COLUMN source_session_id TEXT")
             db.execute("ALTER TABLE dispatch_runs ADD COLUMN context TEXT NOT NULL DEFAULT ''")
@@ -449,21 +452,22 @@ class Store:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
             if "source" not in columns:
                 db.execute("ALTER TABLE dispatch_messages ADD COLUMN source TEXT NOT NULL DEFAULT 'board'")
-            db.execute(f"""
-                CREATE TRIGGER IF NOT EXISTS dispatch_undelivered_message
-                AFTER UPDATE OF state ON dispatch_messages
-                WHEN NEW.state = 'failed' AND OLD.state <> 'failed' AND NEW.source = 'lead'
-                BEGIN
-                    INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
-                    VALUES (NEW.run_id, '{UNDELIVERED_MESSAGE}',
-                            'Сообщение ведущего исполнителю не доставлено.' || COALESCE(' ' || NEW.detail, ''),
-                            NEW.id, strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now'));
-                    INSERT INTO dispatch_lead_delivery (event_id)
-                    SELECT event.id FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
-                    WHERE event.run_id = NEW.run_id AND event.kind = '{UNDELIVERED_MESSAGE}'
-                        AND event.request_id = NEW.id AND run.source_session_id IS NOT NULL;
-                END
-            """)
+        db.execute(f"""
+            CREATE TRIGGER dispatch_undelivered_message
+            AFTER UPDATE OF state ON dispatch_messages
+            WHEN NEW.state = 'failed' AND OLD.state <> 'failed' AND NEW.source = 'lead'
+            BEGIN
+                INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
+                VALUES (NEW.run_id, '{UNDELIVERED_MESSAGE}',
+                        'Сообщение ведущего исполнителю не доставлено.' || COALESCE(' ' || NEW.detail, ''),
+                        NEW.id, strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now'));
+                INSERT INTO dispatch_lead_delivery (event_id)
+                SELECT event.id FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+                WHERE event.run_id = NEW.run_id AND event.kind = '{UNDELIVERED_MESSAGE}'
+                    AND event.request_id = NEW.id AND run.source_session_id IS NOT NULL;
+            END
+        """)
+        if version < SCHEMA:
             db.execute(f"PRAGMA user_version = {SCHEMA}")
         db.commit()
 
