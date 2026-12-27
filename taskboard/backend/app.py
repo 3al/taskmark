@@ -48,7 +48,7 @@ from backend.migrations import (apply_config_migrations, migrate_global_config,
 from backend.pipeline_sources import list_sources
 from backend.requirements import (KNOWN_TYPES_FIELD, PREDICATES, annotate_debt,
                                   apply_preset_exceptions, confirm_requirements,
-                                  gate_impact, is_terminal, move_debt, requirement_text,
+                                  gate_impact, is_terminal, move_debt, old_requirement_marks, requirement_text,
                                   task_debt, task_waivers, unreviewed_task_types)
 from backend.queue_ops import (ensure_pipeline_sections, ensure_section, move_task,
                                relink_entry, retitle_entry)
@@ -1139,6 +1139,7 @@ def api_task(task_id: str) -> dict:
     task["debt"] = [_debt_item(r) for r in (debt.get("debt") or [])]
     # Списанные требования: в открытой задаче показываем всегда, в том числе у
     # закрытой — там смотрят историю решений, а не работают
+    task["old_marks"] = old_requirement_marks(cfg, pipeline, task["meta"])
     task["waived"] = task_waivers(tasks_dir, task_id, cfg, pipeline)
     task["dispatch_enabled"] = dispatch.enabled(tasks_dir)
     task["dispatch"] = dispatch.visible_state(tasks_dir, task_id, task_status=task["meta"].get("status", ""),
