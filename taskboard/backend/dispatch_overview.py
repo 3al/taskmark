@@ -41,7 +41,7 @@ def _load_history(db, runs, *, dialogue=False):
             run_by_id[reply["run_id"]]["replies"].append(dict(reply))
         if dialogue:
             for message in db.execute(f"""
-                SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages
+                SELECT id, run_id, text, state, detail, source, event_id FROM dispatch_messages
                 WHERE run_id IN ({placeholders}) ORDER BY event_id
             """, tuple(run_by_id)):
                 run_by_id[message["run_id"]]["messages"].append(dict(message))
@@ -550,7 +550,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
                 stage(f"revision-{event['id']}", "Доработка", when)
         elif kind == "accepted":
             stage(f"accepted-{event['id']}", "Принято", when)
-        elif kind not in {"queue_issue_paused", "queue_issue_resumed"} and (kind != "failed" or owner["turn_id"]):
+        elif kind not in {"queue_issue_paused", "queue_issue_resumed", dispatch.UNDELIVERED_MESSAGE} and (kind != "failed" or owner["turn_id"]):
             work_stage()
         if kind == "result":
             result = event["text"]

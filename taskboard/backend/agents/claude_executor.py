@@ -14,7 +14,7 @@ from uuid import UUID, uuid4, uuid5
 
 from backend import dispatch_limits
 from backend.agents import (Activity, Address, LaunchFailed, Message, NotSent, Rejected, SessionBusy, Snapshot, Turn,
-                            Unavailable)
+                            Unavailable, message_origin)
 from backend.agents.agent_process import locked, read_json, write_json
 from backend.agents.claude import RUNNING, Claude
 
@@ -33,7 +33,7 @@ _TURN_STATES = {"done": "completed", "failed": "failed", "interrupted": "interru
 
 def message_input(message: dict) -> str:
     return (
-        f"Свободное сообщение из карточки Taskmark (попытка {message['id']}).\n"
+        f"{message_origin(message)}"
         "Ответь на него и продолжи поручение. "
         "Свободное сообщение само по себе не подтверждает сценарии, не закрывает открытый вопрос "
         "и не меняет согласованные границы поручения.\n\n"

@@ -3803,6 +3803,29 @@ def _workspace_guidance(tasks_dir: Path, task_id: str) -> dict | None:
     return {**workspace, "guidance": guidance}
 
 
+DISPATCH_TEXT_LIMIT = 4000  # Столько принимает диспетчер, см. DispatchIn в backend/app.py.
+
+
+def _dispatch_text(source: str) -> str:
+    """Текст команды из файла или стандартного ввода: оболочка портит кавычки и переносы."""
+    try:
+        data = sys.stdin.buffer.read() if source == "-" else Path(source).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"Не удалось прочитать {source}: {exc.strerror or exc}") from exc
+    # Windows PowerShell сохраняет перенаправленный вывод в UTF-16 с меткой порядка байтов.
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    try:
+        text = data.decode(encoding).replace("\r\n", "\n").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Текст не в UTF-8. Сохраните файл в этой кодировке и повторите команду.") from exc
+    if not text:
+        raise ValueError("Текст пуст, отправлять нечего.")
+    if len(text) > DISPATCH_TEXT_LIMIT:
+        raise ValueError(f"В тексте {len(text)} символов, можно не больше {DISPATCH_TEXT_LIMIT}. "
+                         "Сократите его или сошлитесь на файл в папке проекта.")
+    return text
+
+
 def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     if argv[:1] == ["transfer"]:
         parser = argparse.ArgumentParser(description="Проверить состав передачи и принять управление в этом чате")
@@ -3824,9 +3847,12 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                                               "accept", "reconciled", "recheck", "prepare",
                                               "integrate", "delivered", "confirm", "cleanup", "gate",
                                               "cleanup_report", "inbox", "seen", "refresh", "resume",
-                                              "return", "withdraw", "replace", "summary", "result", "blocked"))
+                                              "return", "withdraw", "replace", "summary", "result", "blocked",
+                                              "message"))
     parser.add_argument("task_id", nargs="?")
     parser.add_argument("text", nargs="?", default="")
+    parser.add_argument("--text-file", metavar="ПУТЬ",
+                        help="взять текст из файла в UTF-8, «-» — из стандартного ввода")
     parser.add_argument("--question-id", default="")
     parser.add_argument("--question-version", type=int)
     parser.add_argument("--request-id", default="")
@@ -3850,6 +3876,14 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     args = parser.parse_args(argv)
     tasks_dir = args.tasks_dir.resolve()
+    if args.text_file is not None:
+        try:
+            if args.text:
+                raise ValueError("Укажите текст один раз: в команде или через --text-file.")
+            args.text = _dispatch_text(args.text_file)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
     standalone = False
     if args.operation == "start":
         route = _start_route(tasks_dir, args.task_id, args.harness)

@@ -3456,6 +3456,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         target = self.state()
         accepted = self.send_message(target, text="Покажи промежуточный результат")
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TRIGGER dispatch_undelivered_message")
             db.execute("ALTER TABLE dispatch_messages DROP COLUMN consultation")
             db.execute("ALTER TABLE dispatch_messages DROP COLUMN detail")
             db.execute("DROP TABLE dispatch_consultation_permissions")
