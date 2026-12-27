@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+from typing import Optional
 
 
 HARNESS_NAMES = {"codex": "Codex", "claude": "Claude Code", "opencode": "OpenCode"}
@@ -24,6 +25,9 @@ FOREIGN_CHAT = {
 def own_environment() -> dict[str, str]:
     """Окружение для запуска среды. Настройки профиля и подключения сохраняются."""
     return {key: value for key, value in os.environ.items() if key.upper() not in FOREIGN_CHAT}
+
+
+Choice = tuple[Optional[str], Optional[str]]  # Модель и уровень рассуждений. None: как настроено в среде.
 
 
 class Unavailable(Exception):
@@ -48,6 +52,10 @@ class Checking(Unavailable):
 
 class Rejected(Exception):
     """Среда отклонила конкретный запрос."""
+
+
+class ChoiceRefused(Rejected):
+    """Среда не приняла выбранную модель или уровень. Текст показывают человеку."""
 
 
 class Busy(Rejected):
@@ -92,6 +100,7 @@ class MessageState:
     resets_at: float | None = None
     denied: tuple[str, ...] = ()
     model: str = ""
+    requested: str = ""  # Во что среда развернула выбранную модель.
 
 
 @dataclass(frozen=True)
@@ -105,6 +114,8 @@ class Turn:
     declined: bool = False  # В ходе отклонено действие.
     answered: bool = False  # Есть итоговый ответ, а не только промежуточные реплики.
     refused: str = ""  # Почему остановлен ход только для чтения: среда не отключила правку.
+    choice: str = ""  # Почему среда не приняла выбранную модель или уровень. Работа не начиналась.
+    begun: bool = True  # Исполнитель уже ответил или действовал.
     complete: bool = True  # Среда отдала ход целиком: чего в нём нет, того и не было.
 
 
@@ -131,6 +142,7 @@ class Snapshot:
     waiting: str = ""  # approval · input
     name: str = ""
     turns: tuple[Turn, ...] = ()
+    requested: str | None = None  # Во что среда развернула выбранную модель.
 
     @property
     def active(self) -> bool:

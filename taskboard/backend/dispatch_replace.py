@@ -6,10 +6,12 @@
 один и тот же каталог не должны править двое.
 """
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
-from backend import config, dispatch
+from backend import config, dispatch, dispatch_choice
+from backend.agents import Choice
 from backend.dispatch import DispatchError, HARNESS_NAMES, RETURNING, SUSPENDED, Store
 from backend.stall import stall_of
 from backend.statuses import load_pipeline
@@ -69,7 +71,7 @@ def plan(db, run, harness: str, choice: str = "") -> dict:
     return {"new": bool(new), "harness": new or run["harness"], "situation": situation, "text": text}
 
 
-def apply(db, run_id: int, decision: dict, request_id: str = "") -> None:
+def apply(db, run_id: int, decision: dict, request_id: str = "", choice: Choice = (None, None)) -> None:
     """Исполнить согласованное решение. Ведущий поручения к этому моменту уже записан."""
     run = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()
     if run["kind"] == "local":
@@ -79,6 +81,13 @@ def apply(db, run_id: int, decision: dict, request_id: str = "") -> None:
         harness = decision["harness"] if decision["new"] else None
         if harness and run["state"] not in {"ready", RETURNING}:
             Store._transfer_own_work(db, run_id)
+        if harness and any(choice):
+            text = dispatch_choice.label({"harness": harness, "choice_before": None, "state": "queued", **dict(zip(
+                ("model", "effort"), dispatch_choice.merged(harness, run, *choice)))}, None)
+            decision = {**decision, "text": f"{decision['text']} {text}."}
+        if any(choice) or harness != run["next_executor"]:
+            db.execute("UPDATE dispatch_runs SET next_choice = ? WHERE id = ?",
+                       (json.dumps(choice) if any(choice) else None, run_id))
         if harness != run["next_executor"]:
             db.execute("UPDATE dispatch_runs SET next_executor = ? WHERE id = ?", (harness, run_id))
             db.execute("""
@@ -89,10 +98,10 @@ def apply(db, run_id: int, decision: dict, request_id: str = "") -> None:
         elif request_id:
             Store._fact(db, run_id, "executor_replaced", decision["text"], key)
     elif decision["new"]:
-        _hand_over(db, run, decision["harness"], key)
+        _hand_over(db, run, decision["harness"], key, choice)
 
 
-def _hand_over(db, run, harness: str, key: str) -> None:
+def _hand_over(db, run, harness: str, key: str, choice: Choice) -> None:
     """Закрыть прежнее поручение и поставить в ожидание новое. Начнёт его диспетчер."""
     answer = run["question_id"] and db.execute("""
         SELECT * FROM dispatch_replies WHERE run_id = ? AND question_version = ? AND state <> 'superseded'
@@ -112,7 +121,8 @@ def _hand_over(db, run, harness: str, key: str) -> None:
     """, (f"Работу продолжает новый исполнитель {HARNESS_NAMES[harness]}.", run["id"]))
     new = Store._enqueue(db, Path(run["tasks_dir"]), run["task_id"], run["source_session_id"], run["request"],
                          run["context"], run["constraints"], run, queue_id=run["queue_id"],
-                         lead_harness=run["lead_harness"], harness=harness, previous_run=run["id"])
+                         lead_harness=run["lead_harness"], harness=harness, previous_run=run["id"],
+                         choice=dispatch_choice.merged(harness, run, *choice))
     db.execute(f"UPDATE dispatch_runs SET state = '{SUSPENDED}' WHERE id = ?", (new["id"],))
     db.execute("UPDATE dispatch_queues SET current_run = ?, stop_turn = NULL WHERE id = ? AND current_run = ?",
                (new["id"], run["queue_id"], run["id"]))
@@ -134,7 +144,8 @@ def _hand_over(db, run, harness: str, key: str) -> None:
                   answer["text"]))
 
 
-def replace_command(tasks_dir: Path, task_id: str, source: str, choice: str, request_id: str) -> dict:
+def replace_command(tasks_dir: Path, task_id: str, source: str, choice: str, request_id: str,
+                    model: Choice = (None, None)) -> dict:
     """Сменить исполнителя по просьбе человека, не меняя ведущего."""
     request_id = request_id.strip()
     if not request_id:
@@ -161,7 +172,10 @@ def replace_command(tasks_dir: Path, task_id: str, source: str, choice: str, req
                     raise DispatchError("Поручение изменилось. Сверьте его состояние.")
                 decision = plan(db, current, run["lead_harness"], choice or run["lead_harness"])
                 check_trust(decision, tasks_dir)
-                apply(db, run["id"], decision, request_id)
+                if any(model) and not decision.get("new"):
+                    raise DispatchError("Исполнитель остаётся прежним. Модель и уровень назовите при возврате "
+                                        "или при продолжении остановленной работы.")
+                apply(db, run["id"], decision, request_id, model)
     dispatch.wake()
     return dispatch.status(tasks_dir, task_id)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from backend import dispatch_codex, dispatch_limits
-from backend.agents import Activity, Busy, NotSent, Rejected, Snapshot, Turn, Unavailable
+from backend.agents import Activity, Busy, Choice, NotSent, Rejected, Snapshot, Turn, Unavailable
 
 _TURN_STATES = {"inProgress": "running", "completed": "completed", "failed": "failed", "interrupted": "interrupted"}
 # Codex принимает консультацию только в свободную сессию, иначе её можно повторить.
@@ -38,6 +38,9 @@ def _turn(raw: dict) -> CodexTurn:
         state=_TURN_STATES.get(raw.get("status"), ""),
         limit=error.get("kind") == "limit" or error.get("codexErrorInfo") == "usageLimitExceeded",
         cause=dispatch_limits.cause(error),
+        choice=(f"Codex не принял выбор. Его ответ: {error.get('message') or 'модель недоступна'}"
+                if error.get("codexErrorInfo") == "modelNotFound" else ""),
+        begun=raw.get("status") == "completed" or any(item.get("type") != "userMessage" for item in items),
         declined=any(item.get("status") == "declined" for item in items),
         answered=any(item.get("type") == "agentMessage" and item.get("phase") != "commentary"
                      and item.get("text") for item in items),
@@ -212,19 +215,34 @@ class CodexAgent:
         self.client.models[session] = (model, effort)
         return model, effort
 
+    def check_choice(self, session: str, choice: Choice) -> None:
+        if any(choice):
+            self._call("check_choice", session, *choice)
+
+    def _chosen(self, session: str, choice: Choice) -> dict:
+        """Параметры хода с выбранными моделью и уровнем. ChoiceRefused: служба такой пары не знает."""
+        self.check_choice(session, choice)
+        named = {key: value for key, value in zip(("model", "effort"), choice) if value}
+        return {"choice": named} if named else {}
+
     def send(self, session: str, text: str, *, permissions: dict | None = None,
-             folders: Iterable[Path] = ()) -> str:
+             folders: Iterable[Path] = (), choice: Choice = (None, None)) -> str:
         return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX,
-                          permissions=permissions, folders=folders)
+                          permissions=permissions, folders=folders, **self._chosen(session, choice))
+
+    def retry(self, session: str, turn_id: str, *, choice: Choice = (None, None)) -> str:
+        """Выполнить сообщение, которое среда приняла, но не начала из-за недоступной модели."""
+        return self.send(session, f"Taskmark, продолжение после отказа среды ({turn_id}).\n\n"
+                                  "Предыдущее сообщение в этой сессии осталось без ответа. Выполни его.", choice=choice)
 
     def send_message(self, session: str, message: dict, turn_id: str | None = None,
-                     folders: Iterable[Path] = ()) -> str:
+                     folders: Iterable[Path] = (), choice: Choice = (None, None)) -> str:
         """Свободное сообщение: новым ходом либо в указанный идущий ход."""
         text = dispatch_codex.message_input(message)
         if turn_id:
             return self._call("steer", session, turn_id, text, message["id"])
         return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX,
-                          message_id=message["id"], folders=folders)
+                          message_id=message["id"], folders=folders, **self._chosen(session, choice))
 
     def send_event(self, session: str, payload: dict) -> str:
         return self._call("send_event", session, json.dumps(payload, ensure_ascii=False))
@@ -238,9 +256,10 @@ class CodexAgent:
     def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
         return self._call("consultation_permissions", session, folders)
 
-    def start_consultation(self, session: str, message: dict) -> str:
+    def start_consultation(self, session: str, message: dict, choice: Choice = (None, None)) -> str:
+        chosen = self._chosen(session, choice)
         try:
-            return self.client.start_consultation(session, message)
+            return self.client.start_consultation(session, message, **chosen)
         except Rejected as exc:
             if any(reason in str(exc) for reason in _CONSULTATION_BUSY):
                 raise NotSent(*exc.args) from exc

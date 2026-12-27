@@ -170,7 +170,7 @@ function mockDispatcher() {
     question: 'Подтверждаете правку?', question_id: 'question-7', question_version: 12,
     can_reply: true, can_message: true,
     participants: [
-      { role: 'lead', session_id: 'lead-1', state: 'working', model: 'Модель ведущего', chat_name: 'План работ' },
+      { role: 'lead', session_id: 'lead-1', state: 'working', label: 'Модель ведущего', chat_name: 'План работ' },
       { role: 'executor', session_id: 'executor-7', state: 'waiting', detail: 'Ждёт ответа по поручению' },
     ],
     stages: [
@@ -892,12 +892,12 @@ test('проход называет согласие, занявшую прое�
 test('разовая задача остаётся отдельным поручением, режим объясняет управление через ведущего', async () => {
   const { dashboard } = mockDispatcher()
   Object.assign(dashboard.projects[0].queue, { mode: 'once', state: 'active' })
-  dashboard.projects[0].runs[0].participants[0].reasoning_effort = 'high'
+  dashboard.projects[0].runs[0].participants[0].label = 'Codex · Astra 6.3 · High'
   const dialog = await openDispatcher()
   const mode = dialog.getByRole('button', { name: 'О режиме запуска' })
   fireEvent.focus(mode)
   expect(screen.getByRole('tooltip').textContent).toMatch(/ведущего/)
-  expect(dialog.getByText('Модель ведущего · High')).toBeTruthy()
+  expect(dialog.getByText('Codex · Astra 6.3 · High')).toBeTruthy()
   expect(dialog.queryByRole('combobox')).toBeNull()
 })
 
@@ -992,12 +992,12 @@ test('участники и команда открытия чата назва�
                        executor_open: { command: 'команда запуска', terminal: 'PowerShell' } })
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
-  run.participants[0].harness = 'codex'
-  run.participants[1].harness = 'claude'
+  run.participants[0].label = 'Codex'
+  run.participants[1].label = 'Claude Code · Sonnet 5.6 · High (выбрано: Opus)'
   const dialog = await openDispatcher()
   const people = within(dialog.getByRole('region', { name: 'Участники' })).getAllByRole('listitem')
   expect(people[0].textContent).toContain('ВедущийCodex')
-  expect(people[1].textContent).toContain('ИсполнительClaude Code')
+  expect(people[1].textContent).toContain('ИсполнительClaude Code · Sonnet 5.6 · High (выбрано: Opus)')
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   expect(dialog.getByText('Вставьте в PowerShell')).toBeTruthy()
   await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' })))

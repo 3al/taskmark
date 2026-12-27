@@ -124,13 +124,17 @@ def _added(folder: Path, events: list[dict]) -> dict[str, Added]:
 
 def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     """Состояние одной попытки и попало ли сообщение в переписку."""
-    refused = read_json(folder / "refused").get("detail")
-    if refused:
-        return MessageState("failed", reason="read_only", detail=refused), True
+    refused = read_json(folder / "refused")
     events = _events(folder / "out.jsonl")
+    if refused.get("choice"):
+        # Ход остановлен до работы. Сообщение могло ещё не попасть в переписку.
+        seen = any(item.get("type") == "user" and item.get("isReplay") and item.get("uuid") == mid for item in events)
+        return MessageState("failed" if seen else "not_started", reason="choice", detail=refused["detail"]), seen
+    if refused.get("detail"):
+        return MessageState("failed", reason="read_only", detail=refused["detail"]), True
     seen = mentioned = False
-    worked = False
-    model, denied, limit, result = "", [], None, None
+    worked = missing = False
+    model, requested, denied, limit, result = "", "", [], None, None
     for item in events:
         kind = item.get("type")
         if _started(item) not in {None, mid}:
@@ -142,9 +146,13 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             # работы подтверждает только result.
             mentioned = True
         elif kind == "assistant":
-            model = (item.get("message") or {}).get("model") or model
             # Отказ API среда тоже показывает репликой, но с полем error.
             worked = worked or not item.get("error")
+            missing = missing or item.get("error") == "model_not_found"
+            if not item.get("error") and not item.get("parent_tool_use_id"):  # У вложенного агента модель своя.
+                model = (item.get("message") or {}).get("model") or model
+        elif kind == "system" and item.get("subtype") == "init":
+            requested = item.get("model") or requested
         elif kind == "system" and item.get("subtype") == "permission_denied":
             denied.append(item.get("tool_name") or "")
         elif kind == "rate_limit_event":
@@ -152,7 +160,7 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             limit = info if info.get("status") == "rejected" else None
         elif kind == "result":
             result = item
-    common = {"model": model, "denied": tuple(dict.fromkeys(filter(None, denied)))}
+    common = {"model": model, "requested": requested, "denied": tuple(dict.fromkeys(filter(None, denied)))}
     working = alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json"))
     if result is not None and working and any(item.state == "waiting" for item in _added(folder, events).values()):
         result = None
@@ -162,7 +170,9 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
             return MessageState("done", answer=answer, **common), True
         offline = (not limit and not worked and result.get("terminal_reason") == "api_error"
                    and dispatch_network.failed(answer))
-        return MessageState("failed", reason="limit" if limit else "network" if offline else "error", detail=answer,
+        unavailable = missing and not worked and "--model" in _options(folder)
+        return MessageState("failed", reason="limit" if limit else "choice" if unavailable
+                            else "network" if offline else "error", detail=answer,
                             resets_at=_resets_at(limit, folder) if limit else None, **common), True
     if working:
         return MessageState("running" if seen else "accepted", **common), seen
@@ -183,6 +193,10 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
         return MessageState("failed", reason="read_only", detail=problem), True
     return MessageState("not_started", reason="network" if dispatch_network.failed(problem) else "launch",
                         detail=problem), False
+
+
+def _options(folder: Path) -> list[str]:
+    return read_json(folder / "launch.json").get("command") or []
 
 
 def _unsupported(folder: Path) -> bool:
@@ -529,7 +543,8 @@ class Claude:
             env["TASKMARK_EXECUTOR"] = f"{self.harness}:{address.session}"
         env["TASKMARK_AGENT_TURN"] = mid
         failed = self._start(attempt, address.cwd, [*options, "--resume" if created else "--session-id", address.session],
-                             mid, message.text, env, tools=READ_ONLY_TOOLS if message.read_only else None)
+                             mid, message.text, env, tools=READ_ONLY_TOOLS if message.read_only else None,
+                             effort=message.effort)
         return Sent("not_sent", "launch", failed) if failed else Sent("accepted")
 
     def _start(self, attempt: Path, cwd: Path, options: list[str], mid: str, text: str, env: dict, **limits) -> str:

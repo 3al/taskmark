@@ -3905,6 +3905,10 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                         help="среда, из которой запрошен запуск задачи")
     parser.add_argument("--executor", choices=("codex", "claude", "same"), default="",
                         help="среда исполнителя, по умолчанию та же, что у ведущего; same отменяет замену")
+    parser.add_argument("--model", default="",
+                        help="модель исполнителя, как её называет среда; без ключа — из настроек среды")
+    parser.add_argument("--effort", default="",
+                        help="уровень рассуждений исполнителя, как его называет среда")
     parser.add_argument("--new-executor", action="store_true",
                         help="после согласия человека передать возврат новому исполнителю")
     parser.add_argument("--no-other-chat", action="store_true",
@@ -3952,7 +3956,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                "local": args.local, "executor_harness": args.executor,
                "new_executor": args.new_executor, "no_other_chat": args.no_other_chat,
                "from_release": args.from_release, "context": args.context, "constraints": args.constraints,
-               "allowed_task_id": args.only_task}
+               "allowed_task_id": args.only_task, "model": args.model, "effort": args.effort}
     return _dispatch_http(tasks_dir, args.task_id, payload, quiet=quiet, standalone=standalone)
 
 

@@ -93,7 +93,7 @@ class ClaudeAgentTest(unittest.TestCase):
         for number, text in ((2, "Ответ: синий"), (3, "Возврат с проверки")):
             message, _ = self.send(text, model="opus", effort="high")
             state = self.stage(message, "done")
-            self.assertEqual((state.answer, state.model), (f"ответ {number}", "claude-test"))
+            self.assertEqual((state.answer, state.model), (f"ответ {number}", "claude-opus-5-6"))
         history = self.transcript()
         self.assertEqual([item["text"] for item in history],
                          [first.text, "Ответ: синий", "Возврат с проверки"])

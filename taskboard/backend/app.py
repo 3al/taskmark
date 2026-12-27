@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.agents import HARNESS_NAMES, Rejected, Unavailable
-from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_overview, dispatch_replace, dispatch_transfer, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_choice, dispatch_overview, dispatch_replace, dispatch_transfer, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -1181,6 +1181,8 @@ class DispatchIn(DispatchCaller):
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
+    model: str = Field(default="", max_length=128)
+    effort: str = Field(default="", max_length=32)
 
 
 class DispatchMessageIn(BaseModel):
@@ -1423,18 +1425,25 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             dispatch.check_executor(dispatch.store.find(tasks_dir, task_id), body.harness, body.session_id, operation)
         if body.executor_harness == "same" and operation != "replace":
             raise dispatch.DispatchError("Прежнего исполнителя выбирают при передаче управления или замене.", 400)
+        try:
+            choice = dispatch_choice.checked(body.model, body.effort)
+        except ValueError as exc:
+            raise dispatch.DispatchError(str(exc), 400) from exc
+        if any(choice) and operation not in {"start", "return", "resume", "recover", "replace"}:
+            raise dispatch.DispatchError("Модель и уровень называют при выдаче, возврате, продолжении остановленной "
+                                         "работы и замене исполнителя.", 400)
         if operation == "replace":
             if body.executor_harness == "opencode":
                 raise dispatch.DispatchError("Исполнитель OpenCode пока недоступен.", 403)
             result = dispatch_replace.replace_command(tasks_dir, task_id, body.session_id, body.executor_harness,
-                                                      body.request_id)
+                                                      body.request_id, choice)
             watcher.send("changed")
             return result
         if body.operation == "start":
             result = dispatch.submit(tasks_dir, task_id, body.session_id, body.text,
                                      local=body.local, context=body.context, constraints=body.constraints,
                                      allowed_task_id=body.allowed_task_id, harness=body.harness,
-                                     executor_harness=body.executor_harness)
+                                     executor_harness=body.executor_harness, choice=choice)
             if result["route"] == "local" and result.get("cwd"):
                 watcher.send("changed")
             return result
@@ -1445,12 +1454,12 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
                                              body.request_id, harness=body.harness,
                                              executor_harness=body.executor_harness,
                                              new_executor=body.new_executor, no_other_chat=body.no_other_chat,
-                                             from_release=body.from_release)
+                                             from_release=body.from_release, choice=choice)
             watcher.send("changed")
             return result
         if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:
             result = dispatch.lead_command(tasks_dir, task_id, body.session_id, operation,
-                                           body.text, body.request_id, body.event_id)
+                                           body.text, body.request_id, body.event_id, choice)
             if operation in dispatch.LEAD_ACTIONS:
                 watcher.send("changed")
             return result
