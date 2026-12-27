@@ -109,6 +109,19 @@ class CodexFixture:
         self.consultations = []
         self.consultation_error = None
         self.permission_updates = []
+        self.server = "codex-tui/0.180.0"
+        self.read_only_error = None
+        self.read_only_checks = 0
+
+    def identity(self):
+        if self.server is None:
+            raise dispatch_codex.NotSent
+        return self.server
+
+    def confirm_read_only(self):
+        self.read_only_checks += 1
+        if self.read_only_error:
+            raise self.read_only_error
 
     def start_thread(self, cwd):
         session = f"session-{len(self.threads) + 1}"
@@ -4710,6 +4723,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                         for column in api.api_board()["columns"] for group in column["groups"]
                         for task in group["tasks"] if task["id"] == "TASK-042")
 
+        # Первая проверка режима чтения обновляет экран отдельно, здесь важна только метка.
+        dispatch.store.set_read_only("codex", "confirmed", self.codex.server)
         published = []
         self.worker.on_change = lambda: published.append(board_marker())
         self.assertFalse(board_marker())

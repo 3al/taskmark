@@ -34,7 +34,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 20
+SCHEMA = 21
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -58,7 +58,16 @@ CHANGE_SIGNAL = b"changed\n"
 # ставят и триггеры закрытия поручения, и доставка.
 UNDELIVERED_MESSAGE = "message_undelivered"
 MESSAGE_DELIVERY = {"queued": "ожидает доставки", "verifying": "ожидает доставки",
-                    "delivered": "доставлено", "failed": "не доставлено"}
+                    "delivered": "доставлено", "failed": "не доставлено", "unknown": "неизвестно, дошло ли"}
+MESSAGE_GRACE = 30  # Сколько секунд искать отправленное сообщение в истории, прежде чем признать исход неизвестным.
+READ_ONLY_POLL = 15  # Как часто сверять, та же ли служба отвечает.
+READ_ONLY_RETRY = 300  # Через сколько повторить проверку, которую та же служба не прошла.
+# Почему вопрос о сданной работе сейчас не задать. Записи о проверке нет — она ещё идёт.
+READ_ONLY_NOTICES = {
+    None: "Проверяем, может ли {agent} ответить, не меняя файлы…",
+    "unconfirmed": "{agent} не подтвердил, что ответит без правки файлов. Спросите ведущего.",
+    "unavailable": "{agent} сейчас недоступен. Поле появится, когда он ответит.",
+}
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply",
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
@@ -453,14 +462,22 @@ class Store:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
             if "source" not in columns:
                 db.execute("ALTER TABLE dispatch_messages ADD COLUMN source TEXT NOT NULL DEFAULT 'board'")
+        if version < 21:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_read_only (
+                    harness TEXT PRIMARY KEY, state TEXT NOT NULL, identity TEXT NOT NULL,
+                    detail TEXT NOT NULL, checked_at REAL NOT NULL
+                )
+            """)
         db.execute(f"""
             CREATE TRIGGER dispatch_undelivered_message
             AFTER UPDATE OF state ON dispatch_messages
-            WHEN NEW.state = 'failed' AND OLD.state <> 'failed' AND NEW.source = 'lead'
+            WHEN NEW.state IN ('failed', 'unknown') AND OLD.state <> NEW.state AND NEW.source = 'lead'
             BEGIN
                 INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
                 VALUES (NEW.run_id, '{UNDELIVERED_MESSAGE}',
-                        'Сообщение ведущего исполнителю не доставлено.' || COALESCE(' ' || NEW.detail, ''),
+                        CASE NEW.state WHEN 'unknown' THEN 'Неизвестно, дошло ли сообщение ведущего до исполнителя.'
+                            ELSE 'Сообщение ведущего исполнителю не доставлено.' END || COALESCE(' ' || NEW.detail, ''),
                         NEW.id, strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now'));
                 INSERT INTO dispatch_lead_delivery (event_id)
                 SELECT event.id FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
@@ -499,7 +516,7 @@ class Store:
                     SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
                 """, (run["id"],))]
                 run["messages"] = [dict(message) for message in db.execute("""
-                    SELECT id, run_id, text, state, detail, source, event_id FROM dispatch_messages WHERE run_id = ?
+                    SELECT id, run_id, request_id, text, state, detail, source, event_id FROM dispatch_messages WHERE run_id = ?
                     ORDER BY event_id
                 """, (run["id"],))]
                 run["previous_dialogue"] = [dict(entry) for entry in db.execute("""
@@ -620,9 +637,10 @@ class Store:
             if run_id != latest or run["session_id"] != session_id:
                 raise DispatchError("Адрес поручения или сессии исполнителя изменился.")
             work = self._workspace(db, tasks_dir, task_id)
-            controls = _dialogue_controls(run, task, pipeline, work["phase"] if work else None)
+            controls = _dialogue_controls(run, task, pipeline, work["phase"] if work else None,
+                                          self._read_only(db, run["harness"]))
             if not controls["can_message"]:
-                raise DispatchError("Поручение закрыто или приостановлено.")
+                raise DispatchError(controls["consultation_notice"] or "Поручение закрыто или приостановлено.")
             return self._add_message(db, run, request_id, text, "board", controls["consultation"])
 
     def accept_lead_message(self, tasks_dir: Path, task_id: str, lead: str, request_id: str, text: str,
@@ -662,7 +680,7 @@ class Store:
         with self.connection() as db:
             return [dict(row) for row in db.execute("""
                 SELECT * FROM dispatch_messages WHERE run_id = ? AND captured = 0
-                AND state IN ('queued', 'verifying', 'delivered') ORDER BY event_id
+                AND state IN ('queued', 'verifying', 'unknown', 'delivered') ORDER BY event_id
             """, (run_id,))]
 
     def claim_message(self, message: dict, turn_id: str | None, steered: bool) -> bool:
@@ -704,21 +722,58 @@ class Store:
                         AND run.id = (SELECT MAX(id) FROM dispatch_runs
                                       WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
                     ) THEN 'failed' ELSE ? END
-                WHERE id = ? AND state = 'verifying'
-            """, (turn_id, detail, state, state, message["id"])).rowcount)
+                WHERE id = ? AND (state = 'verifying' OR (state = 'unknown' AND ? = 'delivered'))
+            """, (turn_id, detail, state, state, message["id"], state)).rowcount)
+
+    @staticmethod
+    def _read_only(db, harness: str) -> dict | None:
+        row = db.execute("SELECT * FROM dispatch_read_only WHERE harness = ?", (harness,)).fetchone()
+        return dict(row) if row else None
+
+    def read_only(self, harness: str) -> dict | None:
+        """Чем кончилась проверка режима чтения. None — её ещё не было."""
+        with self.connection() as db:
+            return self._read_only(db, harness)
+
+    def set_read_only(self, harness: str, state: str, identity: str = "", detail: str = "") -> bool:
+        """Записать итог проверки. Возвращает, изменилось ли то, что видит человек."""
+        with self.connection() as db:
+            previous = self._read_only(db, harness)
+            db.execute("INSERT OR REPLACE INTO dispatch_read_only VALUES (?, ?, ?, ?, ?)",
+                       (harness, state, identity, detail, time()))
+            return not previous or previous["state"] != state
+
+    def forget_read_only(self, harness: str) -> None:
+        with self.connection() as db:
+            db.execute("DELETE FROM dispatch_read_only WHERE harness = ?", (harness,))
+
+    def ready_runs(self) -> list[dict]:
+        """Сданные поручения, последние в своих задачах."""
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT run.*, work.phase FROM dispatch_runs run
+                LEFT JOIN dispatch_workspaces work ON work.tasks_dir = run.tasks_dir AND work.task_id = run.task_id
+                WHERE run.state = 'ready' AND run.id = (SELECT MAX(id) FROM dispatch_runs
+                    WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
+            """)]
 
     def review_message_sessions(self) -> list[dict]:
         if not self.path.is_file():
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT DISTINCT run.id, run.harness, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd
+                SELECT run.id, run.harness, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd,
+                    MIN(message.state = 'unknown') AS only_unknown
                 FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
                 WHERE message.captured = 0 AND (message.state IN ('verifying', 'delivered')
-                    OR (message.state = 'queued' AND message.consultation = 1 AND run.state = 'ready'))
+                    OR (message.state = 'queued' AND message.consultation = 1 AND run.state = 'ready')
+                    OR (message.state = 'unknown' AND run.state = 'ready'))
                 AND (run.{FINISHED} OR message.session_id IS NOT run.session_id OR run.id <> (
                     SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id
                 ))
+                GROUP BY run.id, message.session_id
             """)]
 
     @staticmethod
@@ -1796,7 +1851,7 @@ class Store:
                    COALESCE(event.queue_id, run.queue_id) AS queue_id,
                    delivery.state AS delivery,
                    reply.source AS reply_source, reply.state AS reply_state,
-                   reply.question_version AS reply_version, message.text AS message_text
+                   reply.question_version AS reply_version, message.text AS message_text, message.state AS message_state
             FROM dispatch_lead_delivery delivery JOIN dispatch_events event ON event.id = delivery.event_id
             LEFT JOIN dispatch_runs run ON run.id = event.run_id
             LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
@@ -2929,7 +2984,8 @@ def status(tasks_dir: Path, task_id: str) -> dict:
         "request", "context", "constraints", "replies", "lead_action", "recovery", "next_executor",
     )}, "messages": [lead_message(message) for message in run["messages"] if message["source"] == "lead"],
         "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
-        "result": next((event for event in reversed(events) if event["kind"] == "ready"), None)}}
+        "result": next((event for event in reversed(events) if event["kind"] == "ready"), None),
+        "read_only": store.read_only(run["harness"])}}
 
 
 def lead_message(message: dict) -> dict:
@@ -2955,7 +3011,15 @@ def lead_payload(event: dict) -> dict:
     elif event["kind"] == UNDELIVERED_MESSAGE:
         task_id = event["task_id"]
         payload["text"] = f"{event['text']}\n\n{event['message_text']}"
+        payload["delivery"] = MESSAGE_DELIVERY[event["message_state"]]
         payload["instruction"] = (
+            "Связь оборвалась или среда вернула историю не целиком, поэтому неизвестно, получил ли исполнитель "
+            f"твоё сообщение. Taskmark его не повторит. Сверь dispatch status {task_id}: если там уже «доставлено», "
+            "ничего не делай. Иначе посмотри по ответам и правкам исполнителя, учёл ли он сообщение. "
+            "Нужно повторить — отправь его снова с новым ID: исполнитель может получить его дважды. "
+            "Для этих команд используй py tasks/set_status.py (python3 на macOS и Linux). "
+            "Пользователя зови, только когда нужно его решение."
+        ) if event["message_state"] in {"unknown", "delivered"} else (
             "Исполнитель не получил твоё сообщение: поручение закончилось, сменилось или доставка не удалась. "
             f"Сверь dispatch status {task_id} и реши, нужно ли дополнение сейчас. Если работа сдана, "
             f'передай его замечанием: dispatch return {task_id} "замечания" --request-id ID. '
@@ -3275,14 +3339,16 @@ def workspace_view(tasks_dir: Path, task_id: str) -> dict | None:
 def _dialogue_entry(kind: str, entry: dict) -> dict:
     kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
     return {"kind": kind, "id": entry["id"], "text": entry["text"],
-            **{key: entry[key] for key in ("state", "detail", "source", "occurred_at") if entry.get(key)}}
+            **{key: entry[key] for key in ("state", "detail", "source", "occurred_at", "resent") if entry.get(key)}}
 
 
 def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(),
                   reply_events: list[dict] | None = None) -> list[dict]:
     reply_events = {event.get("request_id"): event for event in (events if reply_events is None else reply_events)
                     if event["kind"] in REPLY_EVENTS}
-    by_event = {message["event_id"]: message for message in messages}
+    requests = {message["request_id"] for message in messages}
+    by_event = {message["event_id"]: {**message, "resent": f"resend-{message['id']}" in requests}
+                for message in messages}
     dialogue = []
     for event in events:
         kind = event["kind"]
@@ -3310,20 +3376,40 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
     return [entry for _, entry in sorted(dialogue, key=lambda pair: pair[0])]
 
 
-def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, phase: str | None = None) -> dict:
+def _awaits_questions(run, task: dict | None, pipeline: Pipeline, phase: str | None = None) -> bool:
+    """Работа сдана на проверку, и её исполнителю можно задавать вопросы."""
+    return bool(task and run["harness"] in ADAPTERS and ADAPTERS[run["harness"]].consultations and run["session_id"]
+                and run["kind"] in {"development", "local"} and run["state"] == "ready"
+                and task["meta"].get("status") == _review_status(pipeline)
+                and not is_terminal(pipeline, task["meta"].get("status", ""))
+                and not stall_of(task["meta"])["paused"] and phase in {None, "ready", "delivered"})
+
+
+def _on_review(run: dict) -> bool:
+    """То же для записи Store.ready_runs, карточка читается с диска."""
+    tasks_dir = Path(run["tasks_dir"])
+    return bool(registry.find_project(tasks_dir)) and _awaits_questions(
+        run, parse_task(tasks_dir, run["task_id"]), load_pipeline(config.load_project_config(tasks_dir)), run["phase"])
+
+
+def _dialogue_controls(run, task: dict | None, pipeline: Pipeline, phase: str | None = None,
+                       read_only: dict | None = None) -> dict:
     # Ответ на вопрос сохраняется и во время паузы, исполнитель получит его после.
     answers = bool(task and run["harness"] in ADAPTERS
                    and not is_terminal(pipeline, task["meta"].get("status", "")))
     allowed = answers and run["session_id"] and not stall_of(task["meta"])["paused"] and run["state"] != SUSPENDED
     review = bool(task and task["meta"].get("status") == _review_status(pipeline))
     available_kind = run["kind"] in {"development", "local"}
-    consultation = (allowed and ADAPTERS[run["harness"]].consultations and available_kind and review and run["state"] == "ready"
-                    and phase in {None, "ready", "delivered"})
+    reviewing = _awaits_questions(run, task, pipeline, phase)
+    checked = read_only["state"] if read_only else None
+    consultation = reviewing and checked == "confirmed"
     active = allowed and run["state"] not in FINISHED_STATES
     return {"can_message": bool(consultation or (active and available_kind and not review)),
             "can_reply": bool(answers and run["state"] not in FINISHED_STATES
                               and run["question_id"] and run["question_version"]),
-            "consultation": bool(consultation)}
+            "consultation": consultation,
+            "consultation_notice": (READ_ONLY_NOTICES[checked].format(agent=agent_name(run))
+                                    if reviewing and not consultation else None)}
 
 
 def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = None,
@@ -3337,7 +3423,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
         task = parse_task(tasks_dir, task_id)
         pipeline = pipeline or load_pipeline(config.load_project_config(tasks_dir))
         workspace = store.workspace(tasks_dir.resolve(), task_id) if run["state"] == "ready" else None
-        controls = _dialogue_controls(record, task, pipeline, workspace["phase"] if workspace else None)
+        controls = _dialogue_controls(record, task, pipeline, workspace["phase"] if workspace else None,
+                                      store.read_only(record["harness"]))
         if run["state"] == "ready":
             if task_status is None:
                 task_status = task["meta"].get("status", "") if task else ""
@@ -4122,6 +4209,10 @@ class Worker:
         self.agents = agents
         self.on_change = on_change
         self.discard_retry: dict[tuple[str, str], float] = {}
+        self.missing: dict[str, float] = {}  # С какого времени отправленное сообщение не находится в истории.
+        self.read_only_seen: tuple = ()
+        self.read_only_due = 0.0
+        self.unknown_due: dict[int, float] = {}
 
     def _agent(self, run: dict) -> CodexAgent:
         return self.agents[run["harness"]]
@@ -4154,9 +4245,16 @@ class Worker:
                 self._observe(run)
         if self.store.advance_integrations() and self.on_change:
             self.on_change()
+        self._check_read_only()
         for session in self.store.review_message_sessions():
-            if session["harness"] in self.agents:
-                self._observe_review_messages(session)
+            if session["harness"] not in self.agents:
+                continue
+            if session["only_unknown"]:
+                # Осталось ждать, не найдётся ли сообщение позже. Читать историю каждый раз незачем.
+                if monotonic() < self.unknown_due.get(session["id"], 0):
+                    continue
+                self.unknown_due[session["id"]] = monotonic() + MESSAGE_GRACE
+            self._observe_review_messages(session)
         # Ход мог закончиться на этом опросе. Возвраты занимают проект раньше очереди.
         self._advance_returns()
         for queue_id in self.store.active_queues():
@@ -4172,6 +4270,38 @@ class Worker:
             if _is_offramp(work) and registry.find_project(Path(work["tasks_dir"])):
                 self._discard_cancelled(work)
         self.observe_routes()
+
+    def _check_read_only(self) -> None:
+        """Держать ответ о режиме чтения свежим, пока есть работа, о которой можно спросить."""
+        runs = self.store.ready_runs()
+        if not runs:
+            return
+        seen = tuple(run["id"] for run in runs)
+        if seen == self.read_only_seen and monotonic() < self.read_only_due:
+            return
+        self.read_only_seen, self.read_only_due = seen, monotonic() + READ_ONLY_POLL
+        for harness in {run["harness"] for run in runs if run["harness"] in self.agents and _on_review(run)}:
+            self._read_only_state(harness)
+
+    def _read_only_state(self, harness: str) -> str:
+        """Подтверждает ли среда режим чтения сейчас. Проверяется служба, а не номер её версии."""
+        agent, known = self.agents[harness], self.store.read_only(harness)
+        identity = detail = ""
+        try:
+            identity = agent.identity()
+            if known and known["identity"] == identity and (
+                    known["state"] == "confirmed"
+                    or (known["state"] == "unconfirmed" and time() < known["checked_at"] + READ_ONLY_RETRY)):
+                return known["state"]
+            agent.confirm_read_only()
+            state = "confirmed"
+        except Rejected as exc:
+            state, detail = "unconfirmed", str(exc)
+        except Unavailable:
+            state = "unavailable"
+        if self.store.set_read_only(harness, state, identity, detail) and self.on_change is not None:
+            self.on_change()
+        return state
 
     def _advance_returns(self) -> None:
         """Начать доработку, которой ничто не мешает, а остальным показать причину ожидания."""
@@ -4573,6 +4703,7 @@ class Worker:
         try:
             snapshot = self._agent(run).read(run["session_id"])
         except Rejected as exc:
+            self._lose_messages(run)
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] != "integrate":
@@ -4583,6 +4714,7 @@ class Worker:
             self._retry(run, "Исполнитель не открыл исходную сессию.")
             return
         except Unavailable:
+            self._lose_messages(run)
             self.store.observe_participant(run["session_id"], "unknown")
             action = self.store.active_lead_action(run_id)
             if action and action["state"] == "queued" and action["kind"] in {"resume", "return"}:
@@ -5046,29 +5178,28 @@ class Worker:
         if not messages:
             return None
         turns = {turn.id: turn for turn in snapshot.turns}
-        latest_id = next(reversed(turns), None)
         changed = False
         next_message = None
         for message in messages:
             state = message["state"]
-            if state == "verifying":
+            if state in {"verifying", "unknown"}:
                 expected = message["delivery_turn"] or (message["attempt_turn"] if message["steered"] else None)
                 note = "" if message["steered"] else self.store.environment_note(run["id"], message["attempt_turn"])
                 accepted = snapshot.message_turn({**message, "text": message["text"] + note}, expected)
                 if accepted:
+                    self.missing.pop(message["id"], None)
                     changed |= self.store.update_message(message, "delivered", accepted)
                     message["delivery_turn"] = accepted
                     state = "delivered"
+                elif state == "unknown":
+                    continue  # Повтор уже решает человек или ведущий.
                 else:
-                    # Отсутствие ввода в ещё идущем ходе не доказывает, что Codex его не принял.
-                    attempt = message["delivery_turn"] or message["attempt_turn"]
-                    attempt_state = turns[attempt].state if attempt in turns else ""
-                    if message["steered"] or message["delivery_turn"]:
-                        past_attempt = attempt_state in {"completed", "failed", "interrupted"}
-                    else:
-                        past_attempt = latest_id != attempt and snapshot.state == "idle"
-                    if past_attempt or (stale and snapshot.state == "idle"):
+                    if self._surely_missing(message, snapshot):
+                        self.missing.pop(message["id"], None)
                         changed |= self.store.update_message(message, "failed" if stale else "queued")
+                    elif snapshot.state == "idle" and self._lost(message):
+                        changed = True
+                        continue
                     # На следующей итерации захват снова проверит актуальную очередь.
                     if next_message is None:
                         next_message = message
@@ -5082,6 +5213,35 @@ class Worker:
             self.on_change()
         return next_message if next_message and next_message["state"] == "queued" else None
 
+    @staticmethod
+    def _surely_missing(message: dict, snapshot: CodexSnapshot) -> bool:
+        """Доказывает ли история, что исполнитель сообщения не получил.
+
+        Отсутствие ввода в ещё идущем ходе или в ходе, который среда отдала не целиком, ничего не доказывает.
+        """
+        attempt = message["delivery_turn"] or message["attempt_turn"]
+        index = next((i for i, turn in enumerate(snapshot.turns) if turn.id == attempt), None)
+        if message["steered"] or message["delivery_turn"]:
+            turn = snapshot.turns[index] if index is not None else Turn()
+            return turn.state in {"completed", "failed", "interrupted"} and turn.complete
+        later = snapshot.turns if index is None else snapshot.turns[index + 1:]
+        return snapshot.state == "idle" and bool(later) and all(turn.complete for turn in later)
+
+    def _lost(self, message: dict) -> bool:
+        """Признать исход неизвестным, если сообщение долго не находится."""
+        now = monotonic()
+        if now - self.missing.setdefault(message["id"], now) < MESSAGE_GRACE:
+            return False
+        del self.missing[message["id"]]
+        return self.store.update_message(message, "unknown", message["delivery_turn"])
+
+    def _lose_messages(self, run: dict) -> None:
+        """Историю прочитать не удалось: судьба отправленных сообщений остаётся неизвестной."""
+        changed = [self._lost(message) for message in self.store.pending_messages(run["id"])
+                   if message["state"] == "verifying"]
+        if any(changed) and self.on_change is not None:
+            self.on_change()
+
     def _observe_review_messages(self, run: dict) -> None:
         tasks_dir = Path(run["tasks_dir"])
         current = self.store.find(tasks_dir, run["task_id"])
@@ -5089,13 +5249,13 @@ class Worker:
         task = parse_task(tasks_dir, run["task_id"])
         pipeline = load_pipeline(config.load_project_config(tasks_dir))
         available = (current and current["id"] == run["id"] and current["session_id"] == run["session_id"]
-                     and _dialogue_controls(current, task, pipeline,
-                                            workspace["phase"] if workspace else None)["consultation"])
+                     and _awaits_questions(current, task, pipeline, workspace["phase"] if workspace else None))
         if not available:
             self.store.expire_consultations(run["id"])
         try:
             snapshot = self._agent(run).read(run["session_id"])
         except (Rejected, Unavailable):
+            self._lose_messages(run)
             return
         message = self._observe_messages(run, snapshot, stale=not available)
         if available and message and message["consultation"]:
@@ -5105,7 +5265,14 @@ class Worker:
         latest = snapshot.latest
         if snapshot.state != "idle" or latest.state == "running" or snapshot.cwd != Path(run["cwd"]):
             return
-        if not self.store.claim_message(message, latest.id, False):
+        # Служба могла смениться после последней сверки.
+        checked = self._read_only_state(run["harness"])
+        if checked == "unavailable" or not self.store.claim_message(message, latest.id, False):
+            return
+        if checked != "confirmed":
+            self.store.update_message(message, "failed", detail=READ_ONLY_NOTICES[checked].format(agent=agent_name(run)))
+            if self.on_change is not None:
+                self.on_change()
             return
         session_id = run["session_id"]
         if not snapshot.loaded or not self.store.consultation_permissions(run["id"]):
@@ -5127,6 +5294,9 @@ class Worker:
             return
         except Rejected as exc:
             self.store.update_message(message, "failed", detail=str(exc))
+            # Проверка прошла, а ход отклонён: прежнему итогу верить нельзя.
+            self.store.forget_read_only(run["harness"])
+            self._read_only_state(run["harness"])
         except Unavailable:
             pass  # Исход неизвестен. Сначала сверяем историю исходной сессии.
         else:
@@ -5362,6 +5532,7 @@ class Process:
         tasks_dirs = {project["tasks_dir"] for project in registry.list_projects().get("projects", [])}
         if (any(enabled(Path(tasks_dir)) for tasks_dir in tasks_dirs) or store.active() or store.active_queues()
                 or store.pending_workspaces() or store.review_message_sessions()
+                or any(map(_on_review, store.ready_runs()))
                 or store.pending_lead_events()
                 or any(work["tasks_dir"] in tasks_dirs for work in store.idle_workspaces())):
             self.ensure()

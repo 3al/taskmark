@@ -41,6 +41,8 @@ def _turn(raw: dict) -> CodexTurn:
         declined=any(item.get("status") == "declined" for item in items),
         answered=any(item.get("type") == "agentMessage" and item.get("phase") != "commentary"
                      and item.get("text") for item in items),
+        # Поля нет у служб, которые всегда отдавали ход целиком.
+        complete=raw.get("itemsView", "full") == "full",
         raw=raw,
     )
 
@@ -226,6 +228,12 @@ class CodexAgent:
 
     def send_event(self, session: str, payload: dict) -> str:
         return self._call("send_event", session, json.dumps(payload, ensure_ascii=False))
+
+    def identity(self) -> str:
+        return self._call("identity")
+
+    def confirm_read_only(self) -> None:
+        self._call("confirm_read_only")
 
     def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
         return self._call("consultation_permissions", session, folders)

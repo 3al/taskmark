@@ -271,6 +271,52 @@ test('при выключенной автономности на вопрос �
   expect(screen.getByRole('button', { name: 'Ответить на вопрос' })).toBeTruthy()
 })
 
+test('на проверке причина стоит на месте поля, пока режим чтения не подтверждён', async () => {
+  const notice = 'Codex не подтвердил, что ответит без правки файлов. Спросите ведущего.'
+  let dispatch = { state: 'ready', harness: 'codex', run_id: 7, session_id: 'session-local',
+                   can_message: false, consultation: false, consultation_notice: notice, dialogue: [], result: 'Готово.' }
+  fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  const view = open()
+  const dialogue = await screen.findByRole('region', { name: 'Диалог с исполнителем' })
+  expect(within(dialogue).getByRole('status').textContent).toBe(notice)
+  expect(within(dialogue).queryByRole('textbox')).toBeNull()
+  expect(within(dialogue).queryByRole('button', { name: 'Отправить сообщение' })).toBeNull()
+
+  view.unmount()
+  dispatch = { ...dispatch, can_message: true, consultation: true, consultation_notice: null }
+  open()
+  expect(await screen.findByText('Консультация · Только чтение')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: 'Сообщение исполнителю' })).toBeTruthy()
+  expect(screen.queryByText(notice)).toBeNull()
+})
+
+test('сообщение с неизвестным исходом повторяет только пользователь', async () => {
+  const lost = { kind: 'message', id: 'm1', source: 'board', text: 'Проверь узкий экран', state: 'unknown' }
+  const lead = { kind: 'message', id: 'm2', source: 'lead', text: 'Уточнение', state: 'unknown' }
+  const dispatch = { state: 'running', harness: 'codex', run_id: 7, session_id: 'session-local',
+                     can_message: true, dialogue: [lost, lead] }
+  const sent = []
+  fetch.mockImplementation(async (url, options) => {
+    if (url === '/api/dispatch/TASK-001/message?project=p') {
+      sent.push(JSON.parse(options.body))
+      return { ok: true, json: async () => ({ message: { id: 'm3', text: lost.text, state: 'queued' } }) }
+    }
+    return { ok: true, json: async () => ({ ...serve(url), dispatch }) }
+  })
+  open()
+  expect(await screen.findAllByText('неизвестно, дошло ли')).toHaveLength(2)
+  const button = screen.getByRole('button', { name: 'Отправить ещё раз' })
+  fireEvent.focus(button)
+  const hint = screen.getByRole('tooltip')
+  expect(hint.textContent).toBe('Исполнитель может получить сообщение дважды')
+  expect(button.getAttribute('aria-describedby')).toBe(hint.id)
+  expect(sent).toEqual([])
+  fireEvent.click(button)
+  expect(await screen.findByText('ожидает доставки')).toBeTruthy()
+  expect(sent).toEqual([{ run_id: 7, session_id: 'session-local', text: lost.text, request_id: 'resend-m1' }])
+  expect(screen.queryByRole('button', { name: 'Отправить ещё раз' })).toBeNull()
+})
+
 test('на проверке отчёт и диалог сворачиваются независимо и сохраняют черновик', async () => {
   const dispatch = { state: 'ready', harness: 'codex', session_id: 'session-local',
                      can_message: true, consultation: true,

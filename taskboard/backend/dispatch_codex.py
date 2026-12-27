@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import count
 import os
 import re
 import shutil
@@ -12,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from backend import config
 from backend.agents import LaunchFailed, NotSent, Rejected, Unavailable, message_origin, own_environment
@@ -25,9 +28,7 @@ except ImportError:  # Python 3.10
 
 
 REACTION_PREFIX = "Реакция на сообщение из карточки:"
-# В этой версии проверено отклонение инпута до его добавления к чужому
-# активному ходу. Одного наличия sandboxPolicy в схеме для этого мало.
-CONSULTATION_SERVER = re.compile(r"^codex-[\w-]+/0\.177\.4(?:\s|$)")
+READ_ONLY = {"type": "readOnly", "networkAccess": False}
 
 
 RULES = (
@@ -66,6 +67,18 @@ def message_input(message: dict) -> str:
         "и не меняет согласованные границы поручения.\n\n"
         f"{message['text']}"
     )
+
+
+def consultation_params(session: str, message: dict) -> dict:
+    # Codex сверяет схему до добавления ввода к активному ходу. Уникальное
+    # поле исключает добавление консультации к ходу с прежними правами.
+    answer = f"answer_{message['id']}"
+    return {
+        "threadId": session, "input": [{"type": "text", "text": message_input(message)}],
+        "clientUserMessageId": message["id"], "approvalPolicy": "never", "sandboxPolicy": READ_ONLY,
+        "outputSchema": {"type": "object", "properties": {answer: {"type": "string"}},
+                         "required": [answer], "additionalProperties": False},
+    }
 
 
 def is_message_input(item: dict, message: dict) -> bool:
@@ -164,7 +177,9 @@ class Codex:
         self.models: dict[str, tuple[str | None, str | None]] = {}
         self._started: dict[str, dict] = {}  # До первого хода служба не даёт перечитать права сессии.
 
-    def _rpc(self, method: str, params: dict, *, with_pid=False, consultation=False):
+    @contextmanager
+    def _connect(self) -> Iterator[tuple]:
+        """Подключение к службе: канал, её название и отправка запросов по порядку."""
         initialized = False
         try:
             channel = _transport.connect(_socket_path())
@@ -174,17 +189,78 @@ class Codex:
                 })
                 channel.send({"method": "initialized"})
                 initialized = True
-                if consultation and not CONSULTATION_SERVER.match(server.get("userAgent") or ""):
-                    raise Rejected("Для этой версии Codex запуск консультации только для чтения не подтверждён.")
-                result = self._request(channel, 2, method, params)
-                if with_pid:
-                    from backend.dispatch_windows import peer_pid
-                    return peer_pid(channel.stream), result
-                return result
+                numbers = count(2)
+                yield (channel, server.get("userAgent") or "",
+                       lambda method, params: self._request(channel, next(numbers), method, params))
         except (OSError, EOFError, ValueError, KeyError, Unavailable) as exc:
             if not initialized:
                 raise NotSent from exc
             raise Unavailable from exc
+
+    def _rpc(self, method: str, params: dict, *, with_pid=False):
+        with self._connect() as (channel, _, call):
+            result = call(method, params)
+            if with_pid:
+                from backend.dispatch_windows import peer_pid
+                return peer_pid(channel.stream), result
+            return result
+
+    def identity(self) -> str:
+        """Как служба называет себя. Смена названия означает, что её возможности пора проверить заново."""
+        with self._connect() as (_, server, _):
+            return server
+
+    def confirm_read_only(self) -> None:
+        """Проверить на самой службе то, на чём держится вопрос о сданной работе. Модель не участвует.
+
+        Проверок две: запись в режиме чтения не проходит, а ввод с другой схемой
+        ответа не попадает в уже идущий ход. Rejected — подтверждения нет.
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, self._connect() as (_, _, call):
+            self._confirm_no_writes(call, Path(folder).resolve())
+            self._confirm_separate_turn(call, folder)
+
+    @staticmethod
+    def _confirm_no_writes(call: Callable, folder: Path) -> None:
+        shell = ["cmd.exe", "/d", "/c"] if os.name == "nt" else ["/bin/sh", "-c"]
+        result = call("command/exec", {
+            "command": [*shell, "echo started&& echo x> probe"], "cwd": str(folder),
+            "sandboxPolicy": READ_ONLY, "timeoutMs": 5000,
+        })
+        if "started" not in (result.get("stdout") or ""):
+            raise Rejected("Пробная команда в режиме чтения не запустилась.")
+        if (folder / "probe").exists():
+            raise Rejected("Пробная команда записала файл в режиме чтения.")
+
+    @staticmethod
+    def _confirm_separate_turn(call: Callable, folder: str) -> None:
+        # Адрес модели закрыт: ход остаётся идущим, пока Codex пробует подключиться, а лимит не тратится.
+        provider = {"name": "Taskmark", "base_url": "http://127.0.0.1:9/v1", "wire_api": "responses",
+                    "requires_openai_auth": False, "request_max_retries": 2, "stream_max_retries": 2}
+        # Программы пользователя пробному ходу не нужны.
+        servers = (call("config/read", {}).get("config") or {}).get("mcp_servers") or {}
+        session = call("thread/start", {"cwd": folder, "ephemeral": True, "config": {
+            "model_provider": "taskmark_probe", "model_providers": {"taskmark_probe": provider}, "notify": [],
+            "features": {"hooks": False, "plugins": False, "apps": False},
+            "mcp_servers": {name: {"enabled": False} for name in servers},
+        }})["thread"]["id"]
+        turn_id = None
+        try:
+            first, second = ({"id": uuid4().hex, "text": "Проверка", "consultation": True} for _ in range(2))
+            turn_id = call("turn/start", consultation_params(session, first))["turn"]["id"]
+            try:
+                call("turn/start", consultation_params(session, second))
+            except Rejected:
+                return
+            raise Rejected("Вопрос может попасть в чужой идущий ход.")
+        finally:
+            for method, params in (("turn/interrupt", {"threadId": session, "turnId": turn_id}),
+                                   ("thread/unsubscribe", {"threadId": session})):
+                try:
+                    if params.get("turnId", session):
+                        call(method, params)
+                except (Rejected, Unavailable, OSError, EOFError, ValueError):
+                    pass  # Несохраняемую сессию служба забудет и сама.
 
     @staticmethod
     def _request(channel, request_id: int, method: str, params: dict) -> dict:
@@ -265,24 +341,14 @@ class Codex:
         return with_folders(access, folders)
 
     def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
-        result = self._rpc("thread/resume", {"threadId": session}, consultation=True)
+        result = self._rpc("thread/resume", {"threadId": session})
         sandbox, approval = result.get("sandbox"), result.get("approvalPolicy")
         if not isinstance(sandbox, dict) or not sandbox.get("type") or approval is None:
             raise Rejected("Codex не подтвердил исходные разрешения сессии.")
         return {"sandboxPolicy": with_folders(result, folders) or sandbox, "approvalPolicy": approval}
 
     def start_consultation(self, session: str, message: dict) -> str:
-        answer = f"answer_{message['id']}"
-        # Codex сверяет схему до добавления ввода к активному ходу. Уникальное
-        # поле исключает добавление консультации к ходу с прежними правами.
-        result = self._rpc("turn/start", {
-            "threadId": session, "input": [{"type": "text", "text": message_input(message)}],
-            "clientUserMessageId": message["id"], "approvalPolicy": "never",
-            "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-            "outputSchema": {"type": "object", "properties": {answer: {"type": "string"}},
-                             "required": [answer], "additionalProperties": False},
-        }, consultation=True)
-        return result["turn"]["id"]
+        return self._rpc("turn/start", consultation_params(session, message))["turn"]["id"]
 
     def steer(self, session: str, turn_id: str, prompt: str, message_id: str) -> str:
         result = self._rpc("turn/steer", {"threadId": session, "expectedTurnId": turn_id,
