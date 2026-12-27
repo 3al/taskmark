@@ -271,6 +271,37 @@ test('при выключенной автономности на вопрос �
   expect(screen.getByRole('button', { name: 'Ответить на вопрос' })).toBeTruthy()
 })
 
+test.each([
+  ['pending', false, 'Ответ ожидает доставки'],
+  ['delivered', false, 'Ответ передан'],
+  ['delivered', true, 'Ход прервался'],
+  ['failed', false, 'Ответ не доставлен'],
+])('карточка показывает отправку ответа (%s, прерывание %s)', async (delivery, interrupted, label) => {
+  const dispatch = {
+    state: 'waiting', harness: 'codex', run_id: 7, session_id: 'session-local', can_reply: false, can_message: true,
+    question: 'Какой цвет используем?', question_id: 'q1', question_version: 11,
+    reply_delivery: delivery, reply_interrupted: interrupted,
+    reply_detail: delivery === 'failed' ? 'Codex не открыл исходный чат.' : null,
+    dialogue: [
+      { kind: 'question', id: 11, text: 'Какой цвет используем?' },
+      { kind: 'reply', id: 'a1', question_version: 11, text: 'Синий',
+        state: delivery === 'pending' ? 'queued' : delivery },
+    ],
+  }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  expect(await screen.findByText(label)).toBeTruthy()
+  expect(screen.getByText('Синий')).toBeTruthy()
+  expect(screen.queryByText('Открытый вопрос')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
+  if (interrupted) expect(screen.getByText('Ответ передан')).toBeTruthy()
+  if (delivery === 'failed') {
+    expect(screen.getByText('Codex не открыл исходный чат.')).toBeTruthy()
+    expect(screen.getByText('Откройте чат исполнителя и отправьте ответ там.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Исполнитель · Codex' })).toBeTruthy()
+  }
+})
+
 test('на проверке причина стоит на месте поля, пока режим чтения не подтверждён', async () => {
   const notice = 'Codex не подтвердил, что ответит без правки файлов. Спросите ведущего.'
   let dispatch = { state: 'ready', harness: 'codex', run_id: 7, session_id: 'session-local',

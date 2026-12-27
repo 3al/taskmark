@@ -9,6 +9,7 @@ import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
 import { chatOpening, harnessName } from '../harness'
+import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
@@ -117,13 +118,42 @@ const PASS_MODES = { automatic: 'автоматический', confirm: 'с п�
 const inRevision = run => run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
 
 const stateOf = run => run.display_state || run.state
+const STOP_STATES = ['failed', 'return_failed', 'interrupted', 'stopped', 'reply_failed']
+
+function showsStateWithReply(run) {
+  return !['running', 'idle', 'reply_pending', 'reply_failed'].includes(badgeState(run))
+}
+
+function replyBadge(run) {
+  const reply = REPLY_DELIVERY[run.reply_delivery]
+  if (!reply || !showsStateWithReply(run)) return reply
+  const [label, tone] = stateLabel(badgeState(run), run.waits)
+  return { label: `${label} · ${reply.label}`, tone }
+}
+
+function participantState(person, run) {
+  if (person.role !== 'executor') return person.state
+  if (stateOf(run) === 'question') return 'waiting'
+  return run.reply_delivery && person.state === 'waiting' ? 'idle' : person.state
+}
+
+function AssignmentBadges({ run, onAnswer }) {
+  const reply = REPLY_DELIVERY[run.reply_delivery]
+  return <>
+    {(!reply || showsStateWithReply(run)) && (
+      <StateBadge state={badgeState(run)} waits={run.waits} onAnswer={onAnswer} />
+    )}
+    {reply && <Badge tone={reply.tone}>{reply.label}</Badge>}
+  </>
+}
 
 // Что осталось в законченной выдаче: один и несколько номеров, состояния поручений
 const LEFTOVERS = [
   ['Нужен ваш ответ', 'Нужен ваш ответ', ['question', 'waiting', 'input']],
-  ['Остановлена', 'Остановлены', ['failed', 'return_failed', 'interrupted', 'stopped']],
+  ['Остановлена', 'Остановлены', STOP_STATES],
   ['Ждёт доработки', 'Ждут доработки', ['returning']],
   ['В работе', 'В работе', ['running', 'starting', 'reconcile']],
+  ['Ждёт доставки ответа', 'Ждут доставки ответа', ['reply_pending']],
   ['Ждёт продолжения', 'Ждут продолжения', null],
   ['На проверке', 'На проверке', ['ready']],
 ]
@@ -213,6 +243,8 @@ function passSteps(members, taken) {
     const run = runs.get(id)
     if (state === 'accepted') return { id, order: 0, tone: 'accepted', label: 'Принята' }
     if (!run) return { id, order: 3, label: state === 'waiting' ? 'Не взята' : detail }
+    const reply = replyBadge(run)
+    if (reply) return { id, order: 2, ...reply }
     const badge = badgeState(run)
     const [name, tone] = stateLabel(badge, run.waits)
     return { id, order: tone === 'green' ? 1 : 2, tone,
@@ -316,7 +348,7 @@ function projectPasses({ queue, finished = [], runs }) {
 const PASS_ORDER = [
   ['running', 'starting', 'integration_active'],
   ['question', 'input'],
-  ['failed', 'return_failed', 'interrupted', 'stopped'],
+  STOP_STATES,
 ]
 
 function inPassOrder(runs) {
@@ -446,6 +478,7 @@ function RunNumber({ id }) {
 function Assignment({ project, run, selected, onSelect, onAnswer }) {
   const revision = inRevision(run)
   const content = useId()
+  const reply = replyBadge(run)
   return (
     <div className="dispatcher-assignment" data-selected={selected || undefined}>
       <button type="button" className="dispatcher-assignment-select" aria-pressed={selected} aria-labelledby={content}
@@ -453,7 +486,9 @@ function Assignment({ project, run, selected, onSelect, onAnswer }) {
       <div id={content} className="contents">
         <span className="dispatcher-code">{run.task_id}</span>
         <strong>{run.title}</strong>
-        <StateBadge state={badgeState(run)} waits={run.waits} revision={revision} onAnswer={() => onAnswer({ project, run })} />
+        {reply ? (!selected && <Badge tone={reply.tone}>{reply.label}</Badge>)
+          : <StateBadge state={badgeState(run)} waits={run.waits} revision={revision}
+                        onAnswer={() => onAnswer({ project, run })} />}
         {run.participants.some(person => person.detail === 'Состояние исполнителя не подтверждено') && (
           <span className="dispatcher-assignment-detail">Состояние исполнителя не подтверждено</span>
         )}
@@ -515,7 +550,8 @@ function groupByLead(project, passes) {
     for (const person of run.participants) {
       if (person.role === 'executor' && person.session_id) {
         group.executors.add(person.session_id)
-        if (!review) group.active.set(person.session_id, person.state)
+        if (!review) group.active.set(person.session_id, run.reply_delivery && STOP_STATES.includes(stateOf(run))
+          ? 'attention' : participantState(person, run))
       }
     }
   }
@@ -536,10 +572,12 @@ function LeadGroup({ group, project, transfer, onTransfer, children }) {
   const working = states.filter(state => state === 'working').length
   const waiting = states.filter(state => state === 'waiting').length
   const idle = states.filter(state => state === 'idle').length
+  const attention = states.filter(state => state === 'attention').length
   const activity = [
     working && countText(working, 'работает', 'работают', 'работают'),
     waiting && countText(waiting, 'ждёт ответа', 'ждут ответа', 'ждут ответа'),
     idle && `${idle} без активного хода`,
+    attention && countText(attention, 'требует внимания', 'требуют внимания', 'требуют внимания'),
     group.review && countText(group.review, 'задача на проверке', 'задачи на проверке', 'задач на проверке'),
   ].filter(Boolean)
   const name = group.name || transfer?.name
@@ -660,11 +698,11 @@ function StageCaption({ step }) {
   </>
 }
 
-function Progress({ stages, selected, onSelect, onAnswer, state }) {
+function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }) {
   const steps = stages.map(step => {
     const current = step.status === 'working' || step.status === 'pending'
     const answer = !step.qualifier && current && state === 'question'
-    const qualifier = step.qualifier || (step.status === 'interrupted' ? STAGE_STATES.interrupted
+    const qualifier = step.qualifier || (step.status === 'interrupted' && !replyDelivery ? STAGE_STATES.interrupted
       : answer ? STATES.waiting[0]
         : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? STATES[state][0] : null)
     return { ...step, qualifier, answer }
@@ -719,14 +757,15 @@ function Progress({ stages, selected, onSelect, onAnswer, state }) {
   )
 }
 
-function Participants({ people, displayState, onAnswer }) {
+function Participants({ run, displayState, onAnswer }) {
   return (
     <section className="dispatcher-block dispatcher-people" aria-label="Участники">
       <h4>Участники</h4>
       <ul>
-        {people.map(person => {
+        {run.participants.map(person => {
           const role = person.role === 'lead' ? 'Ведущий' : 'Исполнитель'
-          let state = person.state
+          let state = participantState(person, run)
+          const shownAbove = person.role === 'executor' && run.reply_delivery && STOP_STATES.includes(displayState)
           if (person.role === 'executor' && ['question', 'input', 'interrupted', 'stopped', 'ready'].includes(displayState)) {
             state = displayState === 'question' ? 'waiting' : displayState
           }
@@ -736,8 +775,8 @@ function Participants({ people, displayState, onAnswer }) {
                 <RoleIcon role={person.role} />
                 <strong>{role}</strong>{person.label && <span>{person.label}</span>}
               </div>
-              {person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
-                : <><StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />{person.detail && <p>{person.detail}</p>}</>}
+              {!shownAbove && (person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
+                : <><StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />{person.detail && <p>{person.detail}</p>}</>)}
             </li>
           )
         })}
@@ -871,7 +910,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
     if (answering) setView('dialogue')
   }, [answering])
   const state = run.display_state || run.state
-  const attention = run.question || (state !== 'ready' && run.detail) || run.recovery?.text
+  const attention = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
     || integrationText(run.integration)
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
@@ -894,10 +933,11 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           Открыть карточку
         </button>
       </header>
-      {(attention || state === 'ready') && (
+      {(attention || run.reply_delivery || state === 'ready') && (
         <div className="dispatcher-task-attention">
-          <StateBadge state={badgeState(run)} waits={run.waits} onAnswer={answer} />
+          <AssignmentBadges run={run} onAnswer={answer} />
           {attention && <p>{attention}</p>}
+          {run.reply_delivery === 'failed' && <p>{REPLY_FAILED_NEXT}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (
             <LimitWait key={`${run.recovery.id}-${run.next_probe}`} project={project} run={run} />
@@ -910,8 +950,9 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           <TurnActivity activity={run.activity} />
         </div>
       )}
-      <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} onAnswer={answer} state={state} />
-      <Participants people={run.participants} displayState={state} onAnswer={answer} />
+      <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} onAnswer={answer} state={state}
+                replyDelivery={run.reply_delivery} />
+      <Participants run={run} displayState={state} onAnswer={answer} />
       <div className="dispatcher-block dispatcher-inspector">
         <fieldset>
           <legend className="sr-only">Детали поручения</legend>

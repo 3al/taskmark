@@ -708,6 +708,50 @@ test('деления полосы называют состояние задач
   expect(hintText()).toBe('TASK-007 · Лимит исчерпан')
 })
 
+test('проход и диспетчер показывают состояние отправленного ответа, а остановки требуют внимания', async () => {
+  const { p, changed } = mockPass({ lead: 'lead-1' })
+  const run = p.runs[0]
+  Object.assign(run, { display_state: 'reply_pending', reply_delivery: 'pending', can_reply: false })
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
+  fireEvent.click(panel.getByText('По ведущим'))
+  const bar = within(panel.getByRole('group', { name: 'Состояния задач прохода' }))
+  const asks = () => panel.queryByRole('button', { name: 'Нужен ваш ответ' })
+  expect(panel.getAllByText('Ответ ожидает доставки')).toHaveLength(1)
+  expect(bar.getByRole('button', { name: 'TASK-007: Ответ ожидает доставки' })).toBeTruthy()
+  expect(panel.queryByText(/1 ждёт ответа/)).toBeNull()
+  expect(asks()).toBeNull()
+
+  Object.assign(run, { display_state: 'running', reply_delivery: 'delivered' })
+  await act(async () => changed())
+  expect(await panel.findByText('Ответ передан')).toBeTruthy()
+  expect(bar.getByRole('button', { name: 'TASK-007: Ответ передан' })).toBeTruthy()
+  expect(asks()).toBeNull()
+
+  Object.assign(run, { display_state: 'interrupted', reply_delivery: 'delivered', detail: 'Связь прервалась.' })
+  await act(async () => changed())
+  expect(await bar.findByRole('button', { name: 'TASK-007: Ход прервался · Ответ передан' })).toBeTruthy()
+  expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
+  expect(asks()).toBeNull()
+  fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
+  expect(panel.getByText('Ход прервался · Ответ передан')).toBeTruthy()
+  fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
+
+  Object.assign(run, { display_state: 'reply_failed', reply_delivery: 'failed', detail: 'Исполнитель не открыл чат.' })
+  await act(async () => changed())
+  expect(await panel.findByText('Откройте чат исполнителя и отправьте ответ там.')).toBeTruthy()
+  expect(bar.getByRole('button', { name: 'TASK-007: Ответ не доставлен' })).toBeTruthy()
+  expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
+  expect(asks()).toBeNull()
+
+  Object.assign(run, { display_state: 'question', reply_delivery: null, can_reply: true, question_version: 13 })
+  run.participants[1].state = 'idle'
+  await act(async () => changed())
+  expect(await bar.findByRole('button', { name: 'TASK-007: Ждёт вас' })).toBeTruthy()
+  expect(panel.getAllByRole('button', { name: 'Нужен ваш ответ' }).length).toBeGreaterThan(0)
+  expect(panel.getByText(/1 ждёт ответа/)).toBeTruthy()
+})
+
 test.each(['По задачам', 'По ведущим'])('%s: в проходе сверху работа, затем ожидание и сданные, выбор сохраняется', async (grouping) => {
   const { p, changed } = mockPass({ lead: 'lead-1' })
   const ready = at => ({ display_state: 'ready', stages: [
@@ -1699,6 +1743,15 @@ test('на открытой доске метка поручения сменя�
   await act(async () => changed())
   expect(visibleLabels()).toHaveLength(1)
   expect(boardArea().getByText('Есть вопрос')).toBeTruthy()
+
+  dispatch = { dispatch_running: true, dispatch_reply_delivery: 'delivered' }
+  await act(async () => changed())
+  expect(boardArea().getByText('Ответ передан')).toBeTruthy()
+  expect(visibleLabels()).toHaveLength(0)
+
+  dispatch = { dispatch_reply_delivery: 'delivered', dispatch_reply_interrupted: true }
+  await act(async () => changed())
+  expect(boardArea().getByText('Ход прервался · Ответ передан')).toBeTruthy()
 
   dispatch = { dispatch_running: true }
   await act(async () => changed())

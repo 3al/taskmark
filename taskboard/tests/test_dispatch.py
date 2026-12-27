@@ -1074,6 +1074,33 @@ class DispatchTest(unittest.TestCase):
             self.request_run("resume", "Продолжи", event_id=limited["id"], request_id="limited")
         self.assertEqual(len(self.codex.sent), 1)
 
+    def test_queue_composition_shows_current_reply_and_interruption(self):
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        original = self.state()
+        session = original["session_id"]
+        self.task("TASK-042", "development")
+        target = self.open_reply_target(session)
+
+        def queue_detail():
+            project = api.api_dispatch_overview()["projects"][0]
+            member, = project["queue"]["composition"]["members"]
+            return member["detail"]
+
+        self.assertEqual(queue_detail(), "Ждёт ответа")
+        self.send_reply(target)
+        self.assertEqual(queue_detail(), "Ответ ожидает доставки")
+        self.codex.turn(session, original["turn_id"], "completed")
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(queue_detail(), "Ответ передан")
+
+        self.codex.turn(session, self.state()["turn_id"], "interrupted")
+        self.worker.tick()
+        self.assertEqual(queue_detail(), "Ход прервался · Ответ передан")
+        self.assertNotIn("Ответьте на открытый вопрос", self.state()["recovery"]["next_step"])
+
     def test_queue_recovery_does_not_override_explicit_stop_even_after_resuming_queue(self):
         self.queue_board("TASK-042", "TASK-041")
         plan = self.start_queue(all_tasks=True)
@@ -1285,6 +1312,7 @@ class DispatchTest(unittest.TestCase):
     def resume_stopped(self, session, key):
         """Прервать текущий ход и попросить продолжить."""
         self.codex.turn(session, self.state()["turn_id"], "interrupted")
+        self.codex.threads[session]["turns"][-1]["error"] = {"message": "Сессия потеряла связь."}
         self.worker.tick()
         self.command("resume", "TASK-042", "--request-id", key)
         self.worker.tick()
@@ -3213,6 +3241,48 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertTrue(board_marker())
         assert_question_notice("Codex (Sol 6.2)")
 
+    def test_answer_delivery_updates_board_card_and_dispatcher_until_next_question(self):
+        session = self.launch()
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
+        target = self.open_reply_target(session)
+
+        def verify(delivery, state, *, asks=False):
+            board = next(task for column in api.api_board()["columns"] for group in column["groups"]
+                         for task in group["tasks"] if task["id"] == "TASK-042")
+            panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+            card = self.state()
+            self.assertEqual(board.get("dispatch_reply_delivery"), delivery)
+            self.assertEqual(bool(board.get("dispatch_question")), asks)
+            self.assertEqual(panel["display_state"], state)
+            for view in (panel, card):
+                self.assertEqual(view.get("reply_delivery"), delivery)
+                self.assertEqual(view["can_reply"], asks)
+            self.assertEqual(bool(board.get("dispatch_reply_interrupted")), state == "interrupted")
+
+        verify(None, "question", asks=True)
+        self.send_reply(target)
+        verify("pending", "reply_pending")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.worker.tick()
+        verify("delivered", "running")
+        self.assertEqual(self.request_run("status")["dispatch"]["question_version"], target["question_version"])
+
+        self.codex.turn(session, self.state()["turn_id"], "interrupted")
+        self.worker.tick()
+        verify("delivered", "interrupted")
+        self.assertTrue(self.state()["reply_interrupted"])
+
+        updated = self.open_reply_target(session, text="Какой оттенок?", request_id="q2")
+        verify(None, "question", asks=True)
+        self.assertEqual(self.state()["question"], "Какой оттенок?")
+        append_note(self.task("TASK-042"), "Согласован голубой", "человек")
+        self.request_run("resolve", "Согласован голубой", session, question_id=updated["question_id"],
+                         question_version=updated["question_version"])
+        self.assertIsNone(self.state().get("reply_delivery"))
+        self.assertFalse(self.state()["can_reply"])
+
     def test_dispatch_question_notice_without_known_executor_model(self):
         session = self.launch()
         self.codex.threads["sender"] = {
@@ -5131,6 +5201,26 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(info["replies"][0]["state"], "failed")
         self.assertTrue(any(e["kind"] == "blocked" and "занято" in e["text"] for e in info["events"]))
         self.assertEqual(len(self.codex.sent), 1)
+
+        card = self.state()
+        self.assertEqual(card.get("reply_delivery"), "failed")
+        self.assertFalse(card["can_reply"])
+        self.assertEqual(card["session_id"], info["session_id"])
+        self.assertIn("занято", card["reply_detail"])
+        panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertEqual(panel["display_state"], "reply_failed")
+        target = {key: info[key] for key in ("run_id", "session_id", "question_id", "question_version")}
+        self.assertEqual(self.send_reply(target, request_id="repeat")["state"], "failed")
+        # Ответ обычной репликой в исходном открытом чате остаётся доступен.
+        session = info["session_id"]
+        self.codex.start_turn(session, "Берём синий")
+        self.worker.tick()
+        append_note(self.task("TASK-042"), "Согласован синий", "человек")
+        self.request_run("resolve", "Согласован синий", session, question_id=info["question_id"],
+                         question_version=info["question_version"])
+        self.assertIsNone(self.state().get("reply_delivery"))
+        self.assertIsNone(self.state()["question"])
+        self.assertEqual(self.request_run("status")["dispatch"]["replies"][0]["state"], "failed")
 
     def test_lead_resumes_interrupted_turn_and_returns_review_in_the_same_workspace(self):
         self.resume_and_return(self.launch())

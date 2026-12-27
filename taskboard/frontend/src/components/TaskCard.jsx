@@ -5,6 +5,7 @@ import { taskType } from '../taskTypes'
 import { taskSize } from '../taskSizes'
 import { highlight } from '../highlight'
 import { INTEGRATION_LABELS } from '../integration'
+import { REPLY_DELIVERY } from '../replyDelivery'
 
 // Карточка задачи: draggable + droppable (дроп на карточку = вставка на её позицию)
 // Полоска простоя у левого края карточки. Работа у неё периферийная — «в этой
@@ -137,6 +138,18 @@ function stripeKind(task) {
 }
 
 function DispatchBadge({ task }) {
+  const reply = REPLY_DELIVERY[task.dispatch_reply_delivery]
+  if (reply) {
+    const stopped = task.dispatch_reply_interrupted || task.dispatch_recovery
+    const colors = stopped || reply.tone === 'red' ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+      : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+    const stopLabel = task.dispatch_reply_interrupted ? 'Ход прервался' : 'Ход остановился'
+    return (
+      <span className={`mt-1 inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs font-medium ${colors}`}>
+        {stopped && `${stopLabel} · `}{reply.label}
+      </span>
+    )
+  }
   if (task.dispatch_question || task.dispatch_recovery) {
     return (
       <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
