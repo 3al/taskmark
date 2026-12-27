@@ -1161,7 +1161,7 @@ class DispatchIn(DispatchCaller):
     operation: Literal["start", "status", "question", "resolve", "reply", "checked", "accept", "reconciled",
                        "recheck", "prepare", "integrate", "delivered", "confirm", "cleanup", "gate",
                        "cleanup_report", "inbox", "seen", "refresh", "resume", "return", "withdraw", "replace",
-                       "summary", "result", "blocked"] = "start"
+                       "summary", "result", "blocked", "message"] = "start"
     text: str = Field(default="", max_length=4000)
     question_id: str = Field(default="", max_length=128)
     question_version: int | None = Field(default=None, gt=0)
@@ -1455,6 +1455,10 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.executor_session_id,
                                          body.question_id, body.question_version, body.reply_source,
                                          body.request_id, body.text, body.session_id)
+            watcher.send("changed")
+            return result
+        if body.operation == "message":
+            result = dispatch.send_lead_message(tasks_dir, task_id, body.session_id, body.request_id, body.text)
             watcher.send("changed")
             return result
         if body.operation == "gate":

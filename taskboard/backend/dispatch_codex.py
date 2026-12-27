@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from backend import config
-from backend.agents import LaunchFailed, NotSent, Rejected, Unavailable, own_environment
+from backend.agents import LaunchFailed, NotSent, Rejected, Unavailable, message_origin, own_environment
 from backend.agents.agent_process import last_error
 from backend.proc import no_window_flags
 
@@ -48,7 +48,7 @@ def message_input(message: dict) -> str:
             f"{message['text']}"
         )
     return (
-        f"Свободное сообщение из карточки Taskmark (попытка {message['id']}).\n"
+        f"{message_origin(message)}"
         f"При первой естественной возможности отправь краткую реплику в канале commentary "
         f"с началом «{REACTION_PREFIX}» и продолжи поручение в этом же ходе. "
         "Свободное сообщение само по себе не подтверждает сценарии, не закрывает открытый вопрос "

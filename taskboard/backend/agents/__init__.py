@@ -132,3 +132,11 @@ class Snapshot:
     @property
     def latest(self) -> Turn:
         return self.turns[-1] if self.turns else Turn()
+
+
+def message_origin(message: dict) -> str:
+    """Кто написал исполнителю. Подпись доски неизменна: по тексту сверяется доставка."""
+    if message.get("source") == "lead":
+        return (f"Дополнение ведущего к поручению Taskmark (попытка {message['id']}).\n"
+                "Это сообщение ведущего, а не решение пользователя. Учти его в работе. ")
+    return f"Свободное сообщение из карточки Taskmark (попытка {message['id']}).\n"

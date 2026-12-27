@@ -34,7 +34,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 19
+SCHEMA = 20
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -54,6 +54,11 @@ CURRENT_ACTIVITY = ("(event.id IS run.activity_event AND run.state IN ('running'
                     "AND run.question_id IS NULL)")
 DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
 CHANGE_SIGNAL = b"changed\n"
+# Среда не приняла сообщение ведущего. Событие создаёт сама база: отметку «не доставлено»
+# ставят и триггеры закрытия поручения, и доставка.
+UNDELIVERED_MESSAGE = "message_undelivered"
+MESSAGE_DELIVERY = {"queued": "ожидает доставки", "verifying": "ожидает доставки",
+                    "delivered": "доставлено", "failed": "не доставлено"}
 LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "reply",
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
@@ -440,6 +445,25 @@ class Store:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
             if "network" not in columns:
                 db.execute("ALTER TABLE dispatch_runs ADD COLUMN network TEXT")
+        if version < 20:
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(dispatch_messages)")}
+            if "source" not in columns:
+                db.execute("ALTER TABLE dispatch_messages ADD COLUMN source TEXT NOT NULL DEFAULT 'board'")
+            db.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS dispatch_undelivered_message
+                AFTER UPDATE OF state ON dispatch_messages
+                WHEN NEW.state = 'failed' AND OLD.state <> 'failed' AND NEW.source = 'lead'
+                BEGIN
+                    INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at)
+                    VALUES (NEW.run_id, '{UNDELIVERED_MESSAGE}',
+                            'Сообщение ведущего исполнителю не доставлено.' || COALESCE(' ' || NEW.detail, ''),
+                            NEW.id, strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now'));
+                    INSERT INTO dispatch_lead_delivery (event_id)
+                    SELECT event.id FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
+                    WHERE event.run_id = NEW.run_id AND event.kind = '{UNDELIVERED_MESSAGE}'
+                        AND event.request_id = NEW.id AND run.source_session_id IS NOT NULL;
+                END
+            """)
             db.execute(f"PRAGMA user_version = {SCHEMA}")
         db.commit()
 
@@ -465,11 +489,12 @@ class Store:
                     SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
                 """, (run["id"],))]
                 run["messages"] = [dict(message) for message in db.execute("""
-                    SELECT id, run_id, text, state, detail, event_id FROM dispatch_messages WHERE run_id = ?
+                    SELECT id, run_id, text, state, detail, source, event_id FROM dispatch_messages WHERE run_id = ?
+                    ORDER BY event_id
                 """, (run["id"],))]
                 run["previous_dialogue"] = [dict(entry) for entry in db.execute("""
                     SELECT COALESCE(message.id, event.id) AS id, event.kind, event.text, message.state, message.detail,
-                           event.occurred_at
+                           message.source, event.occurred_at
                     FROM dispatch_events event JOIN dispatch_runs run ON run.id = event.run_id
                     LEFT JOIN dispatch_messages message ON message.event_id = event.id
                     WHERE run.tasks_dir = ? AND run.task_id = ? AND run.id <> ?
@@ -564,6 +589,7 @@ class Store:
 
     def accept_message(self, tasks_dir: Path, task_id: str, run_id: int, session_id: str,
                        request_id: str, text: str, task: dict | None, pipeline: Pipeline) -> dict:
+        """Принять сообщение с доски."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = db.execute("""
@@ -587,15 +613,40 @@ class Store:
             controls = _dialogue_controls(run, task, pipeline, work["phase"] if work else None)
             if not controls["can_message"]:
                 raise DispatchError("Поручение закрыто или приостановлено.")
-            message = {"id": uuid4().hex, "run_id": run_id, "session_id": session_id,
-                       "request_id": request_id, "text": text, "state": "queued",
-                       "consultation": controls["consultation"]}
-            message["event_id"] = self._event(db, run_id, "message", text, request_id=message["id"])
-            db.execute("""
-                INSERT INTO dispatch_messages (id, run_id, session_id, request_id, text, event_id, consultation)
-                VALUES (:id, :run_id, :session_id, :request_id, :text, :event_id, :consultation)
-            """, message)
-            return message
+            return self._add_message(db, run, request_id, text, "board", controls["consultation"])
+
+    def accept_lead_message(self, tasks_dir: Path, task_id: str, lead: str, request_id: str, text: str,
+                            task: dict | None, pipeline: Pipeline) -> dict:
+        """Принять дополнение ведущего к текущему поручению задачи."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Повтор узнаёт судьбу сообщения, даже если поручение уже сменилось.
+            previous = db.execute("""
+                SELECT message.* FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
+                WHERE run.tasks_dir = ? AND run.task_id = ? AND run.source_session_id = ? AND message.request_id = ?
+                ORDER BY message.event_id DESC LIMIT 1
+            """, (str(tasks_dir), task_id, lead, request_id)).fetchone()
+            if previous:
+                if (previous["source"], previous["text"]) != ("lead", text):
+                    raise DispatchError("Этот идентификатор уже использован для другого сообщения.")
+                return dict(previous)
+            run = db.execute("""
+                SELECT * FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ? ORDER BY id DESC LIMIT 1
+            """, (str(tasks_dir), task_id)).fetchone()
+            if refusal := _lead_message_refusal(run, task_id, lead, task, pipeline):
+                raise refusal
+            return self._add_message(db, run, request_id, text, "lead", False)
+
+    def _add_message(self, db, run, request_id: str, text: str, source: str, consultation: bool) -> dict:
+        message = {"id": uuid4().hex, "run_id": run["id"], "session_id": run["session_id"],
+                   "request_id": request_id, "text": text, "state": "queued", "source": source,
+                   "consultation": consultation}
+        message["event_id"] = self._event(db, run["id"], "message", text, request_id=message["id"])
+        db.execute("""
+            INSERT INTO dispatch_messages (id, run_id, session_id, request_id, text, event_id, consultation, source)
+            VALUES (:id, :run_id, :session_id, :request_id, :text, :event_id, :consultation, :source)
+        """, message)
+        return message
 
     def pending_messages(self, run_id: int) -> list[dict]:
         with self.connection() as db:
@@ -1735,11 +1786,13 @@ class Store:
                    COALESCE(event.queue_id, run.queue_id) AS queue_id,
                    delivery.state AS delivery,
                    reply.source AS reply_source, reply.state AS reply_state,
-                   reply.question_version AS reply_version
+                   reply.question_version AS reply_version, message.text AS message_text
             FROM dispatch_lead_delivery delivery JOIN dispatch_events event ON event.id = delivery.event_id
             LEFT JOIN dispatch_runs run ON run.id = event.run_id
             LEFT JOIN dispatch_queues queue ON queue.id = event.queue_id
             LEFT JOIN dispatch_replies reply ON event.kind = 'reply' AND reply.id = event.request_id
+            LEFT JOIN dispatch_messages message
+                ON event.kind = '{UNDELIVERED_MESSAGE}' AND message.id = event.request_id
             WHERE ({where}) AND (event.kind NOT IN ('question', 'recovery_question') OR event.id = run.question_version)
                 AND (event.kind NOT GLOB 'recovery_*' OR event.kind = 'recovery_question'
                      OR (event.id = run.recovery_event AND NOT (run.{FINISHED})))
@@ -2864,8 +2917,15 @@ def status(tasks_dir: Path, task_id: str) -> dict:
               for event in run["events"] if event["kind"] not in DIALOGUE_EVENTS]
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
         "request", "context", "constraints", "replies", "lead_action", "recovery", "next_executor",
-    )}, "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
+    )}, "messages": [lead_message(message) for message in run["messages"] if message["source"] == "lead"],
+        "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
         "result": next((event for event in reversed(events) if event["kind"] == "ready"), None)}}
+
+
+def lead_message(message: dict) -> dict:
+    """Сообщение ведущего с состоянием доставки словами."""
+    return {**{key: message[key] for key in ("id", "run_id", "text", "state")},
+            "detail": message.get("detail"), "delivery": MESSAGE_DELIVERY[message["state"]]}
 
 
 def lead_payload(event: dict) -> dict:
@@ -2882,6 +2942,17 @@ def lead_payload(event: dict) -> dict:
     elif event["kind"] == "reply":
         payload.update(source=event["reply_source"], state=event["reply_state"],
                        question_version=event["reply_version"])
+    elif event["kind"] == UNDELIVERED_MESSAGE:
+        task_id = event["task_id"]
+        payload["text"] = f"{event['text']}\n\n{event['message_text']}"
+        payload["instruction"] = (
+            "Исполнитель не получил твоё сообщение: поручение закончилось, сменилось или доставка не удалась. "
+            f"Сверь dispatch status {task_id} и реши, нужно ли дополнение сейчас. Если работа сдана, "
+            f'передай его замечанием: dispatch return {task_id} "замечания" --request-id ID. '
+            "Если поручение ещё выполняется, отправь сообщение снова с новым ID. "
+            "Для этих команд используй py tasks/set_status.py (python3 на macOS и Linux). "
+            "Пользователя зови, только когда нужно его решение."
+        )
     elif event["kind"] in dispatch_activity.EVENTS:
         task_id = event["task_id"]
         payload["instruction"] = (
@@ -3326,6 +3397,42 @@ def send_message(tasks_dir: Path, task_id: str, run_id: int, session_id: str,
     except OSError:
         pass  # Сообщение сохранено и доступно после восстановления диспетчера.
     return {"message": _dialogue_entry("message", message)}
+
+
+def _lead_message_refusal(run, task_id: str, lead: str, task: dict | None,
+                          pipeline: Pipeline) -> DispatchError | None:
+    """Почему ведущий не может сейчас дополнить поручение."""
+    if not run or run["source_session_id"] != lead or run["kind"] == "discard":
+        return DispatchError("Сообщение исполнителю отправляет только действующий ведущий поручения.", 403)
+    if run["kind"] == "local":
+        return DispatchError("Эту работу ведущий чат выполняет сам, отдельного исполнителя у неё нет.")
+    stage = task["meta"].get("status", "") if task else ""
+    if not task or is_terminal(pipeline, stage):
+        return DispatchError("Задача закрыта, сообщение исполнителю отправить нельзя.")
+    if stall_of(task["meta"])["paused"] or run["state"] == SUSPENDED:
+        return DispatchError("Задача на паузе. Отправьте сообщение после её снятия.")
+    review = _review_status(pipeline)
+    if stage == review or (review and pipeline.is_forward(review, stage)) or run["state"] in FINISHED_STATES:
+        return DispatchError("Исполнитель уже закончил работу. Передайте замечания возвратом: "
+                             f'dispatch return {task_id} "замечания" --request-id ID.')
+    if not run["session_id"]:
+        return DispatchError("Исполнитель ещё не начал работу. Повторите команду, когда он её начнёт.")
+    if not _dialogue_controls(run, task, pipeline)["can_message"]:
+        return DispatchError("Поручение сейчас не принимает сообщения. Сверьте его состояние.")
+    return None
+
+
+def send_lead_message(tasks_dir: Path, task_id: str, lead: str, request_id: str, text: str) -> dict:
+    text, request_id = text.strip(), request_id.strip()
+    if not lead:
+        raise DispatchError("Откройте ведущий чат в папке проекта.", 403)
+    if not (text and request_id):
+        raise DispatchError("Укажите текст сообщения и идентификатор запроса.", 400)
+    pipeline = load_pipeline(config.load_project_config(tasks_dir))
+    message = store.accept_lead_message(tasks_dir.resolve(), task_id, lead, request_id, text,
+                                        parse_task(tasks_dir, task_id), pipeline)
+    wake()
+    return {"message": lead_message(message)}
 
 
 def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:

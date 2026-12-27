@@ -1426,7 +1426,10 @@ test('диалог подписывает ответы с доски, от ве�
     { kind: 'reply', id: 'r1', text: 'Ответ с доски', source: 'board' },
     { kind: 'reply', id: 'r2', text: 'Ответ ведущего', source: 'lead' },
     { kind: 'reply', id: 'r3', text: 'Ответ из чата', source: 'telegram' },
-    { kind: 'question', id: 'q4', text: 'Вопрос ведущего', source: 'lead' })
+    { kind: 'question', id: 'q4', text: 'Вопрос ведущего', source: 'lead' },
+    { kind: 'message', id: 'm5', text: 'Сообщение с доски', source: 'board', state: 'delivered' },
+    { kind: 'message', id: 'm6', text: 'Дополнение ведущего', source: 'lead', state: 'queued' },
+    { kind: 'message', id: 'm7', text: 'Опоздавшее дополнение', source: 'lead', state: 'failed' })
   const dialog = await openDispatcher()
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   const thread = within(dialog.getByRole('list', { name: 'Диалог с исполнителем' }))
@@ -1434,6 +1437,9 @@ test('диалог подписывает ответы с доски, от ве�
   expect(header('Подтверждаете правку?').textContent).toBe('Исполнительвопрос')
   expect(header('Ответ с доски').textContent).toBe('Вы')
   expect(header('Ответ из чата').textContent).toBe('ВыИз Telegram')
+  expect(header('Сообщение с доски').textContent).toBe('Вы')
+  expect(header('Дополнение ведущего').textContent).toBe('Ведущийожидает доставки')
+  expect(header('Опоздавшее дополнение').textContent).toBe('Ведущийне доставлено')
   for (const text of ['Ответ ведущего', 'Вопрос ведущего']) {
     expect(header(text).textContent).toBe('Ведущий')
     expect(thread.getByText(text).closest('li').className).toBe('thread-entry role-lead')
