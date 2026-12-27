@@ -1952,3 +1952,16 @@ test('панель пишет о свежем действии «только ч
   const panel = await openDispatcher()
   expect(panel.getByText('Работает меньше минуты, последнее действие только что')).toBeTruthy()
 })
+
+test('ждущее обновление окружения видно под названием проекта, пока баннер не применён', async () => {
+  const { dashboard } = mockDispatcher()
+  dashboard.projects[0].update_waiting = { Скрипты: ['set_status.py'], Хуки: ['claude/work-hint.py'] }
+  const panel = await openDispatcher()
+  expect(panel.getByText('Обновление окружения ждёт')).toBeTruthy()
+  act(() => panel.getByRole('button', { name: 'Об обновлении окружения' }).focus())
+  expect(hintText()).toMatch(/Работе не мешает.*баннере на доске проекта/)
+  expect(hintText()).toContain('Скрипты: set_status.py')
+  expect(hintText()).toContain('Хуки: claude/work-hint.py')
+  dashboard.projects[0].update_waiting = null
+  await waitFor(() => expect(panel.queryByText('Обновление окружения ждёт')).toBeNull(), { timeout: 6000 })
+}, 10000)

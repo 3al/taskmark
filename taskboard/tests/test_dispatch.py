@@ -418,7 +418,7 @@ class DispatchTest(unittest.TestCase):
         session = self.launch()
         run = self.state()["run_id"]
         detail = ("Не удалось проверить окружение: Проверьте окружение проекта.\nСкрипты: set_status.py.\n"
-                  "Попросите пользователя проверить баннеры.")
+                  "Проверьте баннеры на доске.")
         self.request_run("refresh", request_id="refresh-383")
         action = dispatch.store.active_lead_action(run)
         dispatch.store.update_lead_action(action, "failed", detail=detail)
@@ -1175,7 +1175,7 @@ class DispatchTest(unittest.TestCase):
         self.request_run(text="Возьми TASK-042")
         self.worker.tick()
         self.assertEqual(self.state()["state"], "failed")
-        for component in (*DISPATCH_SKILLS, "AGENTS.md", "Навыки", "Правила"):
+        for component in (*DISPATCH_SKILLS, "AGENTS.md", "Написаны для выключенного автономного режима"):
             self.assertIn(component, self.state()["detail"])
         cwd = Path(self.state()["cwd"])
         api.api_scaffold(api.ScaffoldIn(parts=["skills", "rules"]))
@@ -1680,7 +1680,7 @@ class DispatchTest(unittest.TestCase):
         self.worker.tick()
         self.assertFalse(self.codex.sent)
         self.assertIn("start-task", self.state()["detail"])
-        self.assertIn("проверить баннеры", self.state()["detail"])
+        self.assertIn("Проверьте баннеры на доске.", self.state()["detail"])
 
     def test_stale_rules_after_switch(self):
         api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))

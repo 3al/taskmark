@@ -9,7 +9,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from backend import config, dispatch, registry
+from backend import config, dispatch, env_fitness, registry
 from backend.board_parser import parse_board
 from backend.chat_open import run_commands
 from backend.stall import annotate_stall, stall_of
@@ -353,7 +353,7 @@ def _event_view(event, run):
         reason = "Не удалось получить сводку." if origin == "refresh" else "Операция остановлена."
         item.update(text=reason + " Не удалось проверить окружение проекта.",
                     action=("Проверьте баннеры обновлений и сверьте обе рабочие папки. Затем повторите запрос."
-                            if "проверить баннеры" in text else
+                            if "баннер" in text else
                             "Причина и следующий шаг названы в подробностях. Затем повторите запрос."),
                     details=text)
     elif kind == "executor_replaced":
@@ -669,6 +669,7 @@ def overview() -> dict:
                                 [item for item in finished[path] if any(run["id"] in shown for run in item["taken"])],
                                 {run["task_id"] for run in assignments})
         projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
+                         "update_waiting": env_fitness.update_waiting(tasks_dir) if autonomy else None,
                          "runs": assignments, "queue": listed, "finished": passes})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]

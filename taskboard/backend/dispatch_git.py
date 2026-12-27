@@ -11,7 +11,7 @@ import stat
 import subprocess
 from uuid import uuid4
 
-from backend import config, dispatch_env, scaffold
+from backend import config, dispatch_env, env_fitness, scaffold
 from backend.agents import HARNESS_NAMES
 from backend.proc import no_window_flags
 
@@ -331,7 +331,9 @@ def _undo_transfer(cwd: Path, tree: str) -> None:
 
 def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mode: bool = False,
                        work: dict | None = None, transfer: bool = False) -> list[str]:
-    """Сверить поставку и видимые исполнителю файлы.
+    """Сверить развёрнутое окружение и видимые исполнителю файлы.
+
+    Обновление, которое ждёт в баннере, ход не останавливает: см. env_fitness.
 
     work — рабочая копия поручения: по её базе правка окружения, сделанная
     самой задачей, отличается от отставания копии.
@@ -347,33 +349,18 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
     selected = scaffold.harness_choice(cfg)
     if selected is not None and not selected[harness]:
         raise WorkspaceError(f"В настройках окружения проекта не выбран {HARNESS_NAMES[harness]}.")
-    groups = {}
-    labels = {"skills": "Навыки", "commands": "Команды", "hooks": "Хуки",
-              "hook_registration": "Регистрация хуков", "rules": "Правила",
-              "template": "Шаблон задачи", "vault": "Волт"}
-    issues = scaffold.environment_issues(tasks, cfg)
-    if any_mode and issues:
-        other = {(issue["part"], name) for issue in scaffold.environment_issues(tasks, scaffold.other_mode(cfg))
-                 if issue["state"] == "outdated" for name in issue["names"]}
-        issues = [issue if issue["state"] != "outdated" else
-                  {**issue, "names": [name for name in issue["names"] if (issue["part"], name) in other]}
-                  for issue in issues]
-        issues = [issue for issue in issues if issue["names"]]
-    for issue in issues:
-        if selected is None and issue["part"] != "status_script" and issue["state"] != "outdated":
-            continue
-        if issue["state"] == "extra" or (issue["state"] != "outdated"
-                                         and issue["part"] in {"logs", "epics", "vault", "template"}):
-            continue
-        label = labels.get(issue["part"], "Скрипты")
-        groups.setdefault(label, []).extend(issue["names"])
+    fitness = env_fitness.review(tasks, cfg, started=any_mode, harness=harness)
+    groups = {label: list(names) for label, names in (
+        ("Не хватает", fitness.missing), ("Повреждены", fitness.broken),
+        ("Регистрация хуков", fitness.unregistered),
+        ("Написаны для выключенного автономного режима", fitness.other_mode)) if names}
     paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
              if (root / name).exists() or (cwd / name).exists()}
     # Эти файлы сверяются только ради обновления: сами по себе работу они не останавливают.
     optional = set()
     registration = set()
     if selected:
-        registration = {root / name for name in scaffold.hooks_unregistered(cwd, cfg)}
+        registration = {root / name for name in dispatch_env.unregistered(cwd, root, selected)}
         parts = ["skills", "hooks"]
         if selected["opencode"]:
             parts.append("commands")
@@ -417,21 +404,14 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
             groups.setdefault("Регистрация хуков в рабочей копии", []).append(name)
         elif path not in optional:
             groups.setdefault("Расхождения в рабочей копии", []).append(name)
-    hints = []
-    unregistered = [root / name for name in groups.get("Регистрация хуков", [])]
-    broken = [path for path in unregistered if path.is_file() and scaffold.hooks_unreadable(path)]
-    # Баннер обновляет только основную папку и не трогает файл, который не может прочитать.
-    if (set(groups) - {"Расхождения в рабочей копии", "Регистрация хуков в рабочей копии", "Регистрация хуков"}
-            or len(broken) < len(unregistered)):
-        hints.append("Попросите пользователя проверить баннеры.")
-    if not unregistered:
+    hints = list(fitness.hints)
+    if not fitness.unregistered:
         for name in groups.get("Регистрация хуков в рабочей копии", []):
             if (cwd / name).is_file() and scaffold.hooks_unreadable(cwd / name):
-                broken.append(cwd / name)
+                hints.append(f"Исправьте JSON в {cwd / name} и повторите.")
             else:
                 hints.append(f"Добавьте в {cwd / name} записи хуков Taskmark из такого же файла основной папки "
                              "и повторите. Остальное в файле сохраните.")
-    hints += [f"Исправьте JSON в {path} и повторите." for path in broken]
     if "Расхождения в рабочей копии" in groups:
         hints.append("Сверьте обе папки перед повтором.")
     if outdated and not transfer:
@@ -443,9 +423,9 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
         hints.append(f"Правки задачи сохранены. Зафиксируйте обновление основной папки в ветке «{_branch_name(work)}», "
                      "а правки задачи в её ветке. Затем в рабочей папке слейте "
                      f"«{_branch_name(work)}» в ветку задачи и повторите.")
-    if groups:
-        details = "\n".join(f"{label}: {', '.join(dict.fromkeys(names))}."
-                            for label, names in groups.items())
+    if groups or fitness.script:
+        details = "\n".join([*(f"{label}: {', '.join(dict.fromkeys(names))}."
+                               for label, names in groups.items()), *fitness.script])
         raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n{' '.join(hints)}")
     if outdated:
         _transfer(work, outdated)
