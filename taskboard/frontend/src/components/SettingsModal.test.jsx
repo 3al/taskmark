@@ -60,6 +60,18 @@ test('системное отключение показано с объясне
 const changes = () => fetch.mock.calls.filter(([url, options]) => url === '/api/autostart'
   && options.method === 'POST')
 
+test('условия раннего доступа видны до включения и при переключении режима', async () => {
+  configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
+  render(<SettingsModal onClose={() => {}} onSaved={() => {}} initialTab="agentic" />)
+  const mode = await screen.findByRole('checkbox', { name: /Автономный режим/ })
+  for (const checked of [false, true, false]) {
+    if (mode.checked !== checked) fireEvent.click(mode)
+    expect(mode.checked).toBe(checked)
+    expect(screen.getByText('Ранний доступ')).toBeTruthy()
+    expect(screen.getByText('Сейчас режим бесплатный. Позже он может стать платным, доска останется бесплатной.')).toBeTruthy()
+  }
+})
+
 test('автономность проекта выключена до выбора и сохраняется по кнопке', async () => {
   configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev' }
   const onClose = vi.fn()
