@@ -14,7 +14,7 @@ import time
 from uuid import UUID, uuid4, uuid5
 
 from backend import dispatch_limits
-from backend.agents import (Activity, Address, Checking, LaunchFailed, Message, NotSent, Rejected, SessionBusy,
+from backend.agents import (Activity, Address, Checking, Choice, LaunchFailed, Message, NotSent, Rejected, SessionBusy,
                             Snapshot, Turn, Unavailable, consultation_input, message_origin)
 from backend.agents.agent_process import locked, read_json, write_json
 from backend.agents.claude import RUNNING, Added, Claude
@@ -211,7 +211,7 @@ class ClaudeExecutor:
             except (OSError, TimeoutError):
                 pass  # Чат как раз открывается или пишет. Следующий опрос повторит сверку.
         base = self.agent.snapshot(address)
-        found, model = [], None
+        found, model, requested = [], None, None
         for mid, state in base.messages.items():
             attempts = sorted((folder / "messages" / mid).glob("[0-9]*"))
             try:
@@ -219,13 +219,15 @@ class ClaudeExecutor:
             except (IndexError, OSError):
                 continue  # Запуска ещё не было.
             cause = state.detail
-            if state.stage == "not_started":
+            choice = f"Claude Code не принял выбор. Его ответ: {cause}" if state.reason == "choice" else ""
+            if state.stage == "not_started" and not choice:
                 cause = f"Claude Code не запустился. {cause}".strip()
             elif state.denied:
                 cause = f"Отказано в разрешении: {', '.join(state.denied)}."
-            found.append((moment, state.model, ClaudeTurn(
+            found.append((moment, (state.model, state.requested), ClaudeTurn(
                 id=mid, state="running" if state.stage in RUNNING else _TURN_STATES[state.stage],
                 limit=state.reason == "limit", network=state.reason == "network", cause=cause, declined=bool(state.denied),
+                choice=choice, begun=bool(state.model or state.stage == "done"),
                 answered=bool(state.answer), answer=state.answer, resets_at=state.resets_at,
                 refused=(state.detail or "Правка файлов не отключена.") if state.reason == "read_only" else "",
                 added=self.agent.added(address, mid))))
@@ -235,16 +237,16 @@ class ClaudeExecutor:
             state = item.get("state") or ("running" if chat.get("busy") and chat.get("turn") == path.stem
                                           else "interrupted")
             answer = item.get("answer") or ""
-            found.append((item.get("started", 0), item.get("model"), ClaudeTurn(
+            found.append((item.get("started", 0), (item.get("model"), None), ClaudeTurn(
                 id=path.stem, state=state, answered=bool(answer), answer=answer)))
         found.sort(key=lambda item: item[0])
-        for _, name, _ in found:
-            model = name or model
+        for _, names, _ in found:
+            model, requested = names if names[0] else (model, requested)
         return ClaudeSnapshot(state=base.state, messages=base.messages, chat_open=bool(chat),
                               loaded=not lead or bool(chat) or base.active or address.session in self._awake,
                               session=address.session, cwd=address.cwd.resolve(),
                               turns=tuple(turn for _, _, turn in found) if turns else (),
-                              status=base.state, model=(model, None))
+                              status=base.state, model=(model, None), requested=requested)
 
     def activity(self, session: str, snapshot: ClaudeSnapshot) -> Activity:
         """Ход открытого чата виден только по началу: остальное показывает само окно."""
@@ -266,10 +268,18 @@ class ClaudeExecutor:
     def model(self, session: str, snapshot: ClaudeSnapshot | None = None) -> tuple[str | None, str | None]:
         return snapshot.model if snapshot else (None, None)
 
-    def _send(self, session: str, text: str) -> str:
+    def check_choice(self, session: str, choice: Choice) -> None:
+        """Списка моделей и уровней у среды нет. Отказ она называет в начале самого хода."""
+
+    def _send(self, session: str, text: str, choice: Choice) -> str:
         text += RULES_SUFFIX
         address = self._address(session)
-        return self._deliver(address, Message(message_id(address.session, text), text))
+        return self._deliver(address, self._message(message_id(address.session, text), text, choice))
+
+    @staticmethod
+    def _message(mid: str, text: str, choice: Choice, **fields) -> Message:
+        """Уровень продолженная сессия забывает, поэтому выбор идёт с каждым ходом."""
+        return Message(mid, text, model=choice[0] or "", effort=choice[1] or "", **fields)
 
     def _deliver(self, address: Address, message: Message) -> str:
         sent = self.agent.send(address, message)
@@ -283,20 +293,22 @@ class ClaudeExecutor:
         raise Rejected(sent.detail)
 
     def send(self, session: str, text: str, *, permissions: dict | None = None,
-             folders: Iterable[Path] = ()) -> str:
-        return self._send(session, text)
+             folders: Iterable[Path] = (), choice: Choice = (None, None)) -> str:
+        return self._send(session, text, choice)
 
-    def retry(self, session: str, turn_id: str) -> str:
-        """Повторить запуск, который сорвался из-за сети."""
+    def retry(self, session: str, turn_id: str, *, choice: Choice = (None, None)) -> str:
+        """Повторить запуск, который сорвался из-за сети или недоступной модели."""
         address = self._address(session)
         state = self.agent.snapshot(address).messages[turn_id]
         if state.stage == "not_started":
             # Сообщение до Claude Code не дошло, отправляем его же.
             saved = read_json(self.agent.root / address.session / "messages" / turn_id / "message.json")
-            return self._deliver(address, Message(turn_id, saved["text"], origin=saved["origin"]))
+            return self._deliver(address, self._message(turn_id, saved["text"], choice, origin=saved["origin"]))
         # Сообщение уже в переписке, повторное с тем же ID среда пропустила бы.
-        return self._send(session, f"Taskmark, продолжение после сбоя сети ({turn_id}).\n\n"
-                                   "Предыдущее сообщение в этой сессии осталось без ответа: не было связи. Выполни его.")
+        failure, reason = (("отказа среды", "выбранная модель была недоступна") if state.reason == "choice"
+                           else ("сбоя сети", "не было связи"))
+        return self._send(session, f"Taskmark, продолжение после {failure} ({turn_id}).\n\n"
+                                   f"Предыдущее сообщение в этой сессии осталось без ответа: {reason}. Выполни его.", choice)
 
     def send_event(self, session: str, payload: dict) -> str:
         """Открытый чат покажет событие сам, закрытый продолжится фоновым ходом."""
@@ -306,13 +318,13 @@ class ClaudeExecutor:
             + json.dumps(payload, ensure_ascii=False)), origin="system"))
 
     def send_message(self, session: str, message: dict, turn_id: str | None = None,
-                     folders: Iterable[Path] = ()) -> str:
+                     folders: Iterable[Path] = (), choice: Choice = (None, None)) -> str:
         if turn_id:
             address, text = self._address(session), added_input(message)
             if not self.agent.add(address, turn_id, Message(message_id(address.session, text), text)):
                 raise NotSent("Сообщение будет передано после текущего хода.")
             return turn_id
-        return self._send(session, message_input(message))
+        return self._send(session, message_input(message), choice)
 
     def identity(self) -> str:
         """Смена установки или команды запуска означает, что возможности пора проверить заново."""
@@ -334,9 +346,9 @@ class ClaudeExecutor:
     def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
         return {}  # Права задаёт каждый запуск, возвращать после ответа нечего.
 
-    def start_consultation(self, session: str, message: dict) -> str:
+    def start_consultation(self, session: str, message: dict, choice: Choice = (None, None)) -> str:
         address, text = self._address(session), consultation_input(message)
-        return self._deliver(address, Message(message_id(address.session, text), text, read_only=True))
+        return self._deliver(address, self._message(message_id(address.session, text), text, choice, read_only=True))
 
     def interrupt(self, session: str, turn_id: str) -> None:
         try:

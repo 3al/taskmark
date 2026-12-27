@@ -216,6 +216,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   const dialogueLabel = 'Диалог с исполнителем'
   const details = (
     <>
+      {run.executor && <p className="break-words text-zinc-300">Исполнитель: {run.executor}</p>}
       {isReady && run.result && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{run.result}</p>
       )}

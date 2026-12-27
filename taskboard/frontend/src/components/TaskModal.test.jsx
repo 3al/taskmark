@@ -990,3 +990,17 @@ test('старая отметка объясняет, кто может её с�
   open()
   expect(await screen.findByText('Требования commits больше нет в маршруте. Старая отметка ничему не мешает, снять её может агент.')).toBeTruthy()
 })
+
+test.each([
+  ['running', 'Claude Code · Sonnet · High (выбрано)'],
+  ['running', 'Claude Code · модель уточняется'],
+  ['ready', 'Claude Code · Sonnet 5.6 · High (выбрано: Opus)'],
+])('карточка называет исполнителя с моделью: %s, %s', async (state, executor) => {
+  vi.stubGlobal('fetch', vi.fn(async (url) => ({
+    ok: true, status: 200, statusText: '', json: async () => ({
+      ...serve(url), dispatch: { state, harness: 'claude', session_id: 'executor-1', run_id: 1, executor },
+    }),
+  })))
+  open()
+  expect(await screen.findByText(`Исполнитель: ${executor}`)).toBeTruthy()
+})

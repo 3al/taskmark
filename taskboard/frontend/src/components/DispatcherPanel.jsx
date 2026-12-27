@@ -8,7 +8,7 @@ import Hint from './Hint'
 import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
-import { HARNESS_NAMES, chatOpening, harnessName } from '../harness'
+import { chatOpening, harnessName } from '../harness'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
@@ -726,8 +726,6 @@ function Participants({ people, displayState, onAnswer }) {
       <ul>
         {people.map(person => {
           const role = person.role === 'lead' ? 'Ведущий' : 'Исполнитель'
-          const effort = person.reasoning_effort
-          const model = [HARNESS_NAMES[person.harness], person.model, effort && effort[0].toUpperCase() + effort.slice(1)].filter(Boolean).join(' · ')
           let state = person.state
           if (person.role === 'executor' && ['question', 'input', 'interrupted', 'stopped', 'ready'].includes(displayState)) {
             state = displayState === 'question' ? 'waiting' : displayState
@@ -736,7 +734,7 @@ function Participants({ people, displayState, onAnswer }) {
             <li key={`${person.role}:${person.session_id}`}>
               <div className="dispatcher-person-role">
                 <RoleIcon role={person.role} />
-                <strong>{role}</strong>{model && <span>{model}</span>}
+                <strong>{role}</strong>{person.label && <span>{person.label}</span>}
               </div>
               {person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
                 : <><StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />{person.detail && <p>{person.detail}</p>}</>}

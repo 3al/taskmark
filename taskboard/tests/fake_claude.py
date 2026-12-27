@@ -69,9 +69,12 @@ class Input:
         return texts
 
 
+MODEL = "claude-test"
+
+
 def say(text, **extra):
     emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", message={
-        "role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": text}]}, **extra)
+        "role": "assistant", "model": MODEL, "content": [{"type": "text", "text": text}]}, **extra)
 
 
 def tool(uid, command, name="Bash"):
@@ -87,8 +90,18 @@ def tool_result(uid):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    global MODEL
     args = sys.argv[1:]
     home = Path(os.environ["FAKE_CLAUDE_HOME"])
+    asked = args[args.index("--model") + 1] if "--model" in args else ""
+    requested = {"sonnet": "claude-sonnet-5-6", "opus": "claude-opus-5-6"}.get(asked, asked or "claude-test")
+    MODEL = (home / "overloaded").read_text("utf-8") if (home / "overloaded").exists() else requested
+    if "--effort" in args and (home / "no_effort_option").exists():
+        sys.exit("error: unknown option '--effort'")
+    if "--effort" in args and args[args.index("--effort") + 1] not in {"low", "medium", "high"}:
+        print("Warning: Unknown --effort value 'turbo' — ignoring it and using the default effort. "
+              "Valid values: low, medium, high.", file=sys.stderr, flush=True)
+        time.sleep(.5)  # Настоящая среда запускается ещё дольше.
     tools = ALL_TOOLS
     if "--tools" in args:
         if (home / "no_tools_option").exists():
@@ -128,11 +141,19 @@ def main():
         return
     lifecycle("queued")
     lifecycle("started")
-    emit(type="system", subtype="init", session_id=session, model="claude-test", cwd=os.getcwd(), tools=tools)
+    emit(type="system", subtype="init", session_id=session, model=requested, cwd=os.getcwd(), tools=tools)
     history.append({"uuid": uid, "text": text, "cwd": os.getcwd(), "args": args, "env": dict(os.environ)})
     save(transcript, history)
     replay()
     sys.stdout.write("посторонняя строка\n")
+    if asked and ("no-such" in asked or (home / "withdrawn").exists() and (home / "withdrawn").read_text() == asked):
+        answer = f"There's an issue with the selected model ({asked})."
+        emit(type="assistant", error="model_not_found", parent_tool_use_id=None, message={
+            "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": answer}]})
+        emit(type="result", subtype="success", is_error=True, session_id=session, result=answer,
+             terminal_reason="api_error", api_error_status=404, permission_denials=[])
+        lifecycle("cancelled")
+        return
     if "КОМАНДА" in text:
         emit(type="assistant", parent_tool_use_id=None, timestamp=now(), message={
             "role": "assistant", "model": "claude-test", "content": [
@@ -200,7 +221,10 @@ def main():
                 (home / "limit").read_text("utf-8") if (home / "limit").exists() else '{"resetsAt": 4102444800}')})
         error, answer = True, "You've hit your limit"
     else:
-        emit(type="assistant", message={"role": "assistant", "model": "claude-test",
+        if (home / "helper").exists():  # Вложенный агент работает на своей модели.
+            emit(type="assistant", parent_tool_use_id="agent-1", message={
+                "role": "assistant", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "нашёл"}]})
+        emit(type="assistant", message={"role": "assistant", "model": MODEL,
                                         "content": [{"type": "text", "text": answer}]})
     emit(type="result", subtype="success", is_error=error, session_id=session, result=answer,
          permission_denials=denied)

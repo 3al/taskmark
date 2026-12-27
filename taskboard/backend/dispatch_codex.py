@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from backend import config
-from backend.agents import (LaunchFailed, NotSent, Rejected, Unavailable, consultation_input, message_origin,
+from backend import config, dispatch_choice
+from backend.agents import (ChoiceRefused, LaunchFailed, NotSent, Rejected, Unavailable, consultation_input, message_origin,
                             own_environment)
 from backend.agents.agent_process import last_error
 from backend.proc import no_window_flags
@@ -143,12 +143,8 @@ def agent_label(model: str | None, effort: str | None) -> str:
     model = (model or "").strip()
     if not model:
         return ""
-    versioned = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-(astra|sol)", model)
-    if versioned:
-        version, name = versioned.groups()
-        model = f"{name.capitalize()} {version}"
     effort = (effort or "").strip()
-    details = f"{model} {effort[:1].upper()}{effort[1:]}" if effort else model
+    details = " ".join(filter(None, (dispatch_choice.model_name(model), dispatch_choice.effort_name(effort))))
     return f"Codex ({details})"
 
 
@@ -311,9 +307,48 @@ class Codex:
         self._started[session] = response
         return session
 
-    def start_turn(self, session: str, prompt: str, *, message_id: str | None = None,
-                   permissions: dict | None = None, folders: Iterable[Path] = ()) -> str:
-        params = {"threadId": session, "input": [{"type": "text", "text": prompt}], **(permissions or {})}
+    def _catalog(self) -> list[dict]:
+        models, cursor = [], None
+        while True:
+            page = self._rpc("model/list", {"includeHidden": True, **({"cursor": cursor} if cursor else {})})
+            models += page.get("data") or []
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return models
+
+    def check_choice(self, session: str, model: str | None, effort: str | None) -> None:
+        """Сверить выбор со списком самой службы до начала хода.
+
+        Негодный выбор служба запоминает в сессии, поэтому пробовать его ходом нельзя.
+        Список есть не у всех версий, а чужие поставщики моделей в него не входят.
+        """
+        try:
+            known = {item["model"]: item for item in self._catalog()}
+            if model and model not in known:
+                provider = (self._rpc("config/read", {}).get("config") or {}).get("model_provider")
+                if known and provider in {None, "openai"}:
+                    names = ", ".join(name for name, item in known.items() if not item.get("hidden"))
+                    raise ChoiceRefused(f"Codex не принял выбор: модель {model} недоступна. Доступны: {names}.")
+        except ChoiceRefused:
+            raise
+        except (Rejected, KeyError):
+            return
+        model = model or self.models.get(session, (None, None))[0]
+        levels = [item.get("reasoningEffort") for item in (known.get(model) or {}).get("supportedReasoningEfforts") or ()]
+        if effort and levels and effort not in levels:
+            raise ChoiceRefused(f"Codex не принял выбор: у модели {model} нет уровня «{effort}». "
+                                f"Доступны: {', '.join(levels)}.")
+
+    def start_turn(self, session: str, prompt: str, *, message_id: str | None = None, permissions: dict | None = None,
+                   folders: Iterable[Path] = (), choice: dict | None = None) -> str:
+        turn = self._start_turn(session, prompt, message_id, permissions, folders, choice or {})
+        if choice:
+            model, effort = self.models.get(session, (None, None))
+            self.models[session] = (choice.get("model", model), choice.get("effort", effort))
+        return turn
+
+    def _start_turn(self, session, prompt, message_id, permissions, folders, choice) -> str:
+        params = {"threadId": session, "input": [{"type": "text", "text": prompt}], **choice, **(permissions or {})}
         if message_id:
             params["clientUserMessageId"] = message_id
         # Права, сохранённые перед консультацией, уже содержат общие папки.
@@ -343,8 +378,8 @@ class Codex:
             raise Rejected("Codex не подтвердил исходные разрешения сессии.")
         return {"sandboxPolicy": with_folders(result, folders) or sandbox, "approvalPolicy": approval}
 
-    def start_consultation(self, session: str, message: dict) -> str:
-        return self._rpc("turn/start", consultation_params(session, message))["turn"]["id"]
+    def start_consultation(self, session: str, message: dict, choice: dict | None = None) -> str:
+        return self._rpc("turn/start", {**consultation_params(session, message), **(choice or {})})["turn"]["id"]
 
     def steer(self, session: str, turn_id: str, prompt: str, message_id: str) -> str:
         result = self._rpc("turn/steer", {"threadId": session, "expectedTurnId": turn_id,

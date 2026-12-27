@@ -6,6 +6,7 @@
 Пока идёт рабочий ход, держатель передаёт в него сообщения из папки input:
 `ID.json` ждёт передачи, `ID.sent` отдано среде, `ID.back` не отдано.
 Ход только для чтения он останавливает, если среда оставила лишние инструменты.
+Незнакомый уровень рассуждений Claude Code молча заменяет своим, такой ход тоже останавливается.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ QUIET = 3
 class Turn:
     def __init__(self, folder: Path, launch: dict, child: subprocess.Popen):
         self.folder, self.child = folder, child
+        self.effort = launch.get("effort")  # Уровень, который среда ещё не приняла.
         self.tools, self.probe = launch.get("tools"), launch.get("probe")
         self.deadline = time.monotonic() + launch["timeout"] if launch.get("timeout") else None
         self.inbox = folder / "input"
@@ -62,6 +64,8 @@ class Turn:
             pass
 
     def step(self) -> None:
+        if self.effort:
+            self._check_effort()
         self.unread += self._events()
         while self.unread:  # Событие, на котором сорвалась запись файла, разберём ещё раз.
             self._event(self.unread[0])
@@ -73,6 +77,15 @@ class Turn:
 
     def stop(self) -> None:
         kill_tree(identity(self.child.pid))
+
+    def _check_effort(self) -> None:
+        """О незнакомом уровне среда предупреждает при запуске, до обращения к модели."""
+        lines = (self.folder / "err.txt").read_text("utf-8", errors="replace").splitlines()
+        found = next((line.strip() for line in lines if "--effort" in line), None)
+        if found:
+            self.effort = None
+            write_json(self.folder / "refused", {"detail": found, "choice": True})
+            self.stop()
 
     def _events(self) -> list[dict]:
         *lines, self.rest = (self.rest + self.stream.read()).split(b"\n")
@@ -88,6 +101,8 @@ class Turn:
 
     def _event(self, item: dict) -> None:
         kind = item.get("type")
+        if kind == "assistant":
+            self.effort = None
         if self.tools is not None:
             self._check_tools(kind, item)
         elif kind == "result" and self.open:

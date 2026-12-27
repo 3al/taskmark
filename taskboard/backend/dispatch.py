@@ -17,9 +17,10 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
-from backend import config, dispatch_activity, dispatch_git, dispatch_limits, dispatch_network, notices, registry
-from backend.agents import (HARNESS_NAMES, Busy, Checking, LaunchFailed, NotSent, Rejected, SessionBusy, Turn,
-                            Unavailable)
+from backend import config, dispatch_activity, dispatch_choice, dispatch_git, dispatch_limits, dispatch_network
+from backend import notices, registry
+from backend.agents import (HARNESS_NAMES, Busy, Checking, Choice, ChoiceRefused, LaunchFailed, NotSent, Rejected,
+                            SessionBusy, Turn, Unavailable)
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
@@ -35,7 +36,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 22
+SCHEMA = 23
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -73,7 +74,8 @@ LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "r
                *dispatch_activity.EVENTS)
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
-                "queue_issue_paused", "queue_issue_resumed", "executor_replaced", "decision")
+                "queue_issue_paused", "queue_issue_resumed", "executor_replaced", "decision",
+                "model_changed", "model_differs")
 REPLY_EVENTS = ("reply", "lead_reply", "telegram_reply")
 # Так tasks/set_status.py начинает в журнале запись, сделанную с --from-user.
 USER_DECISION = "Решение пользователя: "
@@ -464,6 +466,14 @@ class Store:
                     detail TEXT NOT NULL, checked_at REAL NOT NULL
                 )
             """)
+        if version < 23:
+            # Выбранные модель и уровень. NULL — как настроено в среде.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(dispatch_runs)")}
+            for column in ("model", "effort", "choice_before", "choice_refused", "next_choice"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE dispatch_runs ADD COLUMN {column} TEXT")
+            if "requested_model" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_participants)")}:
+                db.execute("ALTER TABLE dispatch_participants ADD COLUMN requested_model TEXT")
         # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
         db.execute(f"""
             CREATE TRIGGER dispatch_expire_messages
@@ -784,7 +794,7 @@ class Store:
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT run.id, run.harness, run.kind, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd,
+                SELECT run.id, run.harness, run.model, run.effort, run.kind, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd,
                     MIN(message.state = 'unknown') AS only_unknown
                 FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
                 WHERE message.captured = 0 AND (message.state IN ('verifying', 'delivered')
@@ -1114,9 +1124,9 @@ class Store:
                 return bool(db.execute(f"""
                     UPDATE dispatch_runs SET state = 'queued', detail = NULL WHERE id = ? AND state = '{SUSPENDED}'
                 """, (run["id"],)).rowcount)
-            state = "idle" if run["question_id"] else "reconcile"
+            state = "idle" if run["question_id"] or run["choice_refused"] else "reconcile"
             changed = db.execute(f"""
-                UPDATE dispatch_runs SET state = ?, detail = NULL, recovery_event = NULL, limit_scope = NULL,
+                UPDATE dispatch_runs SET state = ?, detail = choice_refused, recovery_event = NULL, limit_scope = NULL,
                     next_probe = NULL WHERE id = ? AND state = '{SUSPENDED}'
             """, (state, run["id"]))
             pending = db.execute("""
@@ -1226,7 +1236,7 @@ class Store:
 
     def enqueue(self, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                 constraints: str, work: dict, *, local: bool = False,
-                lead_harness: str = DEFAULT_HARNESS, harness: str = "") -> dict:
+                lead_harness: str = DEFAULT_HARNESS, harness: str = "", choice: Choice = (None, None)) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = self._active_in(db, tasks_dir, task_id)
@@ -1235,7 +1245,7 @@ class Store:
             if self._holding_queue(db, tasks_dir):
                 raise DispatchError("Завершите или используйте текущий проход по очереди проекта.")
             run = self._enqueue(db, tasks_dir, task_id, source, text, context, constraints, work, local=local,
-                                lead_harness=lead_harness, harness=harness)
+                                lead_harness=lead_harness, harness=harness, choice=choice)
             hold = None if local else self._limit_hold(db, run["harness"])
             if hold:
                 run.update(state=SUSPENDED, detail=dispatch_limits.hold_text("Работа начнётся", agent_name(run), hold))
@@ -1252,7 +1262,8 @@ class Store:
     @staticmethod
     def _enqueue(db, tasks_dir: Path, task_id: str, source: str, text: str, context: str,
                  constraints: str, work: dict, *, local: bool = False, queue_id: int | None = None,
-                 lead_harness: str, harness: str = "", previous_run: int | None = None) -> dict:
+                 lead_harness: str, harness: str = "", previous_run: int | None = None,
+                 choice: Choice = (None, None)) -> dict:
         latest = Store._latest(db, tasks_dir, task_id)
         # Замена не запустилась, работа прежнего ещё не принята.
         retried = (not local and not previous_run and latest and latest["state"] == "failed"
@@ -1262,11 +1273,12 @@ class Store:
         # Исполнитель по умолчанию работает в той же среде, что и ведущий.
         item = db.execute("""
             INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
-                                       request, context, constraints, state, session_id, kind, queue_id, previous_run)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       request, context, constraints, state, session_id, kind, queue_id, previous_run,
+                                       model, effort)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (str(tasks_dir), task_id, work["cwd"], harness or lead_harness, lead_harness, source, text, context, constraints,
               "running" if local else "queued", source if local else None,
-              "local" if local else "development", queue_id, previous_run))
+              "local" if local else "development", queue_id, previous_run, *choice))
         Store._event(db, item.lastrowid, "launch", "Поручение выдано.", request_id="launch")
         run = dict(db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (item.lastrowid,)).fetchone())
         if retried:
@@ -1704,11 +1716,12 @@ class Store:
             reusable = previous["kind"] != "local" and previous["cwd"] == work["cwd"]
             db.execute("""
                 INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
-                                           request, session_id, prior_turn_id, kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'discard')
+                                           request, session_id, prior_turn_id, model, effort, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'discard')
             """, (tasks_dir, task_id, work["cwd"], previous["harness"], previous["lead_harness"],
                   previous["source_session_id"], reason,
-                  previous["session_id"] if reusable else None, previous["turn_id"] if reusable else None))
+                  previous["session_id"] if reusable else None, previous["turn_id"] if reusable else None,
+                  previous["model"], previous["effort"]))
             return True
 
     def enqueue_conflict(self, work: dict) -> bool:
@@ -1726,11 +1739,11 @@ class Store:
             reusable = row["kind"] != "local" and row["cwd"] == work["cwd"]
             db.execute("""
                 INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, lead_harness, source_session_id,
-                                           request, context, constraints, session_id, prior_turn_id, kind)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'conflict')
+                                           request, context, constraints, session_id, prior_turn_id, model, effort, kind)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'conflict')
             """, (str(tasks_dir), task_id, work["cwd"], row["harness"], row["lead_harness"], row["source_session_id"],
                   row["request"], row["context"], row["constraints"],
-                  row["session_id"] if reusable else None, row["turn_id"] if reusable else None))
+                  row["session_id"] if reusable else None, row["turn_id"] if reusable else None, row["model"], row["effort"]))
             db.execute("""
                 UPDATE dispatch_workspaces SET phase = 'resolving', detail = NULL
                 WHERE tasks_dir = ? AND task_id = ? AND phase = 'conflict'
@@ -1796,17 +1809,86 @@ class Store:
         return _environment_note(texts)
 
     def observe_participant(self, session: str, state: str, model: str | None = None,
-                            chat_name: str | None = None, reasoning_effort: str | None = None) -> None:
+                            chat_name: str | None = None, reasoning_effort: str | None = None,
+                            requested_model: str | None = None) -> None:
         with self.connection() as db:
             db.execute("""
-                INSERT INTO dispatch_participants (session_id, state, model, chat_name, observed_at, reasoning_effort)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
+                INSERT INTO dispatch_participants (session_id, state, model, chat_name, observed_at, reasoning_effort,
+                                                   requested_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET
                     state = excluded.state, model = COALESCE(excluded.model, model),
                     reasoning_effort = CASE WHEN excluded.model IS NOT NULL AND excluded.model IS NOT model
                         THEN excluded.reasoning_effort ELSE COALESCE(excluded.reasoning_effort, reasoning_effort) END,
                     chat_name = COALESCE(excluded.chat_name, chat_name),
+                    requested_model = COALESCE(excluded.requested_model, requested_model),
                     observed_at = excluded.observed_at
-            """, (session, state, model, chat_name, event_time(), reasoning_effort))
+            """, (session, state, model, chat_name, event_time(), reasoning_effort, requested_model))
+
+    @staticmethod
+    def _seen(db, session: str | None) -> dict | None:
+        row = db.execute("SELECT * FROM dispatch_participants WHERE session_id = ?", (session,)).fetchone()
+        return dict(row) if row else None
+
+    def executor_label(self, run: dict) -> str:
+        with self.connection() as db:
+            return dispatch_choice.label(run, self._seen(db, run["session_id"]))
+
+    @staticmethod
+    def _choose(db, run, model: str | None, effort: str | None) -> None:
+        """Записать новый выбор. Прежний хранится, пока исполнитель не начнёт работать на новом."""
+        chosen = model or run["model"], effort or run["effort"]
+        if chosen == (run["model"], run["effort"]):
+            return
+        before = run["choice_before"] or json.dumps({
+            "model": run["model"], "effort": run["effort"], "turn": run["turn_id"],
+            "label": dispatch_choice.label(run, Store._seen(db, run["session_id"]))}, ensure_ascii=False)
+        db.execute("UPDATE dispatch_runs SET model = ?, effort = ?, choice_before = ? WHERE id = ?",
+                   (*chosen, before, run["id"]))
+
+    @staticmethod
+    def _restore_choice(db, run_id: int) -> None:
+        """Среда не приняла новый выбор, или возврат отозвали: действует прежний."""
+        before = db.execute("SELECT choice_before FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()[0]
+        if before:
+            before = json.loads(before)
+            db.execute("UPDATE dispatch_runs SET model = ?, effort = ?, choice_before = NULL WHERE id = ?",
+                       (before["model"], before["effort"], run_id))
+
+    def restore_choice(self, run_id: int) -> None:
+        with self.connection() as db:
+            self._restore_choice(db, run_id)
+
+    def confirm_choice(self, run: dict, turn_id: str) -> bool:
+        """Исполнитель начал работать на новом выборе."""
+        before = json.loads(run["choice_before"])
+        if turn_id == before["turn"]:
+            return False
+        with self.connection() as db:
+            if not db.execute("UPDATE dispatch_runs SET choice_before = NULL WHERE id = ? AND choice_before = ?",
+                              (run["id"], run["choice_before"])).rowcount:
+                return False
+            after = dispatch_choice.label({**run, "choice_before": None}, self._seen(db, run["session_id"]))
+            if after != before["label"]:
+                self._fact(db, run["id"], "model_changed", f"Модель исполнителя: {before['label']} → {after}", turn_id)
+            return True
+
+    def note_other_model(self, run: dict) -> bool:
+        """Записать, что среда работает не на той модели, которую выбрали."""
+        with self.connection() as db:
+            seen = self._seen(db, run["session_id"]) or {}
+            if not dispatch_choice.differs(run, seen):
+                return False
+            chosen, actual = map(dispatch_choice.model_name, (run["model"], seen["model"]))
+            return self._fact(db, run["id"], "model_differs",
+                              f"Выбрана модель {chosen}, исполнитель работает на {actual}.", f"{chosen}:{actual}")
+
+    def refuse_choice(self, run_id: int, text: str) -> None:
+        """Придержать начатую работу, пока ведущий не назовёт другой выбор."""
+        with self.connection() as db:
+            db.execute(f"""
+                UPDATE dispatch_runs SET state = 'idle', detail = ?, choice_refused = ?, next_probe = NULL, probe_step = 0
+                WHERE id = ? AND NOT ({FINISHED})
+            """, (text, text, run_id))
 
     def participant_model(self, session: str) -> tuple[str | None, str | None]:
         with self.connection() as db:
@@ -2451,7 +2533,7 @@ class Store:
                 self._queue_event(db, run["queue_id"], "queue_paused", detail, run["task_id"])
 
     def queue_lead_action(self, run: dict, kind: str, text: str, request_id: str, stage: str,
-                          pipeline: Pipeline, event_id: int | None = None) -> dict:
+                          pipeline: Pipeline, event_id: int | None = None, choice: Choice = (None, None)) -> dict:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             latest = db.execute("""
@@ -2482,8 +2564,11 @@ class Store:
                 AND (state IN ('queued', 'verifying') OR (kind = 'refresh' AND state = 'started'))
                 ORDER BY rowid DESC LIMIT 1
             """, (run["id"],)).fetchone()
+            if any(choice) and run["state"] not in {"idle", "failed"}:
+                raise DispatchError("Модель и уровень работающего исполнителя не меняются. Сначала остановите его ход, "
+                                    "затем повторите команду.")
             if pending:
-                if pending["kind"] == kind:
+                if pending["kind"] == kind and not any(choice):
                     return dict(pending)
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
             if kind in {"resume", "recover"} and (
@@ -2494,6 +2579,11 @@ class Store:
             if kind == "refresh" and run["state"] in FINISHED_STATES:
                 raise DispatchError("У завершившего работу исполнителя доступна сохранённая сводка.")
             self._active_in(db, Path(run["tasks_dir"]), run["task_id"])
+            if kind in {"resume", "recover"}:
+                self._choose(db, run, *choice)
+                db.execute("UPDATE dispatch_runs SET choice_refused = NULL WHERE id = ?", (run["id"],))
+            elif run["choice_refused"]:
+                raise DispatchError(run["choice_refused"])
             action_id = uuid4().hex
             db.execute("""
                 INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state)
@@ -2503,6 +2593,13 @@ class Store:
                 db.execute("UPDATE dispatch_runs SET state = 'reconcile', detail = NULL WHERE id = ?", (run["id"],))
             return dict(db.execute(f"SELECT {fields} FROM dispatch_lead_actions WHERE id = ?",
                                    (action_id,)).fetchone())
+
+    @staticmethod
+    def _choose_next(db, run, choice: Choice) -> None:
+        """Выбор для нового исполнителя сданной работы. Он пригодится, если её вернут."""
+        named = json.loads(run["next_choice"] or "[null, null]")
+        db.execute("UPDATE dispatch_runs SET next_choice = ? WHERE id = ?",
+                   (json.dumps([choice[0] or named[0], choice[1] or named[1]]), run["id"]))
 
     _RETURN_FIELDS = "id, kind, text, state, detail, turn_id"
 
@@ -2545,7 +2642,7 @@ class Store:
         return action_id
 
     def queue_return(self, run: dict, text: str, request_id: str, stage: str, pipeline: Pipeline,
-                     executor: str | None = None) -> dict:
+                     executor: str | None = None, choice: Choice = (None, None)) -> dict:
         """Принять замечания к сданной работе или дополнить возврат, который ещё ждёт."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2558,6 +2655,10 @@ class Store:
             failed = last and last["state"] == "failed" and latest["state"] == "ready"
             if executor:
                 db.execute("UPDATE dispatch_runs SET next_executor = ? WHERE id = ?", (executor, run["id"]))
+            if any(choice) and (executor or latest["next_executor"]):
+                self._choose_next(db, latest, choice)
+            else:
+                self._choose(db, latest, *choice)
             if last and last["state"] == "queued" and latest["state"] in {RETURNING, "queued", "reconcile"}:
                 if not text:
                     raise DispatchError("Укажите текст замечаний.", 400)
@@ -2583,7 +2684,7 @@ class Store:
 
     def enqueue_returned(self, tasks_dir: Path, task_id: str, source: str, text: str, request_id: str, stage: str,
                          move: Callable[[], None], *, lead_harness: str, harness: str = "",
-                         confirmed: str | None = None) -> dict:
+                         confirmed: str | None = None, choice: Choice = (None, None)) -> dict:
         """Поручение с замечаниями для задачи без исполнителя. confirmed — подтверждения принятой задачи."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2595,7 +2696,7 @@ class Store:
                     AND state IN ('idle', '{SUSPENDED}')
                 """, (str(tasks_dir), task_id))
                 former = db.execute("""
-                    SELECT id, context, constraints FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
+                    SELECT id, context, constraints, harness, model, effort FROM dispatch_runs WHERE tasks_dir = ? AND task_id = ?
                     AND kind IN ('development', 'local') AND session_id IS NOT NULL ORDER BY id DESC LIMIT 1
                 """, (str(tasks_dir), task_id)).fetchone()
                 link = (former and former["id"], None, stage, confirmed)
@@ -2620,8 +2721,8 @@ class Store:
             terms = former if confirmed is not None else latest if unopened else None
             context, constraints = (terms["context"], terms["constraints"]) if terms else ("", "")
             run = self._enqueue(db, tasks_dir, task_id, source, "Доработай задачу по замечаниям.", context,
-                                constraints, work,
-                                lead_harness=lead_harness, harness=harness)
+                                constraints, work, lead_harness=lead_harness, harness=harness,
+                                choice=dispatch_choice.merged(harness or lead_harness, terms, *choice))
             if link:
                 db.execute("""
                     INSERT INTO dispatch_reopened (run_id, accepted_run, accepted_cwd, stage, confirmed)
@@ -2661,6 +2762,7 @@ class Store:
                                     else "Доработка уже началась, отозвать возврат нельзя.")
             if action["state"] == "queued":
                 db.execute("UPDATE dispatch_lead_actions SET state = 'withdrawn' WHERE id = ?", (action["id"],))
+                self._restore_choice(db, run["id"])
                 db.execute("UPDATE dispatch_runs SET state = ?, detail = NULL, next_probe = NULL WHERE id = ?",
                            (action["prior_state"], run["id"]))
                 self._fact(db, run["id"], "return_withdrawn", "Возврат отозван до начала доработки.", action["id"])
@@ -2718,7 +2820,8 @@ class Store:
                 db.execute("UPDATE dispatch_runs SET state = 'ready', detail = NULL WHERE id = ?", (run["id"],))
                 new = self._enqueue(db, Path(run["tasks_dir"]), run["task_id"], run["source_session_id"], request,
                                     run["context"], run["constraints"], run, lead_harness=run["lead_harness"],
-                                    harness=executor, previous_run=run["id"])
+                                    harness=executor, previous_run=run["id"], choice=dispatch_choice.merged(
+                                        executor, run, *json.loads(run["next_choice"] or "[null, null]")))
                 self._replaced_event(db, run, new, action["id"])
                 # По записи видно, что поручение начато возвратом, а замечания остаются в его событиях.
                 self._fact(db, new["id"], "returned", action["text"], action["id"])
@@ -3003,7 +3106,7 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
         "request", "context", "constraints", "replies", "lead_action", "recovery", "next_executor",
     )}, "messages": [lead_message(message) for message in run["messages"] if message["source"] == "lead"],
-        "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
+        "executor": store.executor_label(run), "events": events, "summary": next((event for event in reversed(events) if event["kind"] == "summary"), None),
         "result": next((event for event in reversed(events) if event["kind"] == "ready"), None),
         "read_only": store.read_only(run["harness"])}}
 
@@ -3147,7 +3250,7 @@ def _restore_acceptance(tasks_dir: Path, task_id: str, stage: str, confirmed: st
 
 def _return_unassigned(tasks_dir: Path, task_id: str, source: str, text: str, request_id: str, *,
                        run: dict | None, harness: str, executor_harness: str, no_other_chat: bool,
-                       from_release: bool) -> dict:
+                       from_release: bool, choice: Choice) -> dict:
     """Вернуть исполнителю задачу, у которой его нет: её делали без поручения или уже приняли."""
     if not enabled(tasks_dir):
         raise DispatchError("Автономный режим выключен. Доработайте задачу в этом чате скиллом fix-task.")
@@ -3188,14 +3291,14 @@ def _return_unassigned(tasks_dir: Path, task_id: str, source: str, text: str, re
             tasks_dir, task_id, source, text, request_id, stage,
             lambda: stage == start or _move_card(tasks_dir, task_id, start),
             lead_harness=harness, harness=executor_harness,
-            confirmed=str(task["meta"].get(CONFIRMED_FIELD) or "") if accepted else None)
+            confirmed=str(task["meta"].get(CONFIRMED_FIELD) or "") if accepted else None, choice=choice)
     except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
         raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
 
 
 def return_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str, request_id: str, *,
                    harness: str = DEFAULT_HARNESS, executor_harness: str = "", new_executor: bool = False,
-                   no_other_chat: bool = False, from_release: bool = False) -> dict:
+                   no_other_chat: bool = False, from_release: bool = False, choice: Choice = (None, None)) -> dict:
     """Вернуть задачу на доработку, дополнить возврат или отозвать его до начала."""
     text, request_id = text.strip(), request_id.strip()
     if not source:
@@ -3233,7 +3336,7 @@ def return_command(tasks_dir: Path, task_id: str, source: str, operation: str, t
                 raise DispatchError(f"Ход исполнителя {task_id} ещё не закончен. Повторите возврат, когда он завершится.")
             action = _return_unassigned(tasks_dir, task_id, source, text, request_id, run=run, harness=harness,
                                         executor_harness=executor_harness, no_other_chat=no_other_chat,
-                                        from_release=from_release)
+                                        from_release=from_release, choice=choice)
         else:
             check_return_lead(run, task_id, source)
             task = parse_task(tasks_dir, task_id)
@@ -3243,7 +3346,7 @@ def return_command(tasks_dir: Path, task_id: str, source: str, operation: str, t
                 raise DispatchError("Исходная рабочая папка исполнителя недоступна.")
             action = store.queue_return(
                 run, text, request_id, stage, pipeline,
-                (executor_harness or run["harness"]) if new_executor else None)
+                (executor_harness or run["harness"]) if new_executor else None, choice)
     try:
         process.ensure()
     except OSError:
@@ -3270,7 +3373,7 @@ def wake() -> None:
 
 
 def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
-                 text: str, request_id: str, event_id: int | None) -> dict:
+                 text: str, request_id: str, event_id: int | None, choice: Choice = (None, None)) -> dict:
     if not source:
         raise DispatchError("Откройте ведущий чат в папке проекта.", 403)
     if operation == "inbox":
@@ -3315,7 +3418,7 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         else:
             action = store.queue_lead_action(
                 run, operation, text.strip(), f"recovery:{event_id}" if operation == "recover" else request_id.strip(),
-                stage, pipeline, event_id,
+                stage, pipeline, event_id, choice,
             )
     try:
         process.ensure()
@@ -3460,6 +3563,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                     run["result"] = deliveries[-2]["text"]
         active = run["state"] not in FINISHED_STATES
         run["integration"] = store.integrations(tasks_dir.resolve()).get(task_id)
+        if record["kind"] != "local":
+            run["executor"] = store.executor_label(record)
         if active:
             run["recovery"] = record["recovery"]
             if (record["recovery"] or {}).get("reason") == "limit" and not run["waits"]:
@@ -3674,11 +3779,14 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
 
 def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool = False,
            harness: str = DEFAULT_HARNESS, executor_harness: str = "",
-           context: str = "", constraints: str = "", allowed_task_id: str = "") -> dict:
+           context: str = "", constraints: str = "", allowed_task_id: str = "", choice: Choice = (None, None)) -> dict:
     if allowed_task_id and task_id != allowed_task_id:
         raise DispatchError(f"Поручение выходит за границы работы. Согласована задача {allowed_task_id}.")
     if executor_harness and local:
         raise DispatchError("Среду исполнителя выбирают для отдельной сессии. Уберите --local или --executor.", 400)
+    if any(choice) and local:
+        raise DispatchError("Модель и уровень выбирают для отдельной сессии. В своём чате их меняет человек. "
+                            "Уберите --local или --model и --effort.", 400)
     if executor_harness and executor_harness not in ADAPTERS:
         raise DispatchError(f"Исполнитель {HARNESS_NAMES[executor_harness]} пока недоступен.", 403)
     if (not enabled(tasks_dir) and not store.is_assigned(tasks_dir, task_id)
@@ -3687,6 +3795,9 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
     run = store.active_in(tasks_dir, task_id)
     if run and executor_harness and run["harness"] != executor_harness:
         raise DispatchError(f"Задача уже поручена исполнителю {agent_name(run)}. Среда действующего поручения не меняется.")
+    if run and dispatch_choice.merged(run["harness"], run, *choice) != (run["model"], run["effort"]):
+        raise DispatchError("Задача уже поручена, и модель действующего поручения этой командой не меняется. Назовите "
+                            "её при возврате или при продолжении остановленной работы.")
     work = store.workspace(tasks_dir, task_id)
     if run is None:
         if store.path.is_file():
@@ -3714,7 +3825,7 @@ def submit(tasks_dir: Path, task_id: str, source: str, text: str, *, local: bool
                     tasks_dir, Path(work["cwd"]), harness, work=work,
                     transfer=work["phase"] in UPDATABLE_WORKSPACES and store.workspace_used(work))
             run = store.enqueue(tasks_dir, task_id, source, text, context, constraints, work, local=local,
-                                lead_harness=harness, harness=executor_harness)
+                                lead_harness=harness, harness=executor_harness, choice=choice)
         except (OSError, ValueError, dispatch_git.WorkspaceError) as exc:
             raise DispatchError(f"Не удалось выделить рабочую папку. {exc}") from exc
         if updated:
@@ -4088,6 +4199,18 @@ def _decision_note(task_id: str) -> str:
             "Этой записи достаточно, второй раз о согласии не пиши")
 
 
+CHOICE_RETURN = "Чтобы продолжить, попросите ведущего вернуть задачу с другой моделью или уровнем."
+
+
+def _choice(run: dict) -> Choice:
+    return run["model"], run["effort"]
+
+
+def _not_started(reason: str, returned: bool | str) -> str:
+    step = "продолжить работу" if returned else "выдать поручение снова"
+    return f"{reason} Работа не начата. Попросите ведущего {step} с другой моделью или уровнем."
+
+
 def _shared_folders(run: dict) -> tuple[Path, ...]:
     return dispatch_git.shared_folders(Path(run["cwd"]), Path(run["tasks_dir"]))
 
@@ -4432,7 +4555,7 @@ class Worker:
     def _observe_participant(self, agent: CodexAgent, session: str, snapshot: CodexSnapshot) -> None:
         state = snapshot.state if snapshot.state != "unavailable" else "unknown"
         model, effort = agent.model(session, snapshot)
-        self.store.observe_participant(session, state, model, snapshot.name or None, effort)
+        self.store.observe_participant(session, state, model, snapshot.name or None, effort, snapshot.requested)
 
     def _discard_cancelled(self, work: dict) -> None:
         key = (work["tasks_dir"], work["task_id"])
@@ -4541,6 +4664,10 @@ class Worker:
                     self._agent(run).load(session)
             else:
                 session = self._agent(run).start_session(cwd)
+            self._agent(run).check_choice(session, _choice(run))
+        except ChoiceRefused as exc:
+            self._fail(run, _not_started(str(exc), returned))
+            return
         except OSError as exc:
             if not from_queue and not returned and not run["previous_run"]:
                 raise
@@ -4571,7 +4698,7 @@ class Worker:
         try:
             turn_id = self._agent(run).send(session, _prompt(run) + self.store.handover(run)
                                               + self.store.environment_note(run_id, run["turn_id"]),
-                                              folders=_shared_folders(run))
+                                              folders=_shared_folders(run), choice=_choice(run))
         except Rejected:
             self._fail(run, f"{agent_name(run)} отклонил запуск хода.")
         except Unavailable:
@@ -4645,7 +4772,7 @@ class Worker:
                 self._fail(run, problem, environment=True)
                 return
             try:
-                turn_id = self._agent(run).retry(run["session_id"], turn.id)
+                turn_id = self._agent(run).retry(run["session_id"], turn.id, choice=_choice(run))
             except (SessionBusy, Unavailable):
                 return  # Сверим на следующем опросе.
             except Rejected as exc:
@@ -4709,7 +4836,9 @@ class Worker:
         self.store.probe_limit(run)
         try:
             turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
-                                            folders=_shared_folders(run))
+                                            folders=_shared_folders(run), choice=_choice(run))
+        except ChoiceRefused as exc:
+            self._refuse_choice(run, str(exc), action)
         except SessionBusy:
             self.store.update_lead_action(action, "queued")  # Отправим, когда чат закончит свой ход.
         except Unavailable:
@@ -4766,6 +4895,8 @@ class Worker:
             return
         self._observe_participant(self._agent(run), run["session_id"], snapshot)
         message = self._observe_messages(run, snapshot)
+        if self._settle_choice(run, snapshot):
+            return
         if run["state"] == "idle" and run["recovery_kind"] == "recovery_limit" and not snapshot.active:
             # Ответ или команда ведущего продолжат работу, когда проект освободится.
             action = self.store.active_lead_action(run_id)
@@ -4778,6 +4909,8 @@ class Worker:
             return  # Снимок до отправки не должен затереть новый ход или причину отказа.
         if self._deliver_lead_action(run, snapshot):
             return
+        if run["choice_before"]:
+            self._settle_choice(run, snapshot)  # Быстрый возврат мог закончиться раньше, чем его подтвердили.
         if message and self._deliver_message(run, snapshot, message):
             return
         if not snapshot.turns:
@@ -5046,6 +5179,51 @@ class Worker:
         if run["turn_id"] != turn_id and self.store.update(run["id"], turn_id=turn_id):
             run["turn_id"] = turn_id
 
+    def _refuse_choice(self, run: dict, reason: str, action: dict | None = None, *, turn: Turn | None = None) -> None:
+        """Среда не приняла модель или уровень: работа стоит, всё сделанное и сказанное остаётся на месте."""
+        self.store.restore_choice(run["id"])
+        if action and action["kind"] == "return" and action["state"] != "started":
+            self.store.update_lead_action(action, "failed", detail=(
+                f"{reason} Доработка не начата, замечания сохранены. Попросите ведущего вернуть задачу "
+                "с другой моделью или уровнем."))
+        else:
+            text = (f"{reason} Ход не начат, правки и ответы сохранены. Попросите ведущего продолжить работу "
+                    "с другой моделью или уровнем.")
+            if action:
+                self.store.update_lead_action(action, "failed", turn and turn.id, text)
+            else:
+                self.store.record_blocked(run["id"], text, f"choice:{turn.id if turn else uuid4().hex}")
+            self.store.refuse_choice(run["id"], text)
+        if self.on_change is not None:
+            self.on_change()
+
+    def _settle_choice(self, run: dict, snapshot: CodexSnapshot) -> bool:
+        """Сверить, на чём работает исполнитель. True: работа ждёт другого выбора."""
+        turn = snapshot.latest
+        current = turn.id is not None and turn.id == run["turn_id"]
+        if run["choice_refused"]:
+            if not snapshot.active and (current or not turn.id):
+                return True
+            self.store.update(run["id"], choice_refused=None)  # Человек продолжил работу в самой сессии.
+            return False
+        action = self.store.active_lead_action(run["id"])
+        if action and (action["state"] == "queued" or (action["kind"], action["state"]) == ("return", "verifying")):
+            return False  # Ход с новым выбором ещё не отправлен или не подтверждён.
+        if not current:
+            return False
+        if turn.choice:
+            if run["kind"] != "development" or not (action or any(item.begun for item in snapshot.turns)):
+                self._fail(run, _not_started(turn.choice, self.store.started_by_return(run["id"])))
+            else:
+                self._refuse_choice(run, turn.choice, action, turn=turn)
+            return True
+        if turn.begun:
+            changed = bool(run["choice_before"]) and self.store.confirm_choice(run, turn.id)
+            changed |= bool(run["model"]) and self.store.note_other_model(run)
+            if changed and self.on_change is not None:
+                self.on_change()
+        return False
+
     def _deliver_lead_action(self, run: dict, snapshot: CodexSnapshot) -> bool:
         action = self.store.active_lead_action(run["id"])
         if not action:
@@ -5054,7 +5232,16 @@ class Worker:
         kind = action["kind"]
         state = action["state"]
         if state == "verifying":
-            turn = snapshot.input_turn(self._lead_prompt(run, action))
+            turn = (next((item for item in snapshot.turns if item.id == action["turn_id"]), None)
+                    or snapshot.input_turn(self._lead_prompt(run, action)))
+            if turn and kind == "return" and any(_choice(run)):
+                # Возврат снимает сдачу. До первого ответа модель ещё может оказаться недоступной.
+                if turn.choice:
+                    self._refuse_choice(run, turn.choice, action)
+                    return True
+                if turn.state == "running" and not turn.begun:
+                    self._confirm_turn(run, turn.id)
+                    return False
             if turn:
                 self.store.update_lead_action(action, "started", turn.id)
                 self._confirm_turn(run, turn.id)
@@ -5115,13 +5302,17 @@ class Worker:
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            if kind == "resume" and latest.network:
+            if kind == "resume" and (latest.network or latest.choice):
                 # Прежнее сообщение исполнитель не выполнял: повторяем его, а не просьбу продолжить.
-                turn_id = self._agent(run).retry(run["session_id"], latest.id)
-                self.store.network_retried(run, turn_id)
+                turn_id = self._agent(run).retry(run["session_id"], latest.id, choice=_choice(run))
+                if latest.network:
+                    self.store.network_retried(run, turn_id)
             else:
                 turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
-                                                permissions=permissions, folders=_shared_folders(run))
+                                                permissions=permissions, folders=_shared_folders(run),
+                                                choice=_choice(run))
+        except ChoiceRefused as exc:
+            self._refuse_choice(run, str(exc), action)
         except SessionBusy:
             self.store.update_lead_action(action, "queued")
         except Rejected as exc:
@@ -5134,7 +5325,8 @@ class Worker:
             else:
                 self._update_state(run, "reconcile", detail=f"Сверяем продолжение с исходной сессией {agent_name(run)}.")
         else:
-            self.store.update_lead_action(action, "started", turn_id)
+            unproven = kind == "return" and any(_choice(run))
+            self.store.update_lead_action(action, "verifying" if unproven else "started", turn_id)
             self._update_state(run, "running", turn_id=turn_id, detail=None)
             self.store.observe_participant(run["session_id"], "working")
         return True
@@ -5180,7 +5372,11 @@ class Worker:
                     continue
                 turn_id = self._agent(run).send(
                     run["session_id"], message + self.store.environment_note(run["id"], run["turn_id"]),
-                    folders=_shared_folders(run))
+                    folders=_shared_folders(run), choice=_choice(run))
+            except ChoiceRefused as exc:
+                self.store.set_reply_state(reply, "queued")
+                self._refuse_choice(run, str(exc))
+                return True
             except SessionBusy:
                 self.store.set_reply_state(reply, "queued")
                 return True
@@ -5259,6 +5455,8 @@ class Worker:
             cause = agent.limit(turn, time())[2]
         elif turn.network:
             cause = f"Нет связи с {agent_name(run)}."
+        elif turn.choice:
+            cause = f"{turn.choice} {CHOICE_RETURN}"
         else:
             cause = turn.cause or ("Ход прерван." if turn.state == "interrupted" else "Ход завершился ошибкой.")
         self.store.end_consultation(message, "delivered", f"Исполнитель не ответил. {cause}")
@@ -5340,7 +5538,9 @@ class Worker:
                 self.store.update_message(message, "queued")
                 return
         try:
-            turn_id = self._agent(run).start_consultation(session_id, message)
+            turn_id = self._agent(run).start_consultation(session_id, message, choice=_choice(run))
+        except ChoiceRefused as exc:
+            self.store.update_message(message, "failed", detail=f"Исполнитель не ответил. {exc} {CHOICE_RETURN}")
         except NotSent:
             self.store.update_message(message, "queued")
             return
@@ -5392,7 +5592,11 @@ class Worker:
             message = {**message, "text": message["text"] + self.store.environment_note(run["id"], turn.id)}
         try:
             turn_id = self._agent(run).send_message(session_id, message, turn.id if active else None,
-                                                    folders=_shared_folders(run))
+                                                    folders=_shared_folders(run), choice=_choice(run))
+        except ChoiceRefused as exc:
+            self.store.update_message(message, "queued")
+            self._refuse_choice(run, str(exc))
+            return True
         except (Rejected, NotSent):
             self.store.update_message(message, "queued")
             return False  # Состояние хода перечитывается при следующей итерации.

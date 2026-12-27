@@ -9,7 +9,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from backend import config, dispatch, env_fitness, registry
+from backend import config, dispatch, dispatch_choice, env_fitness, registry
 from backend.board_parser import parse_board
 from backend.chat_open import run_commands
 from backend.stall import annotate_stall, stall_of
@@ -155,7 +155,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             queue["accepted"] = {run["id"] for run in queue["taken"] if db.execute(
                 "SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'accepted'", (run["id"],)).fetchone()}
         observations = {row["session_id"]: dict(row) for row in db.execute("""
-            SELECT session_id, state, model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
+            SELECT session_id, state, model, requested_model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
     return runs, workspaces, queues, finished, observations
 
@@ -256,8 +256,9 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished:
 def _participant(role: str, harness: str, session: str | None, observations: dict, cutoff: str) -> dict:
     observation = observations.get(session, {})
     fresh = observation.get("observed_at", "") >= cutoff
-    return {"role": role, "harness": harness, "session_id": session, "model": observation.get("model"),
-            "reasoning_effort": observation.get("reasoning_effort"),
+    model, effort = observation.get("model"), observation.get("reasoning_effort")
+    return {"role": role, "harness": harness, "session_id": session, "model": model, "reasoning_effort": effort,
+            "label": dispatch_choice.known_label(harness, model, effort),
             "chat_name": observation.get("chat_name"),
             "state": observation["state"] if fresh else "unknown"}
 
@@ -631,6 +632,8 @@ def overview() -> dict:
             titles[run["task_id"]] = task["meta"].get("title") or run["task_id"]
             lead = _participant("lead", run["lead_harness"], run["source_session_id"], observations, cutoff)
             executor = _participant("executor", run["harness"], run["session_id"], observations, cutoff)
+            if run["kind"] != "local":
+                executor["label"] = dispatch_choice.label(run, observations.get(run["session_id"]))
             participants = [lead, executor]
             state = _state(run)
             for person in participants:
