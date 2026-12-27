@@ -3614,6 +3614,23 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         for dialogue in (self.state()["dialogue"], panel["dialogue"]):
             self.assertEqual([(entry["kind"], entry.get("source")) for entry in dialogue], expected)
 
+    def test_lead_and_telegram_replies_keep_their_place_and_time_on_both_surfaces(self):
+        session = self.launch()
+        for number, source in enumerate(("lead", "telegram"), 1):
+            target = self.open_reply_target(session, f"Вопрос {number}", f"q{number}")
+            self.send_message(self.state(), request_id=f"message-{number}", text=f"Уточнение {number}")
+            dispatch.send_reply(self.tasks, "TASK-042", target["run_id"], session, target["question_id"],
+                                target["question_version"], source, f"reply-{number}", f"Ответ {number}", "sender")
+        card = self.state()
+        panel = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertEqual([entry["text"] for entry in card["dialogue"]],
+                         ["Вопрос 1", "Уточнение 1", "Ответ 1", "Вопрос 2", "Уточнение 2", "Ответ 2"])
+        self.assertTrue(all(entry.get("occurred_at") for entry in card["dialogue"]))
+        self.assertEqual(card["dialogue"], panel["dialogue"])
+        # Команда ведущего по-прежнему не повторяет ответы в событиях.
+        kinds = {event["kind"] for event in self.request_run("status")["dispatch"]["events"]}
+        self.assertFalse(kinds & {"lead_reply", "telegram_reply"})
+
     def test_dialogue_reports_the_known_time_of_every_entry(self):
         session = self.launch()
         self.send_message(self.state())
