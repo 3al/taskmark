@@ -1020,10 +1020,18 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                       <input type="checkbox" checked={config.autonomy_enabled}
                         onChange={(e) => set('autonomy_enabled', e.target.checked)}
                         className="mt-0.5 accent-sky-500" />
-                      <span>
-                        Автономный режим
+                      <span className="min-w-0 [overflow-wrap:anywhere]">
+                        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          Автономный режим
+                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-xs text-sky-300">
+                            Ранний доступ
+                          </span>
+                        </span>
                         <span className="block text-[11px] text-zinc-400">
                           Чат поручает задачи отдельным агентам: одну или всю очередь. Доступен в Codex и Claude Code.
+                        </span>
+                        <span className="mt-1 block text-xs text-zinc-300">
+                          Сейчас режим бесплатный. Позже он может стать платным, доска останется бесплатной.
                         </span>
                       </span>
                     </label>
