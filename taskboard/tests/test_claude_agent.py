@@ -146,6 +146,7 @@ class ClaudeAgentTest(unittest.TestCase):
     def test_lost_stream_is_checked_with_the_same_id(self):
         message, _ = self.send("Первое")
         self.stage(message, "done")
+        self.finish()  # Держатель ещё мог дочитывать поток.
         for file in self.root.rglob("out.jsonl"):
             file.write_text(json.dumps({"type": "command_lifecycle", "command_uuid": message.id,
                                         "state": "started"}) + "\n")
@@ -360,20 +361,57 @@ class ClaudeAgentTest(unittest.TestCase):
         self.wait(lambda: "Команда запуска недоступна" in agent.read(session).latest.cause)
         self.assertEqual(agent.read(session).latest.state, "failed")
 
-    def test_executor_message_waits_for_the_turn_and_gets_an_answer(self):
+    def test_executor_message_waits_for_the_turn_in_open_chat_and_gets_an_answer(self):
         agent, session = self.executor()
-        first = agent.send(session, "РАБОТАЙ")
+        self.hook("event", "SessionStart", source="startup")
+        self.hook("event", "UserPromptSubmit", prompt="Вопрос из окна", prompt_id="p1")
+        first = self.turn(agent, session, "running").id
         message = {"id": "m1", "text": "Как дела?", "consultation": 0}
         with self.assertRaises(NotSent):
             agent.send_message(session, message, first)
-        (self.home / "release").touch()
+        self.hook("event", "Stop", prompt_id="p1")
         self.turn(agent, session, "completed")
         mid = agent.send_message(session, message)
         turn = self.turn(agent, session, "completed")
         snapshot = agent.read(session)
         self.assertEqual(snapshot.message_turn(message, None), mid)
         self.assertIsNone(snapshot.message_turn(message, first))
-        self.assertEqual(snapshot.message_output(turn, message, [message]), [("message_answer", mid, "ответ 2")])
+        self.assertEqual(snapshot.message_output(turn, message, [message]), [("message_answer", mid, "ответ 1")])
+
+    def test_added_message_is_not_sent_twice(self):
+        work, _ = self.send("РАБОТАЙ")
+        self.stage(work, "running")
+        extra = Message(str(uuid4()), "Дополнение")
+        self.wait(lambda: self.claude.add(self.address, work.id, extra))
+        self.assertTrue(self.adapter().add(self.address, work.id, extra))
+        (self.home / "step").touch()
+        self.wait(lambda: self.claude.added(self.address, work.id)[extra.id].state == "accepted")
+        self.assertTrue(self.claude.add(self.address, work.id, extra))
+        (self.home / "release").touch()
+        self.stage(work, "done")
+        self.assertEqual(self.transcript()[0]["added"], ["Дополнение"])
+
+    def test_read_only_turn_without_the_option_changes_nothing(self):
+        self.stage(self.send("Работа")[0], "done")
+        self.wait(lambda: self.claude.snapshot(self.address).state == "idle")
+        (self.home / "no_tools_option").touch()
+        question, _ = self.send("Вопрос", read_only=True)
+        state = self.stage(question, "failed")
+        self.assertEqual(state.reason, "read_only")
+        self.assertIn("--tools", state.detail)
+        self.assertEqual(len(self.transcript()), 1)
+
+    def test_unavailable_probe_is_not_repeated_at_once(self):
+        def outcome():
+            result = self.claude.probe_read_only()[0]
+            return result if result != "checking" else None
+        (self.home / "offline").write_text("Нет сети", "utf-8")
+        self.assertEqual(self.wait(outcome), "unavailable")
+        (self.home / "offline").unlink()
+        self.assertEqual(self.claude.probe_read_only()[0], "unavailable")
+        self.claude._probe_after = 0
+        self.assertEqual(self.wait(outcome), "confirmed")
+        self.assertEqual((self.home / "probes").read_text("utf-8"), "/cost\n")
 
     def test_work_finished_in_open_chat_replaces_the_interrupted_turn(self):
         agent, session = self.executor()

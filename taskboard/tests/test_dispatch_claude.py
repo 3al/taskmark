@@ -128,8 +128,7 @@ class ClaudeDispatchTest(unittest.TestCase):
                                 ("delivered", "Доска запущена")):
             self.request_run(operation, text, session)
         self.task("TASK-042", "testing")
-        run = self.until(lambda run: run["state"] == "ready")
-        self.assertFalse(run["can_message"], "консультации в Claude Code нет")
+        self.until(lambda run: run["state"] == "ready")
         self.request_run("return", "Исправь отступ", request_id="r1")
         self.until(lambda run: len(self.transcript()) == 3)
         history = self.transcript()
@@ -248,17 +247,6 @@ class ClaudeDispatchTest(unittest.TestCase):
         with patch.object(ClaudeExecutor, "send", side_effect=claude_busy):
             self.worker.tick()
         self.until(lambda run: len(self.transcript()) == 2)
-
-    def test_message_waits_for_the_current_turn(self):
-        self.launch("РАБОТАЙ")
-        run = self.until(lambda run: run["state"] == "running")
-        self.send_message(run)
-        for _ in range(3):
-            self.worker.tick()
-        self.assertEqual(len(self.transcript()), 1)
-        self.release()
-        self.until(lambda run: any(item["text"] == "ответ 2" for item in run["dialogue"]))
-        self.assertEqual(len(self.transcript()), 2)
 
     def test_executor_harness_defaults_to_lead_and_does_not_change(self):
         self.enable()

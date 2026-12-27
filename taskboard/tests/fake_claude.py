@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Thread
 import time
 
 
@@ -29,10 +30,79 @@ def save(path, history):
     sys.exit("Не удалось сохранить историю")
 
 
+ALL_TOOLS = ["Bash", "Edit", "Glob", "Grep", "Read", "Write"]
+
+
+class Input:
+    """Сообщения, которые пришли после первого и ждут окончания команды."""
+
+    def __init__(self):
+        self.waiting, self.closed = [], False
+        Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in sys.stdin.buffer:
+            item = json.loads(line)
+            if item["type"] == "user":
+                emit(type="command_lifecycle", command_uuid=item["uuid"], state="queued")
+                self.waiting.append(item)
+                continue
+            uid = item["request"]["message_uuid"]
+            found = [one for one in self.waiting if one["uuid"] == uid]
+            for one in found:
+                self.waiting.remove(one)
+                emit(type="command_lifecycle", command_uuid=uid, state="cancelled")
+            emit(type="control_response", response={"subtype": "success", "request_id": item["request_id"],
+                                                    "response": {"cancelled": bool(found), "message_uuid": uid}})
+        self.closed = True
+
+    def take(self, history):
+        """Конец команды: сообщения попадают в текущий ход."""
+        texts = []
+        while self.waiting:
+            item = self.waiting.pop(0)
+            text = item["message"]["content"]
+            emit(type="user", message=item["message"], uuid=item["uuid"], isReplay=True)
+            emit(type="command_lifecycle", command_uuid=item["uuid"], state="started")
+            history[-1].setdefault("added", []).append(text)
+            texts.append(text)
+        return texts
+
+
+def say(text, **extra):
+    emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", message={
+        "role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": text}]}, **extra)
+
+
+def tool(uid, command, name="Bash"):
+    emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", timestamp=now(), message={
+        "role": "assistant", "model": "claude-test",
+        "content": [{"type": "tool_use", "id": uid, "name": name, "input": {"command": command}}]})
+
+
+def tool_result(uid):
+    emit(type="user", parent_tool_use_id=None, timestamp=now(), message={
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": uid, "content": "готово"}]})
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     args = sys.argv[1:]
     home = Path(os.environ["FAKE_CLAUDE_HOME"])
+    tools = ALL_TOOLS
+    if "--tools" in args:
+        if (home / "no_tools_option").exists():
+            sys.exit("error: unknown option '--tools'")
+        tools = args[args.index("--tools") + 1].split(",") + (["Bash"] if (home / "extra_tools").exists() else [])
+    if "--no-session-persistence" in args:  # Проба режима чтения: команда /cost модель не вызывает.
+        if (home / "offline").exists():
+            sys.exit((home / "offline").read_text("utf-8"))
+        text = json.loads(sys.stdin.buffer.readline())["message"]["content"]
+        with (home / "probes").open("a", encoding="utf-8") as log:
+            log.write(text + "\n")
+        emit(type="system", subtype="init", tools=tools)
+        emit(type="result", subtype="success", is_error=False, result="Лимит", total_cost_usd=0)
+        return
     resume = "--resume" in args
     session = args[args.index("--resume" if resume else "--session-id") + 1]
     message = json.loads(sys.stdin.buffer.readline())
@@ -58,7 +128,7 @@ def main():
         return
     lifecycle("queued")
     lifecycle("started")
-    emit(type="system", subtype="init", session_id=session, model="claude-test", cwd=os.getcwd())
+    emit(type="system", subtype="init", session_id=session, model="claude-test", cwd=os.getcwd(), tools=tools)
     history.append({"uuid": uid, "text": text, "cwd": os.getcwd(), "args": args, "env": dict(os.environ)})
     save(transcript, history)
     replay()
@@ -83,9 +153,32 @@ def main():
             time.sleep(.2)
         emit(type="user", parent_tool_use_id=None, timestamp=now(), message={
             "role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool-1", "content": "готово"}]})
-    if "РАБОТАЙ" in text:
+    later = Input()
+    if "РАБОТАЙ" in text or (home / "hold").exists():
+        number = 0
+        tool("work-0", "sleep 5")
         while not (home / "release").exists():
-            time.sleep(.05)
+            if later.waiting and (home / "step").exists():  # Команда закончилась, началась следующая.
+                (home / "step").unlink()
+                tool_result(f"work-{number}")
+                for item in later.take(history):
+                    say(f"отклик на {item.splitlines()[-1]}")
+                save(transcript, history)
+                number += 1
+                tool(f"work-{number}", "sleep 5")
+            if (home / "handover").exists():  # Исполнитель сдаёт задачу.
+                tool_result(f"work-{number}")
+                tool("handover", "py tasks/set_status.py TASK-042 testing --via handoff-task")
+                while not (home / "handed").exists() and not (home / "release").exists():
+                    time.sleep(.02)
+                (home / "handover").unlink(missing_ok=True)
+                tool_result("handover")
+                later.take(history)
+                save(transcript, history)
+                number += 1
+                tool(f"work-{number}", "sleep 5")
+            time.sleep(.02)
+        tool_result(f"work-{number}")
     if "ОБРЫВ" in text:
         os._exit(1)
     denied, error, answer = [], False, f"ответ {len(history)}"
@@ -112,6 +205,14 @@ def main():
     emit(type="result", subtype="success", is_error=error, session_id=session, result=answer,
          permission_denials=denied)
     lifecycle("completed")
+    # Как и настоящая среда: сообщение, не успевшее в ход, начинает следующий в том же процессе.
+    while not later.closed or later.waiting:
+        if later.waiting:
+            later.take(history)
+            save(transcript, history)
+            say("ответ на опоздавшее")
+            emit(type="result", subtype="success", is_error=False, session_id=session, result="ответ на опоздавшее")
+        time.sleep(.01)
 
 
 main()

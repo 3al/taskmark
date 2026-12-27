@@ -17,7 +17,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from backend import config
-from backend.agents import LaunchFailed, NotSent, Rejected, Unavailable, message_origin, own_environment
+from backend.agents import (LaunchFailed, NotSent, Rejected, Unavailable, consultation_input, message_origin,
+                            own_environment)
 from backend.agents.agent_process import last_error
 from backend.proc import no_window_flags
 
@@ -53,12 +54,7 @@ _SUFFIXES = ("", RULES_SUFFIX, RULES)
 
 def message_input(message: dict) -> str:
     if message.get("consultation"):
-        return (
-            f"Консультация по проверке Taskmark (попытка {message['id']}).\n"
-            "Объясни результат работы или подскажи проверяющему шаги проверки. "
-            "Ход предназначен только для чтения. Сохрани текущий этап и готовность результата.\n\n"
-            f"{message['text']}"
-        )
+        return consultation_input(message)
     return (
         f"{message_origin(message)}"
         f"При первой естественной возможности отправь краткую реплику в канале commentary "
