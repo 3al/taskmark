@@ -64,6 +64,7 @@ LEAD_EVENTS = ("question", "ready", "blocked", "failed", "paused", "summary", "r
 PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "completed",
                 "return_queued", "return_added", "return_withdrawn", "executor_note", "lead_note", "script_note", "lead_reply", "telegram_reply", "checked",
                 "queue_issue_paused", "queue_issue_resumed", "executor_replaced", "decision")
+REPLY_EVENTS = ("reply", "lead_reply", "telegram_reply")
 # Так tasks/set_status.py начинает в журнале запись, сделанную с --from-user.
 USER_DECISION = "Решение пользователя: "
 ENVIRONMENT_UPDATED = "environment_updated"
@@ -489,6 +490,11 @@ class Store:
                     WHERE run_id = ? AND kind NOT IN {PANEL_EVENTS} ORDER BY id
                 """, (run["id"],))
                 run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
+                # Время и место ответа в диалоге. В events ответы ведущего и Telegram не входят.
+                run["reply_events"] = [dict(event) for event in db.execute(f"""
+                    SELECT id, kind, request_id, occurred_at FROM dispatch_events
+                    WHERE run_id = ? AND kind IN {REPLY_EVENTS} ORDER BY id
+                """, (run["id"],))]
                 run["replies"] = [dict(reply) for reply in db.execute("""
                     SELECT * FROM dispatch_replies WHERE run_id = ? ORDER BY question_version
                 """, (run["id"],))]
@@ -3272,9 +3278,10 @@ def _dialogue_entry(kind: str, entry: dict) -> dict:
             **{key: entry[key] for key in ("state", "detail", "source", "occurred_at") if entry.get(key)}}
 
 
-def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=()) -> list[dict]:
-    reply_events = {event.get("request_id"): event for event in events
-                    if event["kind"] in {"reply", "lead_reply", "telegram_reply"}}
+def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(),
+                  reply_events: list[dict] | None = None) -> list[dict]:
+    reply_events = {event.get("request_id"): event for event in (events if reply_events is None else reply_events)
+                    if event["kind"] in REPLY_EVENTS}
     by_event = {message["event_id"]: message for message in messages}
     dialogue = []
     for event in events:
@@ -3358,7 +3365,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
             browsing = active or run["state"] == "ready"
             events = record["events"] if browsing else [e for e in record["events"] if e["kind"] in DIALOGUE_EVENTS]
             source = run if browsing else {**run, "question": None}
-            run["dialogue"] = dialogue_view(source, events, record["replies"] if browsing else [], record["messages"])
+            run["dialogue"] = dialogue_view(source, events, record["replies"] if browsing else [],
+                                            record["messages"], record["reply_events"])
         if record["previous_dialogue"]:
             run["previous_dialogue"] = [_dialogue_entry(entry["kind"], entry) for entry in record["previous_dialogue"]]
         return run
