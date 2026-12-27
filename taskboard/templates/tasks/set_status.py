@@ -70,6 +70,7 @@ Python из Microsoft Store), `python3` (macOS/Linux).
 import argparse
 import json
 import os
+import shlex
 import re
 import sys
 from datetime import date, datetime, timedelta
@@ -3147,7 +3148,45 @@ WORK_HINT_TEXT = ("{tasks} в рабочем статусе. Коммит, push 
                   "handoff-task")
 
 
-def work_hint(tasks_dir: Path) -> dict:
+def commit_task_ids(command: str) -> set[str]:
+    """Только явный текст сообщений. Файлы и подстановки не исполняем."""
+    # Многострочные литералы могут сами содержать кавычки и разделители команд.
+    def literal(match):
+        return shlex.quote(match["body"])
+
+    command = re.sub(
+        r"""(?s)"?\$\(cat\s+<<-?\s*['"]?(\w+)['"]?\s*\n(?P<body>.*?)\n\s*\1\s*\)"?""",
+        literal, command)
+    command = re.sub(r"""(?s)@(['"])\r?\n(?P<body>.*?)\r?\n\1@""", literal, command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    ids = set()
+    committing = git = message = False
+    try:
+        for word in lexer:
+            if re.fullmatch(r"[;&|\n]+", word):
+                committing = git = message = False
+            elif not committing:
+                committing = git and word == "commit"
+                git = word == "git"
+            elif message:
+                ids.update(re.findall(r"\bTASK-\d+\b", word.upper()))
+                message = False
+            elif word == "--":
+                committing = False
+            elif word == "--message" or re.fullmatch(r"-[asqv]*m", word):
+                message = True
+            elif match := re.fullmatch(r"(?:--message=|-[asqv]*m)(.+)", word, re.S):
+                ids.update(re.findall(r"\bTASK-\d+\b", match[1].upper()))
+    except ValueError:
+        # Незакрытая кавычка в неизвестном синтаксисе оболочки.
+        pass
+    return ids
+
+
+def work_hint(tasks_dir: Path, command: str = "") -> dict:
     """Задачи в рабочем статусе и готовая подсказка для хука среды.
 
     Пусто — говорить не о чем: работа не идёт, и коммит к ней не относится.
@@ -3162,13 +3201,15 @@ def work_hint(tasks_dir: Path) -> dict:
     if not work:
         return {"in_work": [], "hint": ""}
 
+    named = commit_task_ids(command)
     found = []
     for path in sorted(tasks_dir.glob("TASK-*.md")):
         meta = _read_meta(path)
         if str(meta.get("status", "") or "").strip().lower() == work:
-            task_id = str(meta.get("id", "") or path.name.split("-")[0]).strip()
-            if task_id:
-                found.append(task_id.upper())
+            task_id = str(meta.get("id") or "-".join(path.stem.split("-")[:2])).strip().upper()
+            if (task_id and (not named or task_id in named)
+                    and not effective_stall(tasks_dir, meta, pipeline)["stalled"]):
+                found.append(task_id)
     if not found:
         return {"in_work": [], "hint": ""}
     return {"in_work": found,
@@ -4393,7 +4434,9 @@ def main() -> None:
         return
 
     if args.work_hint:
-        print(json.dumps(work_hint(tasks_dir), ensure_ascii=False, indent=2))
+        # Старые хуки не передают stdin, старый скрипт игнорирует новый ввод.
+        command = sys.stdin.read() if os.environ.get("TASKMARK_HINT_STDIN") == "1" else ""
+        print(json.dumps(work_hint(tasks_dir, command), ensure_ascii=False, indent=2))
         return
 
     if args.handoff_read:

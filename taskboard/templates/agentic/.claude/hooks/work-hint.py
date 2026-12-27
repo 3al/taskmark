@@ -40,17 +40,17 @@ def project_root(event: dict) -> Path:
     return Path(event.get("cwd") or ".").resolve()
 
 
-def ask_script(root: Path) -> dict:
+def ask_script(root: Path, command: str) -> dict:
     """Спросить срез у скрипта задач. Молчим обо всём, что пошло не так."""
     script = root / "tasks" / "set_status.py"
     if not script.is_file():
         return {}
     # Тот же уговор в обратную сторону: просим скрипт печатать UTF-8, иначе на
     # Windows он ответит в кодировке консоли, а мы прочитаем не то
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", TASKMARK_HINT_STDIN="1")
     try:
         done = subprocess.run([sys.executable, str(script), "--work-hint"],
-                              capture_output=True, text=True, encoding="utf-8",
+                              input=command, capture_output=True, text=True, encoding="utf-8",
                               timeout=20, env=env)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return {}
@@ -72,7 +72,7 @@ def main() -> None:
     if not OUTBOUND.search(command):
         return
 
-    hint = ask_script(project_root(event)).get("hint", "")
+    hint = ask_script(project_root(event), command).get("hint", "")
     if not hint:
         return
 
