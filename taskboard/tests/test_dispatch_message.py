@@ -162,11 +162,34 @@ class LeadMessageTest(unittest.TestCase):
         self.launch()
         self.send_message(self.state(), text="Прежнее")
         with dispatch.store.connection() as db:
-            db.execute("DROP TRIGGER dispatch_undelivered_message")
+            test_dispatch.DispatchTest.become_old(db, 19)
             db.execute("ALTER TABLE dispatch_messages DROP COLUMN source")
-            db.execute("PRAGMA user_version = 19")
         self.assertEqual([row["source"] for row in self.state()["dialogue"]], ["board"])
         self.assertEqual(self.message()["state"], "queued")
+
+    def test_schema_upgrade_keeps_the_undelivered_event(self):
+        """Обновление, которое пересоздаёт таблицы, не ломается о триггер и не теряет его."""
+        session = self.launch()
+        self.codex.steer_error = True
+        self.message()
+        with dispatch.store.connection() as db:
+            # Версия 3: события пересоздаются, хотя триггер в базе уже есть.
+            test_dispatch.DispatchTest.remove_history_migration(db)
+            for column in ("queue_id", "recovery_event", "manual_stop_turn"):
+                if column == "queue_id":
+                    db.execute("DROP INDEX dispatch_runs_queue")
+                db.execute(f"ALTER TABLE dispatch_runs DROP COLUMN {column}")
+            db.execute("PRAGMA user_version = 3")
+        self.assertEqual(self.state()["dialogue"][0]["state"], "queued")
+        with dispatch.store.connection() as db:
+            # Пересозданная таблица сообщений забрала бы триггер с собой.
+            db.execute("DROP TRIGGER dispatch_undelivered_message")
+        with patch.object(dispatch, "SCHEMA", dispatch.SCHEMA + 1):
+            self.assertEqual(self.state()["dialogue"][0]["state"], "queued")
+        self.task("TASK-042", status="done")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(len(self.undelivered()), 1)
 
     def test_text_from_file_and_standard_input(self):
         session = self.launch()
