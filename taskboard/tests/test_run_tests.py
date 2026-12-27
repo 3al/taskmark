@@ -23,8 +23,8 @@ SCRIPT = TESTS.parents[1] / "tools/run_tests.py"
 _folder = tempfile.TemporaryDirectory(prefix="taskmark-run-tests-", ignore_cleanup_errors=True)
 
 
-def _run(top: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(SCRIPT), "--top", str(top), "--jobs", "2", *args],
+def _run(top: Path, *args: str, script: Path = SCRIPT) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(script), "--top", str(top), "--jobs", "2", *args],
                           capture_output=True, encoding="utf-8", timeout=100,
                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
@@ -251,6 +251,84 @@ def _project() -> Path:
                         done = subprocess.run([sys.executable, copy, "answer"], capture_output=True)
                     self.assertEqual(done.returncode, 0)
             """,
+        # Два исполнителя без общего предка: диспетчер зовёт их методы по имени
+        "backend/agents.py": """
+            class First:
+                def label(self):
+                    return "первый"
+
+                def send(self):
+                    return "отправлено"
+
+            class Second:
+                def label(self):
+                    return "второй"
+            """,
+        "backend/calls.py": """
+            def deliver(agent):
+                agent.label()
+                if hasattr(agent, "send"):
+                    return agent.send()
+                return "нет связи"
+
+            def drop(queue):
+                queue.close()
+            """,
+        "tests/test_agents.py": """
+            import unittest
+            from backend import agents, calls
+
+            class Queue:
+                def close(self): pass
+
+            class Agents(unittest.TestCase):
+                def test_first(self): self.assertEqual(calls.deliver(agents.First()), "отправлено")
+                def test_second(self): self.assertEqual(calls.deliver(agents.Second()), "нет связи")
+                def test_label(self): self.assertEqual(agents.Second().label(), "второй")
+                def test_drop(self): self.assertIsNone(calls.drop(Queue()))
+            """,
+        # Текст поставки: одни тесты читают его содержание, другие только разворачивают
+        "templates/rules.md": "# Правила\n\nПеред сдачей прочитай карточку ещё раз и сверь каждый пункт с результатом.\n",
+        "templates/short.md": "Коротко.\n",
+        "templates/hook.py": "print('хук')\n",
+        "backend/deploy.py": """
+            from pathlib import Path
+
+            TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
+
+            def render(name="rules.md"):
+                return (TEMPLATES / name).read_text("utf-8").replace("# Правила", "# Правила проекта")
+
+            def deploy(folder, name="rules.md"):
+                (Path(folder) / "RULES.md").write_text(render(name), "utf-8")
+                return True
+            """,
+        "tests/test_texts.py": """
+            import re, tempfile, unittest
+            from pathlib import Path
+            from backend import deploy
+
+            class Texts(unittest.TestCase):
+                def setUp(self):
+                    folder = tempfile.TemporaryDirectory()
+                    self.addCleanup(folder.cleanup)
+                    self.root = Path(folder.name)
+                    deploy.deploy(self.root)
+
+                def test_copy(self): self.assertNotIn("старое", (self.root / "RULES.md").read_text("utf-8"))
+                def test_opened(self):
+                    with open(self.root / "RULES.md", encoding="utf-8") as file:
+                        self.assertTrue(file.readline())
+                def test_returned(self): self.assertEqual(re.findall("старое", deploy.render()), [])
+            """ + "".join(f"""
+                def test_deploy_{number}(self): self.assertTrue((self.root / "RULES.md").is_file())""" for number in range(9)) + """
+
+            class Short(unittest.TestCase):""" + "".join(f"""
+                def test_short_{number}(self): self.assertTrue(deploy.deploy(tempfile.mkdtemp(), "short.md"))""" for number in range(7)) + """
+
+            class Hook(unittest.TestCase):""" + "".join(f"""
+                def test_hook_{number}(self): self.assertTrue(deploy.deploy(tempfile.mkdtemp(), "hook.py"))""" for number in range(7)) + """
+            """,
         # Новая база проходит все версии, поэтому строки у старой базы те же, что у остальных
         "tests/test_base.py": "import time, unittest\nfrom backend import app\n\nclass Base(unittest.TestCase):\n" + "".join(
             f"    def test_fresh_{number}(self): self.assertEqual(len(app.upgrade(0)), 2)\n" for number in range(12)) + (
@@ -304,7 +382,7 @@ class SelectionTest(unittest.TestCase):
         output = self.run_tests("--extra", "0")
         self.assertIn("   5  проходят через изменённые строки", output)
         self.assertIn("   1  связь с кодом неизвестна", output)
-        self.assertIn("Не запускаются: 21.", output)
+        self.assertIn("Не запускаются: 51.", output)
         self.assertIn("Весь набор пройдёт в фоне после сдачи", output)
         self.assertIn("тестов 6,", output)
         self.assertIn("   8  проходят через изменённые строки", self.run_tests(), "на дешёвые тесты время есть")
@@ -331,6 +409,59 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn("проходят через изменённые строки\n", output)
         self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/backend/app.py: 12–13", output)
         self.assertIn("тестов 4,", output)
+
+    def test_new_method_of_a_new_class_does_not_touch_calls_with_the_same_name(self) -> None:
+        self.edit("backend/app.py", "def other():", "class Channel:\n    def close(self):\n        pass\n\ndef other():")
+        output = self.run_tests("--extra", "0")
+        self.assertNotIn("проходят через изменённые строки\n", output)
+        self.assertIn("тестов 1,", output, "только тест с неизвестной связью")
+
+    def test_new_method_is_checked_where_it_is_called_by_name(self) -> None:
+        # Общего предка нет: Second теперь тоже умеет send, и диспетчер зовёт его
+        self.edit("backend/agents.py", '        return "второй"', '        return "второй"\n\n    def send(self):\n        return 1 / 0')
+        output = self.run_tests("--extra", "0", code=1)
+        self.assertRegex(output, "УПАЛ .*test_second")
+        self.assertIn("упало 1,", output)
+
+        # Имя ходовое, но с этим классом такие вызовы не встречаются
+        _git(self.root, "checkout", ".")
+        self.edit("backend/agents.py", '        return "второй"', '        return "второй"\n\n    def close(self):\n        pass')
+        output = self.run_tests("--extra", "0", "--timings", str(self.root / "times.json"))
+        self.assertFalse([name for name in json.loads((self.root / "times.json").read_text("utf-8")) if "test_drop" in name])
+
+    def test_shipped_text_is_checked_by_tests_of_its_content_and_several_that_deploy_it(self) -> None:
+        self.edit("templates/rules.md", "ещё раз", "снова")
+        output = self.run_tests("--timings", str(self.root / "times.json"))
+        names = [name.rpartition(".")[2] for name in json.loads((self.root / "times.json").read_text("utf-8"))]
+        self.assertLessEqual({"test_copy", "test_opened", "test_returned"}, set(names))
+        self.assertEqual(sum(name.startswith("test_deploy_") for name in names), 5)
+        self.assertIn("taskboard/templates/rules.md: содержание проверяют 3, ещё 4 только разворачивают файл и не "
+                      "запускаются, хватит 5 таких тестов", output)
+
+        # Поломка содержания видна, даже если проверяют, что фразы нет
+        self.edit("templates/rules.md", "снова", "старое")
+        output = self.run_tests(code=1)
+        self.assertIn("упало 2,", output)
+        self.assertRegex(output, "УПАЛ .*test_copy")
+        self.assertRegex(output, "УПАЛ .*test_returned")
+
+    def test_text_too_short_to_recognize_is_checked_by_everyone_who_read_it(self) -> None:
+        self.edit("templates/short.md", "Коротко", "Кратко")
+        self.assertIn("   7  читают изменённые файлы", self.run_tests())
+
+    def test_script_installed_by_the_project_is_checked_by_several_tests(self) -> None:
+        # Инструменты лежат в самом проекте, как в настоящем репозитории: их кадры в стеке за код проекта не считаются
+        _git(self.root, "switch", "dev")
+        shutil.copytree(SCRIPT.parent, self.root / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        _git(self.root, "add", ".")
+        _git(self.root, "commit", "-m", "Инструменты")
+        script = self.root / "tools/run_tests.py"
+        self.assertEqual(_run(self.top, "--all", script=script).returncode, 0)
+        _git(self.root, "switch", "-c", "next")
+        self.edit("templates/hook.py", "хук", "другой")
+        output = _run(self.top, "--extra", "0", script=script).stdout
+        self.assertIn("   5  проходят через изменённые строки", output)
+        self.assertNotIn("читают изменённые файлы", output)
 
     BREAK_OLD = ('steps.append("второй")', 'steps.append("второй" if steps else 0)')
 
@@ -405,11 +536,11 @@ class SelectionTest(unittest.TestCase):
             + "".join(f"    def test_{number}(self): pass\n" for number in range(100)), encoding="utf-8")
         _git(self.root, "add", ".")
         _git(self.root, "commit", "-m", "Сотня тестов")
-        self.assertIn("тестов 127,", self.run_tests("--all"))
+        self.assertIn("тестов 157,", self.run_tests("--all"))
         _git(self.root, "switch", "-c", "next")
         self.edit("backend/app.py", "    return value", "    return value + 0")
         output = self.run_tests("--extra", "0")
-        self.assertIn("Не запускаются: 121.", output)
+        self.assertIn("Не запускаются: 151.", output)
         self.assertIn("тестов 6,", output)
 
     def deliver(self, message: str) -> None:
@@ -479,7 +610,7 @@ class SelectionTest(unittest.TestCase):
         self.edit("backend/app.py", "    return value", "    return value + 0")
         output = self.run_tests()
         self.assertIn("Полный набор: карты связей ещё нет", output)
-        self.assertIn("тестов 27,", output)
+        self.assertIn("тестов 57,", output)
 
 
 if __name__ == "__main__":

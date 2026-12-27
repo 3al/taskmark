@@ -49,6 +49,7 @@ from threading import Event, Lock, Thread
 
 import run_select
 import run_trace
+from run_texts import TextTracer
 from run_shared import Presence, shared_folder, tests_running
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +79,7 @@ class Links:
         run_trace.install(folder, root, paths)
         self.folder, self.number = folder, 0
         self.next()
-        self.tracer = run_trace.Tracer(root, 3)
+        self.tracer = TextTracer(root, 3)
 
     def next(self) -> None:
         self.number += 1
@@ -571,6 +572,9 @@ def announce(selection: run_select.Selection, total: int) -> None:
         print(f"Не запускаются: {rest}. Они не проходят через изменённые строки, или эти строки уже проверяют "
               f"другие тесты, не меньше {selection.several} на строку.\n"
               "Весь набор пройдёт в фоне после сдачи. Запустить его сейчас: py tools/run_tests.py --all")
+    for name, (content, skipped) in selection.texts.items():
+        print(f"{name}: содержание проверяют {content}, ещё {skipped} только разворачивают файл и не запускаются, "
+              f"хватит {selection.several} таких тестов.")
     if selection.loose:
         print(f"Ни один тест не связан с файлами: {', '.join(selection.loose[:10])}"
               + (f" и ещё {len(selection.loose) - 10}" if len(selection.loose) > 10 else ""))
