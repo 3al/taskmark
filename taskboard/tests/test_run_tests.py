@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import gzip
+import json
 import os
 from pathlib import Path
 import shutil
@@ -198,6 +200,24 @@ def _project() -> Path:
 
             def alone():
                 return 2
+
+            def upgrade(version):
+                steps = []
+                if version < 1:
+                    steps.append("первый")
+                if version < 2:
+                    steps.append("второй")
+
+                # Итог
+                return steps
+
+            NAMES = [
+                "один",
+                "два",
+            ]
+
+            def count_names():
+                return len(NAMES)
             """,
         "templates/tool.py": """
             import sys
@@ -231,6 +251,12 @@ def _project() -> Path:
                         done = subprocess.run([sys.executable, copy, "answer"], capture_output=True)
                     self.assertEqual(done.returncode, 0)
             """,
+        # Новая база проходит все версии, поэтому строки у старой базы те же, что у остальных
+        "tests/test_base.py": "import time, unittest\nfrom backend import app\n\nclass Base(unittest.TestCase):\n" + "".join(
+            f"    def test_fresh_{number}(self): self.assertEqual(len(app.upgrade(0)), 2)\n" for number in range(12)) + (
+            "    def test_old(self):\n        app.upgrade(0)\n        time.sleep(0.3)\n\n        # Прежняя версия\n"
+            "        self.assertEqual(app.upgrade(1), ['второй'])\n"
+            "    def test_names(self): self.assertEqual(app.count_names(), 2)\n"),
         "tests/test_strange.py": """
             import subprocess, sys, unittest
 
@@ -278,7 +304,7 @@ class SelectionTest(unittest.TestCase):
         output = self.run_tests("--extra", "0")
         self.assertIn("   5  проходят через изменённые строки", output)
         self.assertIn("   1  связь с кодом неизвестна", output)
-        self.assertIn("Не запускаются: 7.", output)
+        self.assertIn("Не запускаются: 21.", output)
         self.assertIn("Весь набор пройдёт в фоне после сдачи", output)
         self.assertIn("тестов 6,", output)
         self.assertIn("   8  проходят через изменённые строки", self.run_tests(), "на дешёвые тесты время есть")
@@ -306,6 +332,57 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/backend/app.py: 12–13", output)
         self.assertIn("тестов 4,", output)
 
+    BREAK_OLD = ('steps.append("второй")', 'steps.append("второй" if steps else 0)')
+
+    @unittest.skipUnless(hasattr(getattr(sys, "monitoring", None) and sys.monitoring.events, "BRANCH_LEFT"),
+                         "этот Python не сообщает направление ветвлений")
+    def test_rare_path_through_common_code_is_checked(self) -> None:
+        self.edit("backend/app.py", *self.BREAK_OLD)
+        output = self.run_tests("--extra", "0", code=1)
+        self.assertIn("   1  проходят изменённую функцию не так, как почти все", output)
+        self.assertRegex(output, "УПАЛ .*test_old")
+        self.assertIn("упало 1,", output)
+
+        # Удалённая строка ведёт туда же
+        _git(self.root, "checkout", ".")
+        self.edit("backend/app.py", '    if version < 2:\n        steps.append("второй")\n', "")
+        self.assertRegex(self.run_tests("--extra", "0", code=1), "УПАЛ .*test_old")
+
+    def test_map_without_paths_still_selects_by_lines(self) -> None:
+        path = self.root / ".git/taskmark-tests/map.json.gz"
+        stored = json.loads(gzip.decompress(path.read_bytes()))
+        for test in stored["tests"].values():
+            test.pop("left", None), test.pop("right", None)
+        path.write_bytes(gzip.compress(json.dumps(stored).encode()))
+        self.edit("backend/app.py", *self.BREAK_OLD)
+        output = self.run_tests("--extra", "0")
+        self.assertIn("   5  проходят через изменённые строки", output)
+        self.assertNotIn("не так, как почти все", output)
+
+    def test_line_added_to_or_removed_from_a_list_is_checked_where_the_list_is_used(self) -> None:
+        self.edit("backend/app.py", '    "два",\n', '    "два",\n    "три",\n')
+        self.assertRegex(self.run_tests(code=1), "УПАЛ .*test_names")
+        _git(self.root, "checkout", ".")
+        self.edit("backend/app.py", '    "два",\n', "")
+        self.assertRegex(self.run_tests(code=1), "УПАЛ .*test_names")
+
+    def test_code_added_between_blank_line_and_comment_is_checked(self) -> None:
+        self.edit("backend/app.py", "    # Итог", "    steps.clear()\n    # Итог")
+        self.assertIn("test_fresh", self.run_tests(code=1))
+        _git(self.root, "checkout", ".")
+        self.edit("tests/test_base.py", "        # Прежняя", "        self.fail('изменён')\n        # Прежняя")
+        output = self.run_tests(code=1)
+        self.assertIn("   1  новые или изменённые", output)
+        self.assertRegex(output, "УПАЛ .*test_old")
+
+    def test_file_with_only_added_lines_is_not_called_unrelated(self) -> None:
+        self.edit("tests/test_rest.py", "    def test_notes", "    def test_added(self): self.fail('новый')\n    def test_notes")
+        self.edit("backend/app.py", "def alone():", "def added():\n    return 4\n\ndef alone():")
+        output = self.run_tests(code=1)
+        self.assertRegex(output, "УПАЛ .*test_added")
+        self.assertNotIn("Ни один тест не связан", output)
+        self.assertIn("не выполнил ни один запущенный тест:\n  taskboard/backend/app.py: 12", output)
+
     def test_files_and_programs_lead_to_their_tests(self) -> None:
         self.edit("notes.md", "первая", "другая")
         self.edit("templates/tool.py", '"да"', "1 / 0")
@@ -328,11 +405,11 @@ class SelectionTest(unittest.TestCase):
             + "".join(f"    def test_{number}(self): pass\n" for number in range(100)), encoding="utf-8")
         _git(self.root, "add", ".")
         _git(self.root, "commit", "-m", "Сотня тестов")
-        self.assertIn("тестов 113,", self.run_tests("--all"))
+        self.assertIn("тестов 127,", self.run_tests("--all"))
         _git(self.root, "switch", "-c", "next")
         self.edit("backend/app.py", "    return value", "    return value + 0")
         output = self.run_tests("--extra", "0")
-        self.assertIn("Не запускаются: 107.", output)
+        self.assertIn("Не запускаются: 121.", output)
         self.assertIn("тестов 6,", output)
 
     def deliver(self, message: str) -> None:
@@ -402,7 +479,7 @@ class SelectionTest(unittest.TestCase):
         self.edit("backend/app.py", "    return value", "    return value + 0")
         output = self.run_tests()
         self.assertIn("Полный набор: карты связей ещё нет", output)
-        self.assertIn("тестов 13,", output)
+        self.assertIn("тестов 27,", output)
 
 
 if __name__ == "__main__":
