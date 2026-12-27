@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -209,22 +210,25 @@ class CodexAgent:
         self.client.models[session] = (model, effort)
         return model, effort
 
-    def send(self, session: str, text: str, *, permissions: dict | None = None) -> str:
-        options = {"permissions": permissions} if permissions else {}
-        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX, **options)
+    def send(self, session: str, text: str, *, permissions: dict | None = None,
+             folders: Iterable[Path] = ()) -> str:
+        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX,
+                          permissions=permissions, folders=folders)
 
-    def send_message(self, session: str, message: dict, turn_id: str | None = None) -> str:
+    def send_message(self, session: str, message: dict, turn_id: str | None = None,
+                     folders: Iterable[Path] = ()) -> str:
         """Свободное сообщение: новым ходом либо в указанный идущий ход."""
         text = dispatch_codex.message_input(message)
         if turn_id:
             return self._call("steer", session, turn_id, text, message["id"])
-        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX, message_id=message["id"])
+        return self._call("start_turn", session, text + dispatch_codex.RULES_SUFFIX,
+                          message_id=message["id"], folders=folders)
 
     def send_event(self, session: str, payload: dict) -> str:
         return self._call("send_event", session, json.dumps(payload, ensure_ascii=False))
 
-    def consultation_permissions(self, session: str) -> dict:
-        return self._call("consultation_permissions", session)
+    def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
+        return self._call("consultation_permissions", session, folders)
 
     def start_consultation(self, session: str, message: dict) -> str:
         try:

@@ -6,6 +6,7 @@ ID сообщения вычисляется из сессии и текста. 
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -246,7 +247,8 @@ class ClaudeExecutor:
             raise Unavailable(sent.detail)
         raise Rejected(sent.detail)
 
-    def send(self, session: str, text: str, *, permissions: dict | None = None) -> str:
+    def send(self, session: str, text: str, *, permissions: dict | None = None,
+             folders: Iterable[Path] = ()) -> str:
         return self._send(session, text)
 
     def retry(self, session: str, turn_id: str) -> str:
@@ -268,12 +270,13 @@ class ClaudeExecutor:
             "Событие Taskmark для ведущего чата. Это уведомление, а не слова пользователя.\n"
             + json.dumps(payload, ensure_ascii=False)), origin="system"))
 
-    def send_message(self, session: str, message: dict, turn_id: str | None = None) -> str:
+    def send_message(self, session: str, message: dict, turn_id: str | None = None,
+                     folders: Iterable[Path] = ()) -> str:
         if turn_id:
             raise NotSent("Сообщение будет передано после текущего хода.")
         return self._send(session, message_input(message))
 
-    def consultation_permissions(self, session: str) -> dict:
+    def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
         raise Rejected("Консультация по сданной работе в Claude Code пока недоступна.")
 
     def start_consultation(self, session: str, message: dict) -> str:
