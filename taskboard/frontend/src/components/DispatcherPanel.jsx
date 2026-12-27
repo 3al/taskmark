@@ -379,7 +379,7 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
     <section className="dispatcher-project">
       <h4>{name}</h4>
       {project.update_waiting && (
-        <p className="dispatcher-mode">Обновление окружения ждёт<Hint label="Об обновлении окружения">
+        <p className="dispatcher-mode dispatcher-update">Обновление окружения ждёт<Hint label="Об обновлении окружения">
           Работе не мешает: задачи идут на прежних файлах. Применить обновление можно в баннере на доске проекта.
           {Object.entries(project.update_waiting).map(([group, names]) => (
             <span key={group} className="dispatcher-update-files">{group}: {names.join(', ')}</span>
