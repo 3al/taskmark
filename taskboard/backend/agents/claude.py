@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,8 +28,21 @@ SHELLS = {"Bash", "PowerShell"}
 PROGRAM_PROBE = 10
 # Ниже этой доли одного ядра программа только ждёт.
 PROGRAM_LOAD = .02
+# Набор, которым нельзя изменить файлы: ни правкой, ни командой, ни через MCP или вложенного агента.
+READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
+READ_ONLY_OPTIONS = ("--tools", ",".join(READ_ONLY_TOOLS), "--strict-mcp-config")
+PROBE_TIMEOUT = 60
+PROBE_PAUSE = 60  # Недоступную среду чаще не запускаем.
 PROGRAM_SPENT = .05  # Меньшее неотличимо от погрешности счётчика Windows.
 _holders: list[subprocess.Popen] = []
+
+
+@dataclass(frozen=True)
+class Added:
+    """Сообщение, переданное в идущий ход: waiting · accepted · returned."""
+    state: str
+    reply: str = ""
+    reply_id: str = ""
 
 
 def _reap() -> None:
@@ -65,13 +79,62 @@ def _resets_at(info: dict, folder: Path) -> float | None:
     return max(known) if all(known) else None
 
 
+def _started(item: dict) -> str | None:
+    """ID сообщения, которое среда начала выполнять."""
+    if item.get("type") == "user" and item.get("isReplay"):
+        return item.get("uuid")
+    if item.get("type") == "command_lifecycle" and item.get("state") == "started":
+        return item.get("command_uuid")
+    return None
+
+
+def _added(folder: Path, events: list[dict]) -> dict[str, Added]:
+    """Сообщения, переданные в ход после его начала."""
+    names = {path.name for path in (folder / "input").glob("*.*")}
+    found = {name.removesuffix(".back"): Added("returned") for name in names if name.endswith(".back")}
+    sent = {}
+    for name in names:
+        if name.endswith(".sent"):
+            sent[read_json(folder / "input" / name).get("uuid")] = name.removesuffix(".sent")
+    found.update({mid: Added("waiting") for mid in sent.values()})
+    last = None  # Ответ отличается от отклика тем, что после отклика работа продолжается.
+    awaiting: list[str] = []
+    for item in events:
+        kind, uid = item.get("type"), _started(item)
+        if uid in sent and found[sent[uid]].state == "waiting":
+            found[sent[uid]] = Added("accepted")
+            awaiting.append(sent[uid])
+        elif kind == "command_lifecycle" and item.get("state") == "cancelled" and item.get("command_uuid") in sent:
+            found[sent[item["command_uuid"]]] = Added("returned")
+        elif kind == "assistant" and not item.get("parent_tool_use_id") and not item.get("error"):
+            if last:
+                found.update({mid: Added("accepted", *last[1]) for mid in last[0]})
+                last = None
+            content = (item.get("message") or {}).get("content")
+            text = "\n\n".join(part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text"
+                               and part.get("text")).strip() if isinstance(content, list) else ""
+            if text and awaiting:
+                last, awaiting = (awaiting, (text, str(item.get("uuid") or uid or text[:40]))), []
+        elif kind == "result":
+            last, awaiting = None, []
+    # Новая передача того же сообщения важнее следа прежней.
+    found.update({name.removesuffix(".json"): Added("waiting") for name in names if name.endswith(".json")})
+    return found
+
+
 def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     """Состояние одной попытки и попало ли сообщение в переписку."""
+    refused = read_json(folder / "refused").get("detail")
+    if refused:
+        return MessageState("failed", reason="read_only", detail=refused), True
+    events = _events(folder / "out.jsonl")
     seen = mentioned = False
     worked = False
     model, denied, limit, result = "", [], None, None
-    for item in _events(folder / "out.jsonl"):
+    for item in events:
         kind = item.get("type")
+        if _started(item) not in {None, mid}:
+            result = limit = None  # Опоздавшее сообщение продолжило работу в том же процессе.
         if kind == "user" and item.get("isReplay") and item.get("uuid") == mid:
             seen = True
         elif kind == "command_lifecycle" and item.get("command_uuid") == mid:
@@ -90,6 +153,9 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
         elif kind == "result":
             result = item
     common = {"model": model, "denied": tuple(dict.fromkeys(filter(None, denied)))}
+    working = alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json"))
+    if result is not None and working and any(item.state == "waiting" for item in _added(folder, events).values()):
+        result = None
     if result is not None:
         answer = result.get("result") if isinstance(result.get("result"), str) else ""
         if not result.get("is_error"):
@@ -98,7 +164,7 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
                    and dispatch_network.failed(answer))
         return MessageState("failed", reason="limit" if limit else "network" if offline else "error", detail=answer,
                             resets_at=_resets_at(limit, folder) if limit else None, **common), True
-    if alive(read_json(folder / "holder.json")) or alive(read_json(folder / "child.json")):
+    if working:
         return MessageState("running" if seen else "accepted", **common), seen
     if (folder / "stopped").exists():
         return MessageState("interrupted", reason="stopped", **common), seen
@@ -113,8 +179,15 @@ def _attempt(folder: Path, mid: str) -> tuple[MessageState, bool]:
     if mentioned:
         return MessageState("unknown", detail="Claude Code не подтвердил запись сообщения."), False
     problem = last_error(folder / "err.txt")
+    if _unsupported(folder):
+        return MessageState("failed", reason="read_only", detail=problem), True
     return MessageState("not_started", reason="network" if dispatch_network.failed(problem) else "launch",
                         detail=problem), False
+
+
+def _unsupported(folder: Path) -> bool:
+    """Среда не знает ключей, которые отключают правку."""
+    return bool(read_json(folder / "launch.json").get("tools")) and "unknown option" in last_error(folder / "err.txt")
 
 
 def _moment(item: dict) -> float | None:
@@ -204,6 +277,7 @@ class Claude:
         self.connection = os.environ.get("CLAUDE_CONFIG_DIR", "")
         self._parsed: dict[str, tuple[Path, int, Activity, float | None]] = {}
         self._load: dict[str, tuple[Path, float, dict, bool | None]] = {}
+        self._probe_after = 0.0
 
     @property
     def command(self) -> list[str]:
@@ -353,6 +427,85 @@ class Claude:
         write_json(target, body)
         return self._launch(record, address, mid, message, created)
 
+    def add(self, address: Address, turn: str, message: Message) -> bool:
+        """Передать сообщение в идущий фоновый ход. False: сейчас он его не примет."""
+        folder, mid = self._session(address), str(UUID(message.id))
+        try:
+            with locked(folder / "lock"):
+                attempts = sorted((folder / "messages" / turn).glob("[0-9]*"))
+                if not attempts or not (attempts[-1] / "input").is_dir():
+                    return False
+                attempt, target = attempts[-1], attempts[-1] / "input" / f"{mid}.json"
+                known = _added(attempt, _events(attempt / "out.jsonl")).get(mid)
+                if known and known.state != "returned":
+                    return True
+                if (any((attempt / name).exists() for name in ("closed", "held", "stopped"))
+                        or not alive(read_json(attempt / "holder.json"))):
+                    return False
+                write_json(target, {"text": message.text})
+                for name in (".back", ".sent"):
+                    target.with_suffix(name).unlink(missing_ok=True)
+                return True
+        except TimeoutError:
+            return False
+
+    def added(self, address: Address, turn: str) -> dict[str, Added]:
+        """Что стало с сообщениями, переданными в ход."""
+        attempts = [path for path in sorted((self._session(address) / "messages" / turn).glob("[0-9]*"))
+                    if any((path / "input").glob("*.*"))]
+        return _added(attempts[-1], _events(attempts[-1] / "out.jsonl")) if attempts else {}
+
+    def signature(self) -> str | None:
+        """Отличает одну установку среды от другой. Саму команду не раскрывает."""
+        command = self._command()
+        if command is None:
+            return None
+        parts = []
+        for part in command:
+            try:
+                parts.append([part, Path(part).stat().st_mtime_ns])
+            except (OSError, ValueError):
+                parts.append([part])
+        return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+    def probe_read_only(self) -> tuple[str, str]:
+        """Отключает ли среда правку файлов: confirmed · refused · checking · unavailable.
+
+        Команда /cost модель не вызывает и лимит не тратит, но набор инструментов среда
+        называет и для неё. Запуск долгий, поэтому итог забирает один из следующих вызовов.
+        """
+        _reap()
+        root = self.root / "probe"
+        current = read_json(root / "current.json").get("name")
+        if current:
+            folder = root / current
+            record = read_json(folder / "holder.json")
+            if alive(record):
+                return "checking", ""
+            (root / "current.json").unlink(missing_ok=True)
+            refused = read_json(folder / "refused").get("detail")
+            verified, unsupported = (folder / "verified").exists(), _unsupported(folder)
+            problem = last_error(folder / "err.txt")
+            shutil.rmtree(folder, ignore_errors=True)
+            if verified:
+                return "confirmed", ""
+            if refused or unsupported:
+                return "refused", refused or problem
+            self._probe_after = time.monotonic() + PROBE_PAUSE
+        if time.monotonic() < self._probe_after:
+            return "unavailable", ""
+        folder = root / uuid4().hex
+        folder.mkdir(parents=True)
+        # Папка своя: хуки и правила проекта в пробе не участвуют.
+        failed = self._start(folder, folder, [*READ_ONLY_OPTIONS, "--no-session-persistence"], str(uuid4()), "/cost",
+                             own_environment(), tools=READ_ONLY_TOOLS, probe=True, timeout=PROBE_TIMEOUT)
+        if failed:
+            shutil.rmtree(folder, ignore_errors=True)
+            self._probe_after = time.monotonic() + PROBE_PAUSE
+            return "unavailable", failed
+        write_json(root / "current.json", {"name": folder.name})
+        return "checking", ""
+
     @staticmethod
     def _created(folder: Path) -> bool:
         if (folder / "created").exists():
@@ -368,19 +521,27 @@ class Claude:
         attempt.mkdir()
         options = [value for name, value in (("--model", message.model), ("--effort", message.effort)) if value
                    for value in (name, value)]
-        # Задание идёт через stdin: команды запуска по-разному разбирают кавычки.
-        write_json(attempt / "launch.json", {
-            "cwd": str(address.cwd),
-            "command": [*self._command(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                        "--verbose", "--replay-user-messages", "--permission-mode", self.permission_mode,
-                        *options, "--resume" if created else "--session-id", address.session],
-            "input": {"type": "user", "uuid": mid, "message": {"role": "user", "content": message.text}},
-        })
+        if message.read_only:
+            options.extend(READ_ONLY_OPTIONS)
         env = own_environment()
         # Ведущему, продолженному в фоне, нужны все его команды.
         if not read_json(self._session(address) / "session.json").get("lead"):
             env["TASKMARK_EXECUTOR"] = f"{self.harness}:{address.session}"
         env["TASKMARK_AGENT_TURN"] = mid
+        failed = self._start(attempt, address.cwd, [*options, "--resume" if created else "--session-id", address.session],
+                             mid, message.text, env, tools=READ_ONLY_TOOLS if message.read_only else None)
+        return Sent("not_sent", "launch", failed) if failed else Sent("accepted")
+
+    def _start(self, attempt: Path, cwd: Path, options: list[str], mid: str, text: str, env: dict, **limits) -> str:
+        """Запустить держателя хода. Возвращает причину, если запуск не удался."""
+        # Задание идёт через stdin: команды запуска по-разному разбирают кавычки.
+        write_json(attempt / "launch.json", {
+            "cwd": str(cwd),
+            "command": [*self._command(), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                        "--verbose", "--replay-user-messages", "--permission-mode", self.permission_mode, *options],
+            "input": {"type": "user", "uuid": mid, "message": {"role": "user", "content": text}},
+            **limits,
+        })
         # Без DETACHED_PROCESS: python из venv запускает второй процесс, и тому,
         # не найдя консоли, Windows открывала бы видимое окно на каждый ход.
         detached = ({"creationflags": no_window_flags(subprocess.CREATE_NEW_PROCESS_GROUP)}
@@ -392,12 +553,12 @@ class Claude:
         except OSError as exc:
             (attempt / "err.txt").write_text(str(exc), encoding="utf-8")
             write_json(attempt / "exit.json", {"code": None})
-            return Sent("not_sent", "launch", str(exc))
+            return str(exc) or type(exc).__name__
         _holders.append(holder)
         record_identity = identity(holder.pid)
         if record_identity["started"] and not (attempt / "holder.json").exists():
             write_json(attempt / "holder.json", record_identity)
-        return Sent("accepted")
+        return ""
 
     def stop(self, address: Address, message_id: str) -> str:
         """Остановить фоновую работу по своему сообщению, чужую не задевая."""

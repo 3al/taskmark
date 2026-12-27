@@ -42,6 +42,10 @@ class LaunchFailed(Unavailable):
     """Команда запуска среды не сработала. Текст показывают человеку."""
 
 
+class Checking(Unavailable):
+    """Проверка среды ещё идёт, итог будет позже."""
+
+
 class Rejected(Exception):
     """Среда отклонила конкретный запрос."""
 
@@ -65,6 +69,7 @@ class Message:
     # "user" — слова человека, "system" — уведомление Taskmark. Среда вправе
     # не считать уведомление согласием человека, поэтому подменять их нельзя.
     origin: str = "user"
+    read_only: bool = False  # Ответ без права менять файлы.
     model: str = ""
     effort: str = ""
 
@@ -99,6 +104,7 @@ class Turn:
     cause: str = ""  # Объяснение ошибки словами среды.
     declined: bool = False  # В ходе отклонено действие.
     answered: bool = False  # Есть итоговый ответ, а не только промежуточные реплики.
+    refused: str = ""  # Почему остановлен ход только для чтения: среда не отключила правку.
     complete: bool = True  # Среда отдала ход целиком: чего в нём нет, того и не было.
 
 
@@ -130,9 +136,24 @@ class Snapshot:
     def active(self) -> bool:
         return self.state in {"working", "waiting"}
 
+    def message_returned(self, message: dict) -> bool:
+        """Сообщение точно не попало в идущий ход, хотя он ещё не закончен."""
+        return False
+
     @property
     def latest(self) -> Turn:
         return self.turns[-1] if self.turns else Turn()
+
+
+def consultation_input(message: dict) -> str:
+    """Вопрос о сданной работе. По этому тексту сверяется доставка, менять его нельзя."""
+    lead = ("Это сообщение ведущего, а не решение пользователя. " if message.get("source") == "lead" else "")
+    return (
+        f"Консультация по проверке Taskmark (попытка {message['id']}).\n"
+        f"{lead}Объясни результат работы или подскажи проверяющему шаги проверки. "
+        "Ход предназначен только для чтения. Сохрани текущий этап и готовность результата.\n\n"
+        f"{message['text']}"
+    )
 
 
 def message_origin(message: dict) -> str:

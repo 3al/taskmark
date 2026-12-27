@@ -7,17 +7,17 @@ ID сообщения вычисляется из сессии и текста. 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import time
 from uuid import UUID, uuid4, uuid5
 
 from backend import dispatch_limits
-from backend.agents import (Activity, Address, LaunchFailed, Message, NotSent, Rejected, SessionBusy, Snapshot, Turn,
-                            Unavailable, message_origin)
+from backend.agents import (Activity, Address, Checking, LaunchFailed, Message, NotSent, Rejected, SessionBusy,
+                            Snapshot, Turn, Unavailable, consultation_input, message_origin)
 from backend.agents.agent_process import locked, read_json, write_json
-from backend.agents.claude import RUNNING, Claude
+from backend.agents.claude import RUNNING, Added, Claude
 
 RULES_SUFFIX = (
     "\n\n"
@@ -42,6 +42,18 @@ def message_input(message: dict) -> str:
     )
 
 
+def added_input(message: dict) -> str:
+    """Сообщение, которое исполнитель получит посреди хода."""
+    return (
+        f"{message_origin(message)}"
+        "При первой возможности коротко откликнись на него отдельной репликой и продолжи поручение в этом же ходе. "
+        "Если задача уже передана на проверку, только ответь: не меняй файлы и не возобновляй работу. "
+        "Свободное сообщение само по себе не подтверждает сценарии, не закрывает открытый вопрос "
+        "и не меняет согласованные границы поручения.\n\n"
+        f"{message['text']}"
+    )
+
+
 def message_id(session: str, text: str) -> str:
     return str(uuid5(UUID(session), text))
 
@@ -54,6 +66,7 @@ def event_id(session: str, event: dict) -> str:
 class ClaudeTurn(Turn):
     answer: str = ""
     resets_at: float | None = None
+    added: dict[str, Added] = field(default_factory=dict)  # Сообщения, переданные посреди хода.
 
 
 @dataclass(frozen=True)
@@ -79,18 +92,38 @@ class ClaudeSnapshot(Snapshot):
     def input_turn(self, text: str) -> Turn | None:
         return self._turn(text)
 
+    def _added(self, message: dict) -> tuple[Turn, Added] | None:
+        mid = message_id(self.session, added_input(message))
+        return next(((turn, turn.added[mid]) for turn in reversed(self.turns) if mid in turn.added), None)
+
     def message_turn(self, message: dict, expected: str | None) -> str | None:
-        turn = self._turn(message_input(message))
+        if message.get("consultation"):
+            mid = message_id(self.session, consultation_input(message))
+            turn = next((turn for turn in self.turns if turn.id == mid), None)
+        elif (found := self._added(message)) and found[1].state == "accepted":
+            turn = found[0]
+        else:
+            turn = self._turn(message_input(message))
         return turn.id if turn and expected in {None, "", turn.id} else None
+
+    def message_returned(self, message: dict) -> bool:
+        found = None if message.get("consultation") else self._added(message)
+        return bool(found and found[1].state == "returned")
 
     @staticmethod
     def message_output(turn: ClaudeTurn, message: dict, messages: list[dict]) -> list[tuple]:
-        return [("message_answer", turn.id, turn.answer)] if turn.state == "completed" and turn.answer else []
+        output = []
+        added = turn.added and turn.added.get(message_id(message["session_id"], added_input(message)))
+        if added and added.reply:
+            output.append(("message_reaction", added.reply_id, added.reply))
+        if turn.state == "completed" and turn.answer:
+            output.append(("message_answer", turn.id, turn.answer))
+        return output
 
 
 class ClaudeExecutor:
     harness = "claude"
-    consultations = False
+    consultations = True  # Отвечает на вопросы о сданной работе в режиме чтения.
 
     def __init__(self, agent: Claude | None = None):
         self.agent = agent or Claude()
@@ -193,7 +226,9 @@ class ClaudeExecutor:
             found.append((moment, state.model, ClaudeTurn(
                 id=mid, state="running" if state.stage in RUNNING else _TURN_STATES[state.stage],
                 limit=state.reason == "limit", network=state.reason == "network", cause=cause, declined=bool(state.denied),
-                answered=bool(state.answer), answer=state.answer, resets_at=state.resets_at)))
+                answered=bool(state.answer), answer=state.answer, resets_at=state.resets_at,
+                refused=(state.detail or "Правка файлов не отключена.") if state.reason == "read_only" else "",
+                added=self.agent.added(address, mid))))
         chat = self.agent._chat(folder)
         for path in (folder / "chat/turns").glob("*.json"):
             item = read_json(path)
@@ -273,14 +308,35 @@ class ClaudeExecutor:
     def send_message(self, session: str, message: dict, turn_id: str | None = None,
                      folders: Iterable[Path] = ()) -> str:
         if turn_id:
-            raise NotSent("Сообщение будет передано после текущего хода.")
+            address, text = self._address(session), added_input(message)
+            if not self.agent.add(address, turn_id, Message(message_id(address.session, text), text)):
+                raise NotSent("Сообщение будет передано после текущего хода.")
+            return turn_id
         return self._send(session, message_input(message))
 
+    def identity(self) -> str:
+        """Смена установки или команды запуска означает, что возможности пора проверить заново."""
+        signature = self.agent.signature()
+        if signature is None:
+            raise NotSent("Не найдена команда запуска Claude Code.")
+        return signature
+
+    def confirm_read_only(self) -> None:
+        """Rejected: правка файлов не отключается. Checking: проба ещё идёт."""
+        outcome, detail = self.agent.probe_read_only()
+        if outcome == "refused":
+            raise Rejected(detail)
+        if outcome == "checking":
+            raise Checking
+        if outcome != "confirmed":
+            raise Unavailable(detail)
+
     def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
-        raise Rejected("Консультация по сданной работе в Claude Code пока недоступна.")
+        return {}  # Права задаёт каждый запуск, возвращать после ответа нечего.
 
     def start_consultation(self, session: str, message: dict) -> str:
-        raise Rejected("Консультация по сданной работе в Claude Code пока недоступна.")
+        address, text = self._address(session), consultation_input(message)
+        return self._deliver(address, Message(message_id(address.session, text), text, read_only=True))
 
     def interrupt(self, session: str, turn_id: str) -> None:
         try:

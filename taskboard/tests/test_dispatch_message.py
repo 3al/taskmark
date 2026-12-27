@@ -10,6 +10,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 from backend import dispatch, dispatch_overview
+from backend.agents import Rejected
 from backend.agents.codex import CodexAgent
 from tests import test_dispatch, test_dispatch_claude
 
@@ -142,6 +143,22 @@ class LeadMessageTest(unittest.TestCase):
         self.assertEqual({row["state"] for row in self.state()["dialogue"]}, {"failed"})
         self.assertEqual(self.message()["delivery"], "не доставлено")
 
+    def test_message_missing_the_work_becomes_a_question(self):
+        session = self.launch()
+        self.codex.steer_error = True
+        sent = self.message()
+        self.worker.tick()
+        self.task("TASK-042", "development")
+        self.request_run("checked", "Проверено", session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        for _ in range(3):
+            self.worker.tick()
+        self.assertEqual(self.codex.consultations, [(session, sent["id"])])
+        self.assertIn("не решение пользователя", self.codex.sent[-1][1])
+        self.assertEqual((self.state()["state"], self.task_status("TASK-042"), self.undelivered()),
+                         ("ready", "testing", []))
+
     def test_undelivered_message_does_not_look_like_new_work(self):
         session = self.launch()
         self.codex.steer_error = True
@@ -150,6 +167,8 @@ class LeadMessageTest(unittest.TestCase):
         self.request_run("checked", "Проверено", session)
         self.task("TASK-042", "testing")
         self.codex.turn(session, "first", "completed")
+        self.codex.consultation_error = Rejected("Режим чтения недоступен.")
+        self.worker.tick()
         self.worker.tick()
         self.assertEqual(self.state()["state"], "ready")
         self.assertEqual(len(self.undelivered()), 1)
@@ -249,7 +268,7 @@ class ClaudeLeadMessageTest(unittest.TestCase):
                   "until", "lead", "script"):
         locals()[_name] = getattr(test_dispatch_claude.ClaudeDispatchTest, _name)
 
-    def test_message_waits_for_the_end_of_the_turn(self):
+    def test_message_joins_the_turn(self):
         self.lead()
         self.script("start", "TASK-042", "РАБОТАЙ")
         run = self.until(lambda run: run["state"] == "running" and run["session_id"])
@@ -258,14 +277,16 @@ class ClaudeLeadMessageTest(unittest.TestCase):
             self.worker.tick()
         [waiting] = self.script("status", "TASK-042")["dispatch"]["messages"]
         self.assertEqual(waiting["delivery"], "ожидает доставки")
-        self.release()
+        (self.fake / "step").touch()
         self.until(lambda run: run["dialogue"][0].get("state") == "delivered")
         self.assertEqual(self.state()["dialogue"][0]["source"], "lead")
         self.assertEqual(self.script("message", "TASK-042", "Проверь и узкий экран",
                                      "--request-id", "m1")["message"]["delivery"], "доставлено")
+        self.release()
         self.until(lambda run: any(row["kind"] == "agent" for row in run["dialogue"]))
         turns = json.loads((self.fake / f"{run['session_id']}.json").read_text("utf-8"))
-        self.assertEqual(len(turns), 2)
+        self.assertEqual([len(turn["added"]) for turn in turns], [1])
+        self.assertIn("не решение пользователя", turns[0]["added"][0])
 
 
 if __name__ == "__main__":

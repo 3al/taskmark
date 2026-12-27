@@ -18,7 +18,8 @@ from time import monotonic, time
 from uuid import uuid4
 
 from backend import config, dispatch_activity, dispatch_git, dispatch_limits, dispatch_network, notices, registry
-from backend.agents import HARNESS_NAMES, Busy, LaunchFailed, NotSent, Rejected, SessionBusy, Turn, Unavailable
+from backend.agents import (HARNESS_NAMES, Busy, Checking, LaunchFailed, NotSent, Rejected, SessionBusy, Turn,
+                            Unavailable)
 from backend.agents.claude_executor import ClaudeExecutor
 from backend.agents.codex import CodexAgent, CodexSnapshot
 from backend.board_parser import parse_board
@@ -34,7 +35,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 21
+SCHEMA = 22
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -213,13 +214,6 @@ class Store:
                 captured INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(run_id, request_id)
             );
-            CREATE TRIGGER IF NOT EXISTS dispatch_expire_messages
-            AFTER UPDATE OF state, session_id ON dispatch_runs
-            WHEN NEW.{FINISHED} OR OLD.session_id IS NOT NEW.session_id
-            BEGIN
-                UPDATE dispatch_messages SET state = 'failed'
-                WHERE run_id = OLD.id AND state = 'queued';
-            END;
             CREATE TRIGGER IF NOT EXISTS dispatch_replace_messages
             AFTER INSERT ON dispatch_runs
             BEGIN
@@ -281,9 +275,10 @@ class Store:
         # Бэкенд и дочерний диспетчер могут одновременно открыть старую базу.
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        # Триггер ссылается на три таблицы. Обновление может их пересоздать, поэтому на это время
-        # его снимаем, а в конце создаём заново: иначе он сорвал бы обновление или пропал с таблицей.
+        # Триггеры ссылаются на несколько таблиц. Обновление может их пересоздать, поэтому на это время
+        # триггеры снимаем, а в конце создаём заново: иначе они сорвали бы обновление или пропали с таблицей.
         db.execute("DROP TRIGGER IF EXISTS dispatch_undelivered_message")
+        db.execute("DROP TRIGGER IF EXISTS dispatch_expire_messages")
         if version == 0:
             db.execute("ALTER TABLE dispatch_runs ADD COLUMN source_session_id TEXT")
             db.execute("ALTER TABLE dispatch_runs ADD COLUMN context TEXT NOT NULL DEFAULT ''")
@@ -469,6 +464,20 @@ class Store:
                     detail TEXT NOT NULL, checked_at REAL NOT NULL
                 )
             """)
+        # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
+        db.execute(f"""
+            CREATE TRIGGER dispatch_expire_messages
+            AFTER UPDATE OF state, session_id ON dispatch_runs
+            WHEN NEW.{FINISHED} OR OLD.session_id IS NOT NEW.session_id
+            BEGIN
+                UPDATE dispatch_messages SET consultation = 1
+                WHERE run_id = OLD.id AND state = 'queued'
+                    AND NEW.state = 'ready' AND OLD.session_id IS NEW.session_id;
+                UPDATE dispatch_messages SET state = 'failed'
+                WHERE run_id = OLD.id AND state = 'queued'
+                    AND NOT (NEW.state = 'ready' AND OLD.session_id IS NEW.session_id);
+            END
+        """)
         db.execute(f"""
             CREATE TRIGGER dispatch_undelivered_message
             AFTER UPDATE OF state ON dispatch_messages
@@ -713,17 +722,28 @@ class Store:
         with self.connection() as db:
             # Между захватом и ответом Codex поручение могло закрыться.
             return bool(db.execute(f"""
-                UPDATE dispatch_messages SET delivery_turn = ?, detail = ?, state = CASE
+                UPDATE dispatch_messages SET delivery_turn = ?, detail = ?, consultation = CASE
+                    WHEN ? = 'queued' AND EXISTS (
+                        SELECT 1 FROM dispatch_runs run
+                        WHERE run.id = dispatch_messages.run_id AND run.state = 'ready'
+                    ) THEN 1 ELSE consultation END, state = CASE
                     WHEN ? = 'queued' AND NOT EXISTS (
                         SELECT 1 FROM dispatch_runs run WHERE run.id = dispatch_messages.run_id
                         AND run.session_id = dispatch_messages.session_id
-                        AND (NOT (run.{FINISHED}) OR
-                             (dispatch_messages.consultation = 1 AND run.state = 'ready'))
+                        AND (NOT (run.{FINISHED}) OR run.state = 'ready')
                         AND run.id = (SELECT MAX(id) FROM dispatch_runs
                                       WHERE tasks_dir = run.tasks_dir AND task_id = run.task_id)
                     ) THEN 'failed' ELSE ? END
                 WHERE id = ? AND (state = 'verifying' OR (state = 'unknown' AND ? = 'delivered'))
-            """, (turn_id, detail, state, state, message["id"], state)).rowcount)
+            """, (turn_id, detail, state, state, state, message["id"], state)).rowcount)
+
+    def end_consultation(self, message: dict, state: str, detail: str) -> bool:
+        """Записать, почему вопрос о сданной работе остался без ответа."""
+        with self.connection() as db:
+            return bool(db.execute("""
+                UPDATE dispatch_messages SET state = ?, detail = ?, captured = 1
+                WHERE id = ? AND state = 'delivered' AND captured = 0
+            """, (state, detail, message["id"])).rowcount)
 
     @staticmethod
     def _read_only(db, harness: str) -> dict | None:
@@ -764,7 +784,7 @@ class Store:
             return []
         with self.connection() as db:
             return [dict(row) for row in db.execute(f"""
-                SELECT run.id, run.harness, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd,
+                SELECT run.id, run.harness, run.kind, message.session_id, run.state, run.tasks_dir, run.task_id, run.cwd,
                     MIN(message.state = 'unknown') AS only_unknown
                 FROM dispatch_messages message JOIN dispatch_runs run ON run.id = message.run_id
                 WHERE message.captured = 0 AND (message.state IN ('verifying', 'delivered')
@@ -4281,10 +4301,14 @@ class Worker:
             return
         self.read_only_seen, self.read_only_due = seen, monotonic() + READ_ONLY_POLL
         for harness in {run["harness"] for run in runs if run["harness"] in self.agents and _on_review(run)}:
-            self._read_only_state(harness)
+            if self._read_only_state(harness) is None:
+                self.read_only_due = 0.0  # Проба ещё идёт, итог забираем при следующем опросе.
 
-    def _read_only_state(self, harness: str) -> str:
-        """Подтверждает ли среда режим чтения сейчас. Проверяется служба, а не номер её версии."""
+    def _read_only_state(self, harness: str) -> str | None:
+        """Подтверждает ли среда режим чтения сейчас. Проверяется служба, а не номер её версии.
+
+        None — проверка ещё идёт. Человек до её конца видит прежний итог.
+        """
         agent, known = self.agents[harness], self.store.read_only(harness)
         identity = detail = ""
         try:
@@ -4295,6 +4319,8 @@ class Worker:
                 return known["state"]
             agent.confirm_read_only()
             state = "confirmed"
+        except Checking:
+            return None
         except Rejected as exc:
             state, detail = "unconfirmed", str(exc)
         except Unavailable:
@@ -5184,7 +5210,7 @@ class Worker:
             state = message["state"]
             if state in {"verifying", "unknown"}:
                 expected = message["delivery_turn"] or (message["attempt_turn"] if message["steered"] else None)
-                note = "" if message["steered"] else self.store.environment_note(run["id"], message["attempt_turn"])
+                note = "" if message["steered"] or message["consultation"] else self.store.environment_note(run["id"], message["attempt_turn"])
                 accepted = snapshot.message_turn({**message, "text": message["text"] + note}, expected)
                 if accepted:
                     self.missing.pop(message["id"], None)
@@ -5194,7 +5220,7 @@ class Worker:
                 elif state == "unknown":
                     continue  # Повтор уже решает человек или ведущий.
                 else:
-                    if self._surely_missing(message, snapshot):
+                    if snapshot.message_returned(message) or self._surely_missing(message, snapshot):
                         self.missing.pop(message["id"], None)
                         changed |= self.store.update_message(message, "failed" if stale else "queued")
                     elif snapshot.state == "idle" and self._lost(message):
@@ -5208,10 +5234,34 @@ class Worker:
                 next_message = message
             if state == "delivered" and (turn := turns.get(message["delivery_turn"])):
                 output = snapshot.message_output(turn, message, messages)
+                if message["consultation"] and not output and turn.state in {"failed", "interrupted"}:
+                    self._end_consultation(run, message, turn)
+                    changed = True
+                    continue
                 changed |= self.store.capture_message_output(message, turn, output)
         if changed and self.on_change is not None:
             self.on_change()
         return next_message if next_message and next_message["state"] == "queued" else None
+
+    def _end_consultation(self, run: dict, message: dict, turn: Turn) -> None:
+        """Вопрос о сданной работе остался без ответа: назвать причину человеку."""
+        harness, agent = run["harness"], self._agent(run)
+        if turn.refused:
+            # Проба прошла, а ход остановлен: прежнему итогу верить нельзя.
+            try:
+                identity = agent.identity()
+            except Unavailable:
+                identity = ""
+            self.store.set_read_only(harness, "unconfirmed", identity, turn.refused)
+            self.store.end_consultation(message, "failed", READ_ONLY_NOTICES["unconfirmed"].format(agent=agent_name(run)))
+            return
+        if turn.limit:
+            cause = agent.limit(turn, time())[2]
+        elif turn.network:
+            cause = f"Нет связи с {agent_name(run)}."
+        else:
+            cause = turn.cause or ("Ход прерван." if turn.state == "interrupted" else "Ход завершился ошибкой.")
+        self.store.end_consultation(message, "delivered", f"Исполнитель не ответил. {cause}")
 
     @staticmethod
     def _surely_missing(message: dict, snapshot: CodexSnapshot) -> bool:
@@ -5263,11 +5313,13 @@ class Worker:
 
     def _deliver_consultation(self, run: dict, snapshot: CodexSnapshot, message: dict) -> None:
         latest = snapshot.latest
-        if snapshot.state != "idle" or latest.state == "running" or snapshot.cwd != Path(run["cwd"]):
+        # Чат, который ведёт задачу сам, начат в папке проекта, а не в рабочей копии.
+        folders = {Path(run["cwd"])} | ({Path(run["tasks_dir"]).parent} if run["kind"] == "local" else set())
+        if snapshot.state != "idle" or latest.state == "running" or snapshot.cwd not in folders:
             return
         # Служба могла смениться после последней сверки.
         checked = self._read_only_state(run["harness"])
-        if checked == "unavailable" or not self.store.claim_message(message, latest.id, False):
+        if checked in {None, "unavailable"} or not self.store.claim_message(message, latest.id, False):
             return
         if checked != "confirmed":
             self.store.update_message(message, "failed", detail=READ_ONLY_NOTICES[checked].format(agent=agent_name(run)))
