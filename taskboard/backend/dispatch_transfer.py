@@ -78,8 +78,13 @@ def _executors(db, items, harness, choice=""):
     """Назвать для каждого поручения, кто продолжит работу после передачи."""
     named = []
     for item in items:
+        default = harness
+        if item.get("queue"):
+            selected = db.execute("SELECT executor_harness FROM dispatch_queues WHERE id = ?",
+                                  (item["queue"],)).fetchone()[0]
+            default = selected or harness
         runs = [{**run, "executor": dispatch_replace.plan(
-            db, db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run["id"],)).fetchone(), harness, choice)}
+            db, db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run["id"],)).fetchone(), default, choice)}
             for run in item["runs"]]
         named.append({**item, "runs": runs})
     return named

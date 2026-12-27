@@ -3966,6 +3966,8 @@ def _dispatch_queue(argv: list[str]) -> int:
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     parser.add_argument("--mode", choices=("once", "automatic", "confirm"))
+    parser.add_argument("--executor", dest="executor_harness", choices=("codex", "claude"), default="",
+                        help="среда исполнителя при запуске прохода")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--all", action="store_true", dest="all_tasks", help="вся живая To Do")
     scope.add_argument("--only-task", action="append", dest="allowed_task_ids", default=[],

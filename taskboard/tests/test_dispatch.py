@@ -772,6 +772,80 @@ class DispatchTest(unittest.TestCase):
         self.run_script(task_id, "testing", "--via", "handoff-task", source=session)
         return session, cwd
 
+    def test_queue_executor_choice(self):
+        self.enable()
+        self.queue_board("TASK-042")
+        with patch.dict(dispatch.ADAPTERS, {"claude": CodexAgent}):
+            queue = self.command("queue", "start", "Взять", "--mode", "automatic", "--all",
+                                 "--executor", "claude", "--request-id", "one")["queue"]
+            self.assertEqual(queue["executor"], "Claude Code")
+            with self.assertRaises(HTTPException):
+                self.queue_command("start", mode="automatic", all_tasks=True, text="Взять", request_id="one")
+            with patch.object(dispatch.Store, "_limit_hold", side_effect=lambda db, h:
+                              {"until": 1200, "known": True, "probing": False} if h == "claude" else None):
+                dispatch.store.advance_queue(queue["id"])
+                self.assertEqual(self.queue_command("status")["limit"]["until"], 1200)
+                self.assertIsNone(self.queue_command("status")["current"])
+            view = api.api_dispatch_overview()["projects"][0]["queue"]
+            self.assertEqual(view["executor_label"], "Claude Code")
+            with patch.object(dispatch.Store, "_limit_hold", side_effect=lambda db, h:
+                              {"until": 1200, "known": True, "probing": False} if h == "codex" else None):
+                dispatch.store.advance_queue(queue["id"])
+            self.assertEqual(self.state()["harness"], "claude")
+
+    def test_queue_executor_trust(self):
+        self.queue_board("TASK-042")
+        with patch.dict(dispatch.ADAPTERS):
+            del dispatch.ADAPTERS["claude"]
+            with self.assertRaises(HTTPException) as error:
+                self.start_queue(all_tasks=True, executor_harness="claude")
+            self.assertEqual(error.exception.detail, "Исполнитель Claude Code пока недоступен.")
+        with patch.object(dispatch.ADAPTERS["claude"], "trusted", return_value=False) as trust:
+            with self.assertRaises(HTTPException) as error:
+                self.start_queue(all_tasks=True, executor_harness="claude")
+            self.assertIn("Claude Code не доверяет", error.exception.detail)
+            trust.return_value = True
+            queue = self.start_queue(all_tasks=True, executor_harness="claude")
+            with self.assertRaises(HTTPException) as error:
+                self.queue_command("pause", queue_id=queue["id"], executor_harness="codex", request_id="other")
+            self.assertIn("Завершите проход", error.exception.detail)
+            trust.return_value = False
+            dispatch.store.advance_queue(queue["id"])
+            self.assertEqual(self.queue_command("status")["detail"],
+                             "Выдача приостановлена. Claude Code не доверяет папке проекта.")
+
+    def test_queue_executor_follows_lead(self):
+        from backend.dispatch_transfer import transfer
+        self.queue_board("TASK-042")
+        queue = self.start_queue(all_tasks=True)
+        preview = transfer(self.tasks, "new", harness="claude")
+        transfer(self.tasks, "new", [preview["items"][0]["key"]], preview["token"], harness="claude")
+        with patch.dict(dispatch.ADAPTERS, {"claude": CodexAgent}):
+            dispatch.store.advance_queue(queue["id"])
+        self.assertEqual(self.state()["harness"], "claude")
+
+    def test_queue_executor_transfer(self):
+        from backend.dispatch_transfer import transfer
+        self.queue_board("TASK-042", "TASK-041")
+        queue = self.start_queue(all_tasks=True, executor_harness="codex")
+        self.assertFalse(api.api_dispatch_overview()["projects"][0]["queue"]["executor_label"])
+        self.tick_queue()
+        self.queue_command("pause", queue_id=queue["id"], request_id="pause")
+        session, _ = self.queue_handoff("TASK-042", "work.txt")
+        self.codex.turn(session, "first", "completed")
+        self.tick_queue()
+        preview = transfer(self.tasks, "new", harness="claude")
+        item = preview["items"][0]
+        self.assertIn("прежний исполнитель Codex", item["runs"][0]["executor"]["text"])
+        override = transfer(self.tasks, "new", harness="claude", executor="claude")
+        self.assertIn("новый исполнитель Claude Code", override["items"][0]["runs"][0]["executor"]["text"])
+        transfer(self.tasks, "new", [item["key"]], preview["token"], harness="claude")
+        self.assertEqual(api.api_dispatch_overview()["projects"][0]["queue"]["executor_label"], "Codex")
+        dispatch.store.queue_control(self.tasks, "new", "resume", queue["id"], "resume", None, None, "")
+        dispatch.store.advance_queue(queue["id"])
+        run = dispatch.store.active_in(self.tasks, "TASK-041")
+        self.assertEqual((run["lead_harness"], run["harness"]), ("claude", "codex"))
+
     def test_queue_once_uses_first_eligible_and_ends_on_handoff(self):
         self.task("TASK-043", extra="paused: ждём\n")
         self.queue_board("TASK-043", "TASK-041", "TASK-042")
