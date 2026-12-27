@@ -22,6 +22,7 @@ import MarkdownEditor from './MarkdownEditor'
 import ReasonPrompt from './ReasonPrompt'
 import TaskPicker from './TaskPicker'
 import { INTEGRATION_LABELS, integrationText } from '../integration'
+import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 
 // Типографика заголовка — одна и та же в просмотре и в правке: любой разнобой
 // в размере, начертании или межстрочном интервале превращается в скачок высоты
@@ -187,8 +188,10 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   const lead = chatOpening(run.lead_harness, run.source_session_id, run.lead_open)
   const executor = chatOpening(run.harness, run.session_id, run.executor_open)
   const hasLead = run.source_session_id && run.source_session_id !== run.session_id
-  const canAnswer = run.state === 'waiting' && canResume
-  const hasQuestion = Boolean(run.question)
+  const reply = REPLY_DELIVERY[run.reply_delivery]
+  const failedReply = run.reply_delivery === 'failed'
+  const hasQuestion = Boolean(run.question && !reply)
+  const canAnswer = hasQuestion && run.state === 'waiting' && canResume
   const recovery = run.recovery
   const canReply = run.can_reply
   const hasDialogue = hasDispatchDialogue(run)
@@ -203,16 +206,19 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
-  const heading = hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
+  const heading = run.reply_interrupted ? 'Ход прервался'
+    : reply && (!recovery || failedReply) ? reply.label
+    : hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
     : run.waits ? ({ limit: 'Ждёт лимита', network: 'Ждёт сети' }[run.waits.kind] || `Ждёт ${run.waits.task_id}`)
     : recovery?.reason === 'limit' ? 'Лимит исчерпан'
     : recovery ? label
     : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
     : dispatchLabel(run.state, agent) || label
-  const colors = hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
-    : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
-  const reason = run.detail || recovery?.text
+  const colors = failedReply || run.reply_interrupted ? 'border-rose-400/50 bg-rose-500/10 text-rose-200'
+    : hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
+      : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
+  const reason = run.reply_detail || run.detail || recovery?.text
   const dialogueLabel = 'Диалог с исполнителем'
   const details = (
     <>
@@ -237,7 +243,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {reason && reason.replace(/\.$/, '') !== heading && (
         <p className="whitespace-pre-wrap break-words text-zinc-400">{reason}</p>
       )}
-      {recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
+      {failedReply ? <p className="text-zinc-200">{REPLY_FAILED_NEXT}</p>
+        : recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {(canResume || hasLead) && (
         <div role="group" aria-label="Открыть чат" className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
@@ -268,7 +275,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {(!isReady || hasDialogue) && (
         <DispatchSection key="dialogue" label={isReady ? dialogueLabel : label}
                          heading={isReady ? dialogueLabel : heading} colors={colors} keepMounted={hasDialogue}
-                         status={hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
+                         status={reply && heading !== reply.label ? reply.label
+                           : hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
           {hasDialogue
             ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
             : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}

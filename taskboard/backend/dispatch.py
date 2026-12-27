@@ -113,11 +113,41 @@ def recovery_text(reason: str, run: dict) -> tuple[str, str]:
 
 
 def turn_stopped(run: dict) -> bool:
-    return run["detail"] in {f"Ход {agent_name(run)} завершился ошибкой.", f"Ход {agent_name(run)} прерван."}
+    headline = (run["detail"] or "").partition(". ")[0].removesuffix(".")
+    return headline in {f"Ход {agent_name(run)} завершился ошибкой", f"Ход {agent_name(run)} прерван"}
 
 
 RECOVERABLE = {"interrupted", "declined", "failed", "unfinished"}
 STOPPED_EVENTS = {RECOVERY_PREFIX + reason for reason in RECOVERABLE | {"stopped"}}
+REPLY_DELIVERY = {"queued": "pending", "verifying": "pending", "delivered": "delivered", "failed": "failed"}
+_CURRENT_REPLY_STATE = """(
+    SELECT reply.state FROM dispatch_replies reply
+    WHERE reply.run_id = run.id AND reply.question_id = run.question_id
+    AND reply.question_version = run.question_version
+)"""
+
+
+def turn_interrupted(run: dict, reason: str | None) -> bool:
+    return (reason in RECOVERABLE or bool(run["state"] == "failed" and run["turn_id"])
+            or (run["state"] == "idle" and turn_stopped(run)))
+
+
+def reply_delivery_view(run: dict) -> dict:
+    """Состояние ответа только на действующую версию вопроса, без его закрытия."""
+    if not run["question_id"] or run["state"] in FINISHED_STATES:
+        return {}
+    reply = next((reply for reply in run["replies"] if reply["question_id"] == run["question_id"]
+                  and reply["question_version"] == run["question_version"]), None)
+    if not reply or not (delivery := REPLY_DELIVERY.get(reply["state"])):
+        return {}
+    view = {"reply_delivery": delivery, "can_reply": False}
+    if delivery == "failed":
+        request = f"reply:{reply['id']}"
+        view["reply_detail"] = next((event["text"] for event in reversed(run["events"])
+                                     if event["kind"] == "blocked" and event["request_id"] == request), None)
+    return view
+
+
 # Среда каждой стороны хранится в поручении, работу с ней ведёт её адаптер.
 ADAPTERS = {"codex": CodexAgent, "claude": ClaudeExecutor}
 # Среды, чей чат может вести поручения. Исполнителем может быть любая из ADAPTERS.
@@ -1185,15 +1215,18 @@ class Store:
         with self.connection() as db:
             return self._may_resume(db, run, task, pipeline)
 
-    def board_markers(self, tasks_dir: Path) -> dict[str, tuple[str, bool, bool]]:
+    def board_markers(self, tasks_dir: Path) -> dict[str, dict]:
         if not self.path.is_file():
             return {}
         with self.connection() as db:
-            return {row["task_id"]: (row["state"], bool(row["has_question"]), bool(row["has_recovery"]))
+            return {row["task_id"]: dict(row)
                     for row in db.execute(f"""
-                SELECT task_id, state, question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
-                       recovery_event IS NOT NULL AND state NOT IN ('{SUSPENDED}', '{RETURNING}') AND NOT ({FINISHED}) AS has_recovery
-                FROM dispatch_runs
+                SELECT task_id, state, harness, turn_id, detail,
+                       question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
+                       {_CURRENT_REPLY_STATE} AS reply_state,
+                       (SELECT kind FROM dispatch_events WHERE id = run.recovery_event
+                        AND run.state NOT IN ('{SUSPENDED}', '{RETURNING}') AND NOT (run.{FINISHED})) AS recovery_kind
+                FROM dispatch_runs run
                 WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
                   AND (state IN ('ready', 'running') OR
                        ((question_id IS NOT NULL OR recovery_event IS NOT NULL) AND NOT ({FINISHED})))
@@ -2050,7 +2083,9 @@ class Store:
         reason = event["kind"].removeprefix(RECOVERY_PREFIX)
         next_step = recovery_text(reason, run)[1]
         owner = "lead"
-        if run["question_id"]:
+        if run["question_id"] and not REPLY_DELIVERY.get(db.execute(
+                f"SELECT {_CURRENT_REPLY_STATE} FROM dispatch_runs run WHERE id = ?", (run["id"],)
+        ).fetchone()[0]):
             owner, next_step = "human", "Ответьте на открытый вопрос в карточке или ведущем чате."
         elif reason == "limit" and run["next_probe"] and run["state"] == "idle":
             owner = "dispatcher"
@@ -3573,6 +3608,9 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                 run["recovery"] = {**record["recovery"], "text": run["detail"],
                                    "next_step": "Откройте поручение в диспетчере."}
         run.update(controls)
+        run.update(reply_delivery_view(record))
+        if run.get("reply_delivery") == "delivered":
+            run["reply_interrupted"] = turn_interrupted(record, (record["recovery"] or {}).get("reason"))
         if active or run["state"] == "ready" or record["messages"]:
             browsing = active or run["state"] == "ready"
             events = record["events"] if browsing else [e for e in record["events"] if e["kind"] in DIALOGUE_EVENTS]
@@ -3671,12 +3709,19 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
     for column in board["columns"]:
         for group in column["groups"]:
             for task in group["tasks"]:
-                state, has_question, has_recovery = markers.get(task["id"], (None, False, False))
+                marker = markers.get(task["id"], {})
+                state = marker.get("state")
                 if state == "running":
                     task["dispatch_running"] = True
-                if has_question:
+                delivery = REPLY_DELIVERY.get(marker["reply_state"]) if marker.get("has_question") else None
+                if delivery:
+                    task["dispatch_reply_delivery"] = delivery
+                    reason = (marker["recovery_kind"] or "").removeprefix(RECOVERY_PREFIX)
+                    if delivery == "delivered" and turn_interrupted(marker, reason):
+                        task["dispatch_reply_interrupted"] = True
+                elif marker.get("has_question"):
                     task["dispatch_question"] = True
-                elif has_recovery:
+                if marker.get("recovery_kind") and not task.get("dispatch_question"):
                     task["dispatch_recovery"] = True
                 if task["id"] in places:
                     task["dispatch_integration"] = places[task["id"]]["state"]

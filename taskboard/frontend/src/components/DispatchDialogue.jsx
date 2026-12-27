@@ -46,7 +46,7 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
   const [menuOpen, setMenuOpen] = useState(false)
   const attempts = useRef(new Map())
   const menuButton = useRef(null)
-  const replyAction = Boolean(run.question || canReply)
+  const replyAction = Boolean((run.question && !run.reply_delivery) || canReply)
 
   async function send(reply) {
     const answer = text.trim()
@@ -167,7 +167,7 @@ function entryAuthor(entry) {
   return ['question', 'reaction', 'agent'].includes(entry.kind) ? AUTHORS.agent : AUTHORS.user
 }
 
-function DialogueEntries({ entries, agent, openQuestion, resend, label = 'Диалог с исполнителем' }) {
+function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
@@ -178,7 +178,8 @@ function DialogueEntries({ entries, agent, openQuestion, resend, label = 'Диа
     <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto pb-1">
       {entries.map((entry) => {
         const author = entryAuthor(entry)
-        const state = (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
+        const summarized = entry.kind === 'reply' && entry.question_version === summarizedReply
+        const state = summarized ? null : (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
         const at = moment(entry.occurred_at)
         // Реплика без времени остаётся в текущем дне: своего у неё нет
         const newDay = at && at.day !== day
@@ -240,7 +241,8 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
       )}
       {entries.length > 0 && (
         <DialogueEntries entries={entries} agent={agent}
-                         openQuestion={run.question && !answered ? run.question_version : null}
+                         openQuestion={run.question && !run.reply_delivery && !answered ? run.question_version : null}
+                         summarizedReply={run.reply_delivery ? run.question_version : null}
                          resend={canMessage ? { taskId, project, run, onAccepted } : null} />
       )}
       {run.consultation_notice && (

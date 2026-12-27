@@ -35,7 +35,7 @@ def _load_history(db, runs, *, dialogue=False):
         """, tuple(run_by_id)):
             run_by_id[entry["run_id"]]["events"].append(dict(entry))
         for reply in db.execute(f"""
-            SELECT id, run_id, text, state, question_version, source, request_id FROM dispatch_replies
+            SELECT id, run_id, text, state, question_id, question_version, source, request_id FROM dispatch_replies
             WHERE run_id IN ({placeholders}) ORDER BY question_version
         """, tuple(run_by_id)):
             run_by_id[reply["run_id"]]["replies"].append(dict(reply))
@@ -160,7 +160,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
     return runs, workspaces, queues, finished, observations
 
 
-def _composition(tasks_dir, pipeline, current, tasks):
+def _composition(tasks_dir, pipeline, current, tasks, assignments):
     """Состав прохода для обзора и передачи. Запуск и приёмка учитываются отдельно."""
     allowed = json.loads(current["task_ids"])
     history = current["history"]
@@ -189,7 +189,14 @@ def _composition(tasks_dir, pipeline, current, tasks):
             detail = {"ready": "На проверке", "failed": "Ошибка запуска", "queued": "Запуск в очереди",
                       "starting": "Запускается", "idle": "Остановлена", "suspended": "Приостановлена",
                       "returning": "Ожидает доработки"}.get(run["state"], "В работе")
-            if run["question_id"]:
+            assignment = assignments.get(run["id"], {})
+            delivery = assignment.get("reply_delivery")
+            if assignment.get("display_state") == "interrupted" and delivery == "delivered":
+                detail = "Ход прервался · Ответ передан"
+            elif delivery:
+                detail = {"pending": "Ответ ожидает доставки", "delivered": "Ответ передан",
+                          "failed": "Ответ не доставлен"}[delivery]
+            elif run["question_id"]:
                 detail = "Ждёт ответа"
         elif not entry and (not task or status != pipeline.action("pick")):
             state, detail = "other", pipeline.label_of(status) if status else "Карточка недоступна"
@@ -210,7 +217,7 @@ def _composition(tasks_dir, pipeline, current, tasks):
                 started=sum(dispatch.run_started(run) for run in history), counts=counts, members=members)
 
 
-def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list) -> dict:
+def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list, assignments: dict) -> dict:
     """Проход для панели: состав, состояние и то, чего он ждёт. Без прохода поля пустые."""
     if not current:
         return dict.fromkeys(("composition", "mode", "candidate", "request", "occupant", "lead", "detail", "pause"),
@@ -218,7 +225,7 @@ def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list) -> dict:
     state = current["state"]
     if state == "active" and current["proposal_id"]:
         state = "approved" if current["approved"] else "confirming"
-    composition = _composition(tasks_dir, pipeline, current, tasks)
+    composition = _composition(tasks_dir, pipeline, current, tasks, assignments)
     pause = current["pause"]
     if pause:
         # После остановленной задачи начнутся новые, если проходу есть что выдать.
@@ -231,7 +238,7 @@ def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list) -> dict:
             "detail": current["detail"]}
 
 
-def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished: list, assigned: set) -> tuple[dict, list]:
+def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished: list, assignments: dict) -> tuple[dict, list]:
     """Очередь To Do с открытым проходом и законченные проходы, где ещё есть поручения."""
     try:
         board = parse_board(tasks_dir / cfg["board_file"], pipeline)
@@ -245,8 +252,9 @@ def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished:
             for task in group["tasks"]:
                 tasks.append({key: task[key] for key in ("id", "title", "stalled", "paused", "blocked_by")
                               if key in task})
-    current, *finished = [_pass(tasks_dir, pipeline, item, tasks) for item in [current, *finished]]
+    current, *finished = [_pass(tasks_dir, pipeline, item, tasks, assignments) for item in [current, *finished]]
     # Взятая задача видна поручением, даже если её карточка ещё лежит в To Do.
+    assigned = {run["task_id"] for run in assignments.values()}
     tasks = [task for task in tasks if task["id"] not in assigned]
     stalled = sum(bool(task.get("stalled")) for task in tasks)
     return {**current, "tasks": tasks, "total": len(tasks), "available": len(tasks) - stalled,
@@ -299,9 +307,11 @@ def _executor_detail(run: dict, state: str, executor: dict) -> str | None:
     return None
 
 
-def _state(run: dict) -> str:
-    if run["question"]:
+def _state(run: dict, reply_delivery: str | None) -> str:
+    if run["question"] and not reply_delivery:
         return "question"
+    if reply_delivery == "failed":
+        return "reply_failed"
     reason = (run["recovery"] or {}).get("reason")
     if waits := dispatch.dispatch_limits.waits(run):
         return "limit_wait" if waits["kind"] == "limit" else waits["kind"]
@@ -313,15 +323,15 @@ def _state(run: dict) -> str:
         return "limit"
     if reason in {"approval", "input"}:
         return "input"
+    if reply_delivery == "pending":
+        return "reply_pending"
     if run["state"] == "ready" and run["return_state"] == "failed":
         return "return_failed"
     return run["state"]
 
 
 def _interrupted(run: dict) -> bool:
-    reason = (run["recovery"] or {}).get("reason")
-    return (reason in dispatch.RECOVERABLE or bool(run["state"] == "failed" and run["turn_id"])
-            or (run["state"] == "idle" and dispatch.turn_stopped(run)))
+    return dispatch.turn_interrupted(run, (run["recovery"] or {}).get("reason"))
 
 
 _ANSWERS = {"lead_reply": "Получен ответ через ведущего.", "reply": "Получен ответ с доски.",
@@ -635,7 +645,10 @@ def overview() -> dict:
             if run["kind"] != "local":
                 executor["label"] = dispatch_choice.label(run, observations.get(run["session_id"]))
             participants = [lead, executor]
-            state = _state(run)
+            reply = dispatch.reply_delivery_view(run)
+            state = _state(run, reply.get("reply_delivery"))
+            if reply and (executor["state"] == "waiting" or state in {"reply_failed", "interrupted", "stopped"}):
+                executor["state"] = "idle"
             for person in participants:
                 if person["state"] == "working" and (person["role"] != "executor" or state != "ready"):
                     working.add(person["session_id"])
@@ -651,6 +664,7 @@ def overview() -> dict:
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
                 **dispatch._dialogue_controls(run, task, pipeline, workspace["phase"] if workspace else None,
                                               dispatch.store.read_only(run["harness"])),
+                **reply,
             })
         if not autonomy and not assignments:
             continue
@@ -667,10 +681,10 @@ def overview() -> dict:
                     card = parse_task(tasks_dir, task_id)
                     titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
         transfers.update(titles=titles, leaders=leaders)
-        shown = {run["run_id"] for run in assignments}
+        shown = {run["run_id"]: run for run in assignments}
         listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
                                 [item for item in finished[path] if any(run["id"] in shown for run in item["taken"])],
-                                {run["task_id"] for run in assignments})
+                                shown)
         projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
                          "update_waiting": env_fitness.update_waiting(tasks_dir) if autonomy else None,
                          "runs": assignments, "queue": listed, "finished": passes})
