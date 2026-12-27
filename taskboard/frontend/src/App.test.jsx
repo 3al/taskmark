@@ -59,8 +59,35 @@ function mockNetwork({
         throw new Error(`Неожиданный запрос в тесте: ${url}`)
     }
   }))
-  return () => connection.onmessage({ data: 'changed' })
+  return (data = 'changed') => connection.onmessage({ data })
 }
+
+test('Сборка обновилась один раз на вкладку до следующей версии', async () => {
+  const send = mockNetwork({ active: project })
+  const meta = document.createElement('meta')
+  meta.name = 'taskboard-build'
+  meta.content = 'a'
+  document.head.append(meta)
+  try {
+    await act(async () => { render(<App />) })
+    const build = version => act(() => { send(JSON.stringify({ event: 'build', version })) })
+    const title = 'Сборка обновилась'
+    build('a')
+    expect(screen.queryByText(title)).toBeNull()
+    build('b')
+    build('c')
+    expect(screen.getAllByText(title)).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Перезагрузить' })).toBeTruthy()
+    fireEvent.click(screen.getByTitle('Закрыть'))
+    await waitFor(() => expect(screen.queryByText(title)).toBeNull())
+    build('c')
+    expect(screen.queryByText(title)).toBeNull()
+    build('d')
+    expect(screen.getByText(title)).toBeTruthy()
+  } finally {
+    meta.remove()
+  }
+})
 
 afterEach(() => {
   cleanup()

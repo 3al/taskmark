@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import json
+import time
 import mimetypes
 import os
 from pathlib import Path
@@ -2077,6 +2079,30 @@ def api_server_restart() -> dict:
 
 # --- SSE ---
 
+def _asset_ready(path: Path, size: int) -> bool:
+    actual = path.stat().st_size
+    if actual == size:
+        return True
+    # Git на Windows может заменить LF на CRLF при переносе сборки.
+    return (actual > size and path.suffix in (".js", ".css")
+            and len(path.read_bytes().replace(b"\r\n", b"\n")) == size)
+
+
+def build_version(dist: Path, previous: str | None = None) -> str | None:
+    """Версия готовой сборки. Во время записи и переноса файлы могут исчезать."""
+    try:
+        html = (dist / "index.html").read_text(encoding="utf-8")
+        version = re.search(r'<meta name="taskboard-build" content="([a-f0-9]+)">', html)
+        manifest = re.search(r'<!-- build-files (.+) -->\s*$', html)
+        if version and manifest and version[1] != previous:
+            files = json.loads(manifest[1])
+            if files and all(_asset_ready(dist / name, size) for name, size in files.items()):
+                return version[1]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
 @app.get("/api/events")
 async def api_events():
     """Поток событий (SSE): правки файлов задач и уведомления для доски."""
@@ -2085,7 +2111,16 @@ async def api_events():
     async def stream():
         try:
             yield "data: connected\n\n"
+            enabled = all((DIST_DIR.parent / name).is_dir() for name in ("src", "node_modules"))
+            previous = None
+            next_check = 0.0
             while not watcher.stopped.is_set():
+                if enabled and time.monotonic() >= next_check:
+                    current = await asyncio.to_thread(build_version, DIST_DIR, previous)
+                    next_check = time.monotonic() + 1
+                    if current and current != previous:
+                        previous = current
+                        yield "data: " + json.dumps({"event": "build", "version": current}) + "\n\n"
                 try:
                     msg = await asyncio.to_thread(q.get, timeout=1)
                     if msg == "shutdown":

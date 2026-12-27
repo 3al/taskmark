@@ -219,7 +219,7 @@ export const api = {
 }
 
 // Подписка на живые обновления (SSE)
-export function subscribeChanges(onChange, onUpdate, onNotice, onDismiss) {
+export function subscribeChanges(onChange, onUpdate, onNotice, onDismiss, onBuild) {
   const source = new EventSource('/api/events')
   let opened = false
   // Переподключение после обрыва (перезапуск сервера, сон машины): события,
@@ -244,6 +244,10 @@ export function subscribeChanges(onChange, onUpdate, onNotice, onDismiss) {
       // Отзыв: повод отпал, и карточки с этой меткой пора убрать. Едет тем
       // же каналом и отличается словом события — второго соединения ради
       // одного объекта заводить незачем
+      if (notice?.event === 'build') {
+        onBuild?.(notice.version)
+        return
+      }
       if (notice?.event === 'notice_dismiss') {
         if (notice.key) onDismiss?.(notice.key)
         return

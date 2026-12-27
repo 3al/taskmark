@@ -209,6 +209,8 @@ py tools/background_tests.py   # полный набор в фоне на вет
 cd taskboard/frontend && npm test   # только тесты компонентов (Vitest + jsdom)
 ```
 
+После пересборки открытая доска предлагает [перезагрузить страницу](docs/help/02-board.md#всплывающие-уведомления).
+
 ## Лицензия
 
 Версии новее 1.42.0 выходят под [Business Source License 1.1](LICENSE). Исходный код открыт для

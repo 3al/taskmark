@@ -171,6 +171,12 @@ function Notice({ notice, activeProject, lifetime, volume, visible, paused,
         <span className={`w-0.5 shrink-0 ${level.stripe}`} />
         <div className="min-w-0 flex-1 px-3 py-2">
           <div className={`text-[13px] font-medium ${level.title}`}>{notice.title}</div>
+          {notice.build && (
+            <button className="mt-1 text-xs underline hover:text-white"
+                    onClick={() => window.location.reload()}>
+              Перезагрузить
+            </button>
+          )}
           {notice.text && (
             <div className="mt-0.5 text-xs text-zinc-300 break-words">{notice.text}</div>
           )}
