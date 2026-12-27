@@ -115,7 +115,7 @@ class CodexFixture:
         self.threads[session] = {"cwd": str(cwd), "turns": [], "status": {"type": "idle"}}
         return session
 
-    def start_turn(self, session, prompt, *, message_id=None, permissions=None):
+    def start_turn(self, session, prompt, *, message_id=None, permissions=None, folders=()):
         if self.start_error:
             raise dispatch_codex.Rejected(self.start_error)
         self.sent.append((session, prompt))
@@ -132,7 +132,7 @@ class CodexFixture:
             raise dispatch_codex.Unavailable
         return turn_id
 
-    def consultation_permissions(self, session):
+    def consultation_permissions(self, session, folders=()):
         return {"sandboxPolicy": {"type": "workspaceWrite"}, "approvalPolicy": "on-request"}
 
     def start_consultation(self, session, message):

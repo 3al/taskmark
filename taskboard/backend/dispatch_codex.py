@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from importlib.util import module_from_spec, spec_from_file_location
 import os
 import re
@@ -29,7 +30,7 @@ REACTION_PREFIX = "Реакция на сообщение из карточки:
 CONSULTATION_SERVER = re.compile(r"^codex-[\w-]+/0\.177\.4(?:\s|$)")
 
 
-RULES_SUFFIX = (
+RULES = (
     "\n\n"
     "Сверь маршрут через tasks/set_status.py --list и прочитай AGENTS.md целиком с диска, "
     "даже если уведомление показало часть изменений. Используй актуальные навыки. "
@@ -37,6 +38,16 @@ RULES_SUFFIX = (
     "При проблеме окружения остановись и сообщи ведущему. Если чат не может применить "
     "действующие правила, объясни ведущему, почему нужна новая сессия."
 )
+RULES_SUFFIX = RULES + (
+    " Отказ песочницы на обычной команде поручения (карточка, общие папки, тесты, зависимости, сборка, снимок экрана, Git) "
+    "не относится к проблемам окружения: сам запроси разрешение Codex на эту команду и продолжай работу. "
+    "Команду, которой песочница уже мешала, сразу запускай с таким запросом. "
+    "Если разрешение отклонено, запросы запрещены или действие выходит за границы поручения, "
+    "не повторяй команду и не обходи отказ. Сохрани команду и причину для ведущего через "
+    "tasks/set_status.py dispatch blocked и остановись. Если запись недоступна, назови их последней репликой."
+)
+# Без последнего вида не узнать сообщение, которое отправила прежняя версия Taskmark.
+_SUFFIXES = ("", RULES_SUFFIX, RULES)
 
 
 def message_input(message: dict) -> str:
@@ -60,7 +71,7 @@ def message_input(message: dict) -> str:
 def is_message_input(item: dict, message: dict) -> bool:
     return item.get("type") == "userMessage" and (
         item.get("clientId") == message["id"] or any(
-            part.get("type") == "text" and part.get("text") in (message_input(message), message_input(message) + RULES_SUFFIX)
+            part.get("type") == "text" and part.get("text") in {message_input(message) + suffix for suffix in _SUFFIXES}
             for part in item.get("content", ())
         )
     )
@@ -69,7 +80,7 @@ def is_message_input(item: dict, message: dict) -> bool:
 def has_user_input(thread: dict, message: str) -> bool:
     return any(
         item.get("type") == "userMessage" and any(
-            part.get("type") == "text" and part.get("text") in (message, message + RULES_SUFFIX) for part in item.get("content", [])
+            part.get("type") == "text" and part.get("text") in {message + suffix for suffix in _SUFFIXES} for part in item.get("content", [])
         )
         for turn in thread.get("turns", [])
         for item in turn.get("items", [])
@@ -132,9 +143,26 @@ def agent_label(model: str | None, effort: str | None) -> str:
     return f"Codex ({details})"
 
 
+def with_folders(access: dict, folders: Iterable[Path]) -> dict | None:
+    """Права сессии с открытыми на запись папками. None — менять их не нужно или нельзя.
+
+    Дополняется только обычная запись в рабочую папку. Чтение, полный доступ и
+    собственный профиль выбрал человек, а профиль при такой замене пропал бы.
+    """
+    sandbox, profile = access.get("sandbox"), access.get("activePermissionProfile")
+    if not isinstance(sandbox, dict) or sandbox.get("type") != "workspaceWrite":
+        return None
+    if profile and not str(profile.get("id") or "").startswith(":"):
+        return None
+    opened = sandbox.get("writableRoots") or []
+    missing = [str(folder) for folder in folders if str(folder) not in opened]
+    return {**sandbox, "writableRoots": [*opened, *missing]} if missing else None
+
+
 class Codex:
     def __init__(self):
         self.models: dict[str, tuple[str | None, str | None]] = {}
+        self._started: dict[str, dict] = {}  # До первого хода служба не даёт перечитать права сессии.
 
     def _rpc(self, method: str, params: dict, *, with_pid=False, consultation=False):
         initialized = False
@@ -208,21 +236,40 @@ class Codex:
         response = self._rpc("thread/start", {"cwd": str(cwd)})
         session = response["thread"]["id"]
         self.models[session] = model_info(response)
+        self._started[session] = response
         return session
 
     def start_turn(self, session: str, prompt: str, *, message_id: str | None = None,
-                   permissions: dict | None = None) -> str:
+                   permissions: dict | None = None, folders: Iterable[Path] = ()) -> str:
         params = {"threadId": session, "input": [{"type": "text", "text": prompt}], **(permissions or {})}
         if message_id:
             params["clientUserMessageId"] = message_id
+        # Права, сохранённые перед консультацией, уже содержат общие папки.
+        policy = None if permissions else self._open_folders(session, folders)
+        if policy:
+            try:
+                return self._rpc("turn/start", {**params, "sandboxPolicy": policy})["turn"]["id"]
+            except Rejected:
+                pass  # Папки не приняты: исполнитель запросит разрешение на запись сам.
         return self._rpc("turn/start", params)["turn"]["id"]
 
-    def consultation_permissions(self, session: str) -> dict:
+    def _open_folders(self, session: str, folders: Iterable[Path]) -> dict | None:
+        """Права следующего хода. Читаются каждый раз: человек мог сменить их в самой сессии."""
+        if not folders:
+            return None
+        started = self._started.pop(session, None)
+        try:
+            access = self._rpc("thread/resume", {"threadId": session})
+        except (Rejected, Unavailable):
+            access = started or {}
+        return with_folders(access, folders)
+
+    def consultation_permissions(self, session: str, folders: Iterable[Path] = ()) -> dict:
         result = self._rpc("thread/resume", {"threadId": session}, consultation=True)
         sandbox, approval = result.get("sandbox"), result.get("approvalPolicy")
         if not isinstance(sandbox, dict) or not sandbox.get("type") or approval is None:
             raise Rejected("Codex не подтвердил исходные разрешения сессии.")
-        return {"sandboxPolicy": sandbox, "approvalPolicy": approval}
+        return {"sandboxPolicy": with_folders(result, folders) or sandbox, "approvalPolicy": approval}
 
     def start_consultation(self, session: str, message: dict) -> str:
         answer = f"answer_{message['id']}"

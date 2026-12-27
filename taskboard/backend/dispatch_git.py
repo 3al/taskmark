@@ -213,6 +213,20 @@ def provision(work: dict) -> None:
     _environment(cwd, tasks_dir, "provision")
 
 
+def shared_folders(cwd: Path, tasks_dir: Path) -> tuple[Path, ...]:
+    """Папка задач и волт, подключённые к рабочей копии ссылками.
+
+    Адреса берутся из проекта, а не из ссылок копии: ссылку может подменить исполнитель.
+    """
+    def shared(target: Path) -> bool:
+        try:
+            return _shared_link(cwd / target.name, target)
+        except (WorkspaceError, OSError):
+            return False
+
+    return tuple(target for target in (tasks_dir, tasks_dir.parent / scaffold.VAULT_DIR) if shared(target))
+
+
 def _is_ancestor(cwd: Path, older: str, newer: str) -> bool:
     return git(cwd, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 

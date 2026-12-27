@@ -3981,6 +3981,10 @@ def _decision_note(task_id: str) -> str:
             "Этой записи достаточно, второй раз о согласии не пиши")
 
 
+def _shared_folders(run: dict) -> tuple[Path, ...]:
+    return dispatch_git.shared_folders(Path(run["cwd"]), Path(run["tasks_dir"]))
+
+
 def _prompt(run: dict) -> str:
     task_id = run["task_id"]
     command = f"tasks/set_status.py dispatch"
@@ -4410,7 +4414,8 @@ class Worker:
         self.store.probe_limit(run)
         try:
             turn_id = self._agent(run).send(session, _prompt(run) + self.store.handover(run)
-                                              + self.store.environment_note(run_id, run["turn_id"]))
+                                              + self.store.environment_note(run_id, run["turn_id"]),
+                                              folders=_shared_folders(run))
         except Rejected:
             self._fail(run, f"{agent_name(run)} отклонил запуск хода.")
         except Unavailable:
@@ -4547,7 +4552,8 @@ class Worker:
             return stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
         self.store.probe_limit(run)
         try:
-            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action))
+            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
+                                            folders=_shared_folders(run))
         except SessionBusy:
             self.store.update_lead_action(action, "queued")  # Отправим, когда чат закончит свой ход.
         except Unavailable:
@@ -4957,7 +4963,7 @@ class Worker:
                 self.store.network_retried(run, turn_id)
             else:
                 turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
-                                                permissions=permissions)
+                                                permissions=permissions, folders=_shared_folders(run))
         except SessionBusy:
             self.store.update_lead_action(action, "queued")
         except Rejected as exc:
@@ -5015,7 +5021,8 @@ class Worker:
                 if not claimed:
                     continue
                 turn_id = self._agent(run).send(
-                    run["session_id"], message + self.store.environment_note(run["id"], run["turn_id"]))
+                    run["session_id"], message + self.store.environment_note(run["id"], run["turn_id"]),
+                    folders=_shared_folders(run))
             except SessionBusy:
                 self.store.set_reply_state(reply, "queued")
                 return True
@@ -5103,7 +5110,7 @@ class Worker:
         session_id = run["session_id"]
         if not snapshot.loaded or not self.store.consultation_permissions(run["id"]):
             try:
-                permissions = self._agent(run).consultation_permissions(session_id)
+                permissions = self._agent(run).consultation_permissions(session_id, _shared_folders(run))
                 self.store.save_consultation_permissions(run["id"], permissions)
             except Rejected as exc:
                 self.store.update_message(message, "failed", detail=str(exc))
@@ -5162,7 +5169,8 @@ class Worker:
         if not active:
             message = {**message, "text": message["text"] + self.store.environment_note(run["id"], turn.id)}
         try:
-            turn_id = self._agent(run).send_message(session_id, message, turn.id if active else None)
+            turn_id = self._agent(run).send_message(session_id, message, turn.id if active else None,
+                                                    folders=_shared_folders(run))
         except (Rejected, NotSent):
             self.store.update_message(message, "queued")
             return False  # Состояние хода перечитывается при следующей итерации.
