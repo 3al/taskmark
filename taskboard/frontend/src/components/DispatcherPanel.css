@@ -743,6 +743,7 @@
   font-size: 12px;
   line-height: 1;
 }
+.dispatcher-mode.dispatcher-update { color: var(--amber); }
 .dispatcher-update-files { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 .dispatcher-mode {
   display: flex;
