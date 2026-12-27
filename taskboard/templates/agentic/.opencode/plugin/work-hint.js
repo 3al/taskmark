@@ -27,16 +27,17 @@ const PYTHONS = process.platform === "win32"
   ? ["py", "python", "python3"]
   : ["python3", "python"]
 
-function askScript(root) {
+function askScript(root, command) {
   const script = join(root, "tasks", "set_status.py")
   if (!existsSync(script)) return ""
   for (const python of PYTHONS) {
     // Просим скрипт печатать UTF-8: на Windows он иначе ответит в кодировке
     // консоли, и русская подсказка приедет кракозябрами
     const done = spawnSync(python, [script, "--work-hint"], {
+      input: command,
       encoding: "utf8",
       timeout: 20000,
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", TASKMARK_HINT_STDIN: "1" },
     })
     if (done.error || done.status !== 0 || !done.stdout) continue
     try {
@@ -69,9 +70,10 @@ export default Plugin.define({
     await ctx.tool.hook("execute.after", (event) => {
       if (event.status !== "completed") return
       if (event.tool !== "shell") return
-      if (!OUTBOUND.test(String(event.input?.command || ""))) return
+      const command = String(event.input?.command || "")
+      if (!OUTBOUND.test(command)) return
 
-      const hint = askScript(root)
+      const hint = askScript(root, command)
       if (!hint) return
 
       // Дописываем к результату инструмента: агент читает его сразу за вызовом

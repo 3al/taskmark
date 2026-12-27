@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -62,6 +63,16 @@ class WorkHintTest(Project):
 
         self.assertEqual({"TASK-003", "TASK-004"}, set(answer["in_work"]))
 
+    def test_message_options(self):
+        for command, expected in [
+            ('git commit -am"TASK-007" -- TASK-008', {"TASK-007"}),
+            ('git commit --message "TASK-008"\ngit commit -mTASK-009', {"TASK-008", "TASK-009"}),
+            ('git commit -m "незавершённая строка', set()),
+            ('git commit -- -m TASK-009', set()),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(expected, self.mod.commit_task_ids(command))
+
     def test_cli_returns_json_and_zero(self) -> None:
         """Хук зовёт срез командой: ответ разбирается, код возврата не пугает среду."""
         self.make("TASK-005", status="development", section="## Development")
@@ -75,8 +86,46 @@ class WorkHintTest(Project):
         self.assertEqual(["TASK-005"], json.loads(done.stdout)["in_work"])
 
 
-class ClaudeHookTest(Project):
+class HintCases:
+    def test_legacy_script(self):
+        self.tasks.joinpath("set_status.py").write_text(
+            'import sys\nassert sys.argv[1:] == ["--work-hint"]\n'
+            'print(\'{"hint":"legacy"}\')\n', encoding="utf-8")
+        self.assertIn("legacy", self.context("git commit -m TASK-001"))
+
+    def test_selection(self):
+        for i, blocker in enumerate(["~", "~", "~", "TASK-001", "TASK-006"], 1):
+            path = self.make(f"TASK-{i:03}", status="development",
+                             section="## Development", blocked_by=blocker)
+            if i == 3:
+                self.mod._set_fields(path, {"paused": "ждём"})
+        self.make("TASK-006", status="completed")
+        all_active = [1, 2, 5]
+        for command, expected in [
+            ('git add tasks/TASK-002-x && git commit -m "TASK-001" && git push', [1]),
+            ("git commit -m TASK-003 -m 'TASK-004 TASK-006 TASK-999'", []),
+            ("git commit --message=TASK-002 -m TASK-002; git commit -m TASK-005", [2, 5]),
+            ("git commit -m \"$(cat <<'EOF'\nтекст\nTASK-002\nEOF\n)\"", [2]),
+            ("git commit -m @'\nтекст\nTASK-001\n'@", [1]),
+            ("git commit -F TASK-002.txt", all_active),
+            ("git commit", all_active),
+            ("git commit -m 'правка' -- TASK-002", all_active),
+            ("git push origin TASK-001", all_active),
+            ("gh pr create", []),
+            ("glab mr create", []),
+        ]:
+            with self.subTest(command=command):
+                context = self.context(command)
+                self.assertEqual([f"TASK-{n:03}" for n in expected],
+                                 re.findall(r"TASK-\d+", context))
+                self.assertEqual(bool(expected), "handoff-task" in context)
+
+
+class ClaudeHookTest(HintCases, Project):
     """Обработчик Claude Code отдаёт подсказку как additionalContext."""
+
+    def context(self, command):
+        return self.call(command).get("hookSpecificOutput", {}).get("additionalContext", "")
 
     CFG = PLAIN_CFG
 
@@ -123,6 +172,11 @@ class ClaudeHookTest(Project):
         answer = self.call("git push")
 
         self.assertNotIn("permissionDecision", json.dumps(answer))
+
+
+class CodexHookTest(ClaudeHookTest):
+    def hook_path(self):
+        return AGENTIC / ".codex" / "hooks" / "work-hint.py"
 
 
 class DeliveryTest(Project):
@@ -206,8 +260,11 @@ class OpencodePluginTest(unittest.TestCase):
 
 
 @unittest.skipUnless(NODE, "node не найден — поведение плагина не проверить")
-class OpencodeV2BehaviourTest(Project):
+class OpencodeV2BehaviourTest(HintCases, Project):
     """V2-хук получает один event и дописывает подсказку в его результат."""
+
+    def context(self, command):
+        return self.call(command, {"content": ""})["content"]
 
     CFG = PLAIN_CFG
 
