@@ -20,7 +20,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from run_trace import mask
+from run_trace import KINDS, mask
 
 MAP = "map.json.gz"
 # Сколько уже существующих тестов проверяют каждую изменённую строку. В опыте TASK-483 на
@@ -32,6 +32,11 @@ SEVERAL = 5
 # в секундах. На восьми процессах это около 15 секунд. Из 25 поломок правкой в одну строку
 # выбор ловил 19 без добора и не меньше 23 с ним, больший добор ничего не добавлял.
 EXTRA = 100.0
+# Функцию вроде обновления базы выполняют сотни тестов, и почти все одинаково: дешёвые из них
+# ошибку в редком случае не ловят. Если одним путём её проходит не меньше этой доли тестов,
+# к выбору добавляются по `SEVERAL` тестов с каждого другого пути. Для любой функции так
+# делать дорого: правка диспетчера выходила бы за бюджет.
+USUAL = 0.9
 # От этих файлов зависят все тесты сразу
 COMMON = {"taskboard/requirements.txt", "taskboard/tests/__init__.py", "tools/run_trace.py"}
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -68,7 +73,8 @@ def load_map(shared: Path | None) -> dict:
     try:
         found = json.loads(gzip.decompress((shared / MAP).read_bytes()))
         for test in found["tests"].values():
-            test["lines"] = {name: int(bits, 16) for name, bits in test["lines"].items()}
+            for kind in KINDS:  # направлений ветвлений в карте может не быть
+                test[kind] = {name: int(bits, 16) for name, bits in test.get(kind, {}).items()}
         return found
     except FileNotFoundError:
         raise Unknown("карты связей ещё нет, её запишет полный прогон") from None
@@ -276,10 +282,15 @@ class Selection:
                 if deploying := {test for test, links in self.known.items() if name in links["deployed"]}:
                     found.append(deploying)
                 units += found
-                linked |= set().union(*found) if found else set()
-            if not linked and status != "A":
+                linked |= set().union(*found, self.changed_tests(name))
+            if not linked and status != "A" and not self.only_grew(name):
                 self.loose.append(name)
+        self.unusual()
         self.cover(units)
+
+    def only_grew(self, name: str) -> bool:
+        """В код только добавили строки. Прежним тестам их не выполнить, а невыполненные назовёт конец прогона."""
+        return name.endswith(".py") and not any(count for _, count, _, _ in self.change.hunks(name))
 
     def readers(self, name: str, status: str) -> set[str]:
         """Тесты, связанные с файлом целиком: прочитали его или запустили в его папке программу."""
@@ -294,6 +305,23 @@ class Selection:
                     or modules and any(item in lines for item in modules)):
                 found.add(test)
         self.add(found, "читают изменённые файлы")
+        return found
+
+    def changed_tests(self, name: str) -> set[str]:
+        """Новые тесты файла и те, чьё тело стало другим."""
+        if not name.startswith("taskboard/tests/") or not (text := self.change.current(name)):
+            return set()
+        old, found = self.source(name), set()
+        before = {item[3]: item for item in old.functions} if old else {}
+        module = name.removeprefix("taskboard/").removesuffix(".py").replace("/", ".")
+        for *_, title, node in Source(text).functions:
+            was = before.get(title)
+            if title.rpartition(".")[2].startswith("test") and not (was and ast.dump(was[4]) == ast.dump(node)):
+                found.add(f"{module}.{title}")
+                if was:  # тест базового класса идёт под именами наследников
+                    found |= self.at(name, was[0], was[2])
+        found &= set(self.ids)
+        self.add(found, "новые или изменённые")
         return found
 
     # --- Изменённые строки ---
@@ -331,10 +359,9 @@ class Selection:
             if count:
                 lines = [line for line in range(start, start + count) if not old.blank(line)]
             else:
-                # Вставка: её выполнят тесты, проходящие рядом в той же функции
-                near = new.function(first) if new else None
-                lines = [line for line in (start, start + 1) if near and not old.blank(line)
-                         and (found := old.function(line)) and found[3] == near[3]]
+                lines = []
+            if not lines and new and any(not new.blank(line) for line in range(first, first + size)):
+                lines = self.beside(old, new, start, count, first)
             for line in lines:
                 self.place(name, old, new, line, spans, names)
             if new:
@@ -353,6 +380,20 @@ class Selection:
             if tests:
                 units.append(tests)
         return units
+
+    @staticmethod
+    def beside(old: Source, new: Source, start: int, count: int, first: int) -> list[int]:
+        """Прежние строки рядом со вставкой: код с обеих сторон в той же функции или перечень, в который она попала."""
+        after = start + max(count, 1)
+        near = new.function(first)
+        if near is None:
+            return [start] if any(begin <= start < end and not isinstance(node, ast.ClassDef)
+                                  for begin, end, _, node in old.outer) else []
+        same = next((found for line in (start, after) if (found := old.function(line)) and found[3] == near[3]), None)
+        if same is None:
+            return []
+        sides = range(min(start, same[2]), same[0] - 1, -1), range(max(after, same[0]), same[2] + 1)
+        return [line for side in sides if (line := next((line for line in side if not old.blank(line)), None))]
 
     def place(self, name: str, old: Source, new: Source | None, line: int, spans: set, names: set) -> None:
         function = old.function(line)
@@ -458,6 +499,22 @@ class Selection:
                 break
             self.why[test] = reason
 
+    def unusual(self) -> None:
+        """Тесты, которые проходят изменённую функцию не так, как почти все остальные."""
+        for name, start, end in sorted(self.touched):
+            wanted = translate(self.moves[name], start, end)
+            paths = defaultdict(list)
+            for test, bits in self.places[name].items():
+                if bits & wanted:
+                    paths[tuple(self.known[test][kind].get(name, 0) & wanted for kind in KINDS)].append(test)
+            usual = max(paths.values(), key=len)
+            if len(usual) < USUAL * sum(map(len, paths.values())):
+                continue
+            for tests in paths.values():
+                if tests is not usual:
+                    tests.sort(key=lambda test: (self.known[test]["time"], test))
+                    self.add(tests[:self.several], "проходят изменённую функцию не так, как почти все")
+
     def varied(self, tests: set[str]):
         """Остальные тесты изменённых мест: вперёд те, что проходят изменённые функции иначе, чем уже выбранные."""
         paths: dict[str, set] = {test: set() for test in tests}
@@ -530,5 +587,5 @@ def ranges(lines: list[int]) -> str:
 
 def pack(found: dict) -> dict:
     """Связи теста в виде, пригодном для передачи и записи."""
-    return {"lines": {name: hex(mask(numbers)) for name, numbers in found["lines"].items()},
+    return {**{kind: {name: hex(mask(numbers)) for name, numbers in found[kind].items()} for kind in KINDS},
             **{key: sorted(found[key]) for key in ("reads", "deployed", "dirs", "whole", "folders")}, "unknown": found["unknown"]}

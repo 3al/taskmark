@@ -74,8 +74,8 @@ GRACE = 2.0     # сколько ждать стек после срока за�
 class Links:
     """Что выполнил и прочитал тест, вместе с подготовкой его модуля и класса."""
 
-    def __init__(self, root: str, folder: str) -> None:
-        run_trace.install(folder, root)
+    def __init__(self, root: str, folder: str, paths: bool) -> None:
+        run_trace.install(folder, root, paths)
         self.folder, self.number = folder, 0
         self.next()
         self.tracer = run_trace.Tracer(root, 3)
@@ -94,11 +94,12 @@ class Links:
 
     @staticmethod
     def join(*parts: dict) -> dict:
-        lines: dict[str, set] = {}
-        for part in parts:
-            for name, numbers in part.get("lines", {}).items():
-                lines.setdefault(name, set()).update(numbers)
-        return {"lines": lines, "unknown": next((part["unknown"] for part in parts if part.get("unknown")), None),
+        code: dict[str, dict[str, set]] = {kind: {} for kind in run_trace.KINDS}
+        for kind, files in code.items():
+            for part in parts:
+                for name, numbers in part.get(kind, {}).items():
+                    files.setdefault(name, set()).update(numbers)
+        return {**code, "unknown": next((part["unknown"] for part in parts if part.get("unknown")), None),
                 **{key: set().union(*(part.get(key, ()) for part in parts))
                    for key in ("reads", "deployed", "dirs", "whole", "folders")}}
 
@@ -179,7 +180,7 @@ def describe(test) -> dict:
     }
 
 
-def worker(conn, top: str, log: str, hang: float, links_folder: str | None) -> None:
+def worker(conn, top: str, log: str, hang: float, links_folder: str | None, paths: bool) -> None:
     """Выполнять части набора, пока ведущий их присылает."""
     if os.name != "nt":
         os.setsid()
@@ -195,7 +196,7 @@ def worker(conn, top: str, log: str, hang: float, links_folder: str | None) -> N
         faulthandler.dump_traceback_later(hang, file=out)
 
     loader = unittest.TestLoader()
-    links = Links(str(Path(top).parent), links_folder) if links_folder else None
+    links = Links(str(Path(top).parent), links_folder, paths) if links_folder else None
     while (names := conn.recv()) is not None:
         watch()
         if names == "collect":
@@ -218,14 +219,14 @@ def worker(conn, top: str, log: str, hang: float, links_folder: str | None) -> N
 class Worker:
     """Дочерний процесс прогона вместе со всем, что запустили его тесты."""
 
-    def __init__(self, args, scratch: str, links: bool = False) -> None:
+    def __init__(self, args, scratch: str, links: bool = False, paths: bool = False) -> None:
         self.hang = args.hang
         handle, self.log = tempfile.mkstemp(suffix=".log", dir=scratch)
         os.close(handle)
         folder = tempfile.mkdtemp(prefix="links-", dir=scratch) if links else None
         self.conn, child = multiprocessing.Pipe()
         self.process = multiprocessing.get_context("spawn").Process(
-            target=worker, args=(child, str(args.top), self.log, args.hang, folder))
+            target=worker, args=(child, str(args.top), self.log, args.hang, folder, paths))
         self.process.start()
         child.close()
 
@@ -273,6 +274,7 @@ class Run:
         self.skips: dict[str, str] = {}
         self.workers: set[Worker] = set()
         self.tracing = False
+        self.paths = False  # записывать и направления ветвлений: они нужны только карте
         self.links: dict[str, dict] = {}   # тест: что он выполнил и прочитал
         self.loaded: dict[str, int] = {}   # строки, выполненные при импорте модулей
         self.loads: dict[str, set] = {}    # модуль: файлы, прочитанные при импорте
@@ -284,7 +286,7 @@ class Run:
         self.started = self.printed = time.monotonic()
 
     def spawn(self) -> Worker:
-        found = Worker(self.args, self.scratch, self.tracing)
+        found = Worker(self.args, self.scratch, self.tracing, self.paths)
         with self.lock:
             self.workers.add(found)
         return found
@@ -479,6 +481,7 @@ def check(args, state: Run, root: Path, shared: Path | None) -> int:
             commit = clean_commit(root, args.background) if shared else None
         args.budget = args.budget or (BUDGET if selection else FULL_BUDGET)
         state.tracing = hasattr(sys, "monitoring") and bool(selection or commit)
+        state.paths = bool(commit)
     if not everything or args.names and not found:
         print("Тесты не найдены.")
         return 1

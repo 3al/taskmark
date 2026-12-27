@@ -4,6 +4,10 @@
 запускает. Строки считает `sys.monitoring` (Python 3.12+): каждая сообщает о себе
 один раз за тест, поэтому прогон почти не замедляется.
 
+Строк мало, когда тест проходит функцию дважды: вызов на новой базе выполняет все
+строки, и второй, на старой, их не прибавляет. Поэтому для карты записывается ещё,
+в какую сторону пошло каждое ветвление. Сообщает об этом не всякий Python.
+
 Скрипты `tasks/*.py` тесты копируют во временную папку. Такая копия узнаётся по
 содержимому, и её строки засчитываются шаблону.
 """
@@ -13,9 +17,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+from functools import partial
 
 FOLDER = "TASKMARK_TRACE"       # куда дочерняя программа кладёт свою запись
 ROOT = "TASKMARK_TRACE_ROOT"    # папка репозитория, строки которого считаем
+PATHS = "TASKMARK_TRACE_PATHS"  # записывать ли направления ветвлений
+KINDS = ("lines", "left", "right")  # выполненные строки и ветвления, прошедшие в каждую сторону
 # Эти программы не читают код проекта: связывать с ними тест не нужно
 NEUTRAL = {"git", "taskkill", "tasklist", "wmic", "ps", "kill"}
 # Копирование скрипта этим модулем не делает тест читателем скрипта
@@ -36,12 +43,19 @@ class Tracer:
         monitoring.use_tool_id(tool, "taskmark")
         monitoring.register_callback(tool, monitoring.events.LINE, self.line)
         monitoring.register_callback(tool, monitoring.events.PY_START, self.enter)
-        monitoring.set_events(tool, monitoring.events.LINE | monitoring.events.PY_START)
+        events = monitoring.events.LINE | monitoring.events.PY_START
+        self.places: dict = {}  # код: строка каждой его инструкции
+        if os.environ.get(PATHS) and hasattr(monitoring.events, "BRANCH_LEFT"):
+            for kind, event in (("left", monitoring.events.BRANCH_LEFT), ("right", monitoring.events.BRANCH_RIGHT)):
+                monitoring.register_callback(tool, event, partial(self.branch, kind))
+                events |= event
+        monitoring.set_events(tool, events)
         self.watch_imports()
         sys.addaudithook(self.audit)
 
     def clear(self) -> None:
         self.lines: dict[str, set] = {}
+        self.sides: dict[str, dict[str, set]] = {"left": {}, "right": {}}
         self.reads: set[str] = set()
         self.deployed: set[str] = set()  # скрипты, которые код проекта взял для установки
         self.dirs: set[str] = set()
@@ -49,7 +63,7 @@ class Tracer:
 
     def take(self) -> dict:
         """Записанное с прошлого вызова. Каждая строка снова сообщит о себе."""
-        found = {"lines": self.lines, "reads": self.reads, "deployed": self.deployed, "dirs": self.dirs, "programs": self.programs}
+        found = {"lines": self.lines, **self.sides, "reads": self.reads, "deployed": self.deployed, "dirs": self.dirs, "programs": self.programs}
         self.clear()
         sys.monitoring.restart_events()
         return found
@@ -115,6 +129,15 @@ class Tracer:
     def enter(self, code, offset: int):
         """Вход в функцию: тело в одну строку с `def` отдельного события не даёт."""
         return sys.monitoring.DISABLE if code.co_name == "<module>" else self.line(code, code.co_firstlineno)
+
+    def branch(self, kind: str, code, offset: int, target: int):
+        name = self.names.get(code.co_filename)
+        if name and not self.loading:
+            if code not in self.places:
+                self.places[code] = [place[0] for place in code.co_positions()]
+            if number := self.places[code][offset // 2]:  # инструкция занимает два байта
+                self.sides[kind].setdefault(name, set()).add(number)
+        return sys.monitoring.DISABLE
 
     def watch_imports(self) -> None:
         from importlib.machinery import SourceFileLoader
@@ -244,7 +267,7 @@ def child() -> None:
     atexit.register(save)
 
 
-def install(folder: str, root: str) -> None:
+def install(folder: str, root: str, paths: bool) -> None:
     """Подключить запись ко всем программам на Python, которые запустит этот процесс."""
     hook = os.path.join(folder, "hook")
     os.makedirs(hook, exist_ok=True)
@@ -253,6 +276,7 @@ def install(folder: str, root: str) -> None:
                    f"s = u.spec_from_file_location('taskmark_run_trace', {os.path.abspath(__file__)!r})\n"
                    "m = u.module_from_spec(s); s.loader.exec_module(m); m.child()\n")
     os.environ[ROOT] = root
+    os.environ[PATHS] = "1" if paths else ""
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [hook, os.environ.get("PYTHONPATH")]))
 
 
@@ -264,8 +288,9 @@ def collect(found: dict, folder: str) -> dict:
             with open(os.path.join(folder, name), encoding="utf-8") as file:
                 part = json.load(file)
             finished.append(part["command"])
-            for path, numbers in part["lines"].items():
-                found["lines"].setdefault(path, set()).update(numbers)
+            for kind in KINDS:
+                for path, numbers in part[kind].items():
+                    found[kind].setdefault(path, set()).update(numbers)
             for key in ("reads", "deployed", "dirs"):
                 found[key].update(part[key])
             # Что запустила сама программа, связываем хотя бы с её кодом
