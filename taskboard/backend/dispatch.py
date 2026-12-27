@@ -36,7 +36,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 23
+SCHEMA = 24
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -191,6 +191,18 @@ def assignment_open(pipeline: Pipeline, stage: str, state: str) -> bool:
     if is_terminal(pipeline, stage) or (review and pipeline.is_forward(review, stage)):
         return False
     return state != "ready" or stage == review
+
+
+def queue_executor(queue) -> str:
+    return queue["executor_harness"] or queue["lead_harness"]
+
+
+def _queue_access(tasks_dir: Path, executor: str) -> str:
+    if executor not in ADAPTERS:
+        return f"Исполнитель {HARNESS_NAMES[executor]} пока недоступен."
+    if not ADAPTERS[executor].trusted(tasks_dir.parent):
+        return f"{HARNESS_NAMES[executor]} не доверяет папке проекта."
+    return ""
 
 
 class Store:
@@ -504,6 +516,10 @@ class Store:
                     db.execute(f"ALTER TABLE dispatch_runs ADD COLUMN {column} TEXT")
             if "requested_model" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_participants)")}:
                 db.execute("ALTER TABLE dispatch_participants ADD COLUMN requested_model TEXT")
+        if version < 24:
+            # Пустой выбор следует за ведущим, в том числе при передаче прохода.
+            if "executor_harness" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_queues)")}:
+                db.execute("ALTER TABLE dispatch_queues ADD COLUMN executor_harness TEXT NOT NULL DEFAULT ''")
         # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
         db.execute(f"""
             CREATE TRIGGER dispatch_expire_messages
@@ -1094,13 +1110,13 @@ class Store:
     @staticmethod
     def _queue_pause(db, queue) -> dict | None:
         """До какого времени проход ждёт лимита и какая задача продолжится первой."""
-        hold = Store._limit_hold(db, queue["lead_harness"])
+        hold = Store._limit_hold(db, queue_executor(queue))
         if queue["state"] != "active" or not hold or hold["probing"]:
             return None
         first = db.execute(f"""
             SELECT task_id FROM dispatch_runs WHERE tasks_dir = ? AND harness = ? AND {WAITS_LIMIT}
                 AND kind = 'development' AND next_probe IS NOT NULL ORDER BY id LIMIT 1
-        """, (queue["tasks_dir"], queue["lead_harness"])).fetchone()
+        """, (queue["tasks_dir"], queue_executor(queue))).fetchone()
         return {"until": hold["until"], "known": bool(hold["known"]), "task_id": first and first["task_id"]}
 
     @staticmethod
@@ -2223,6 +2239,7 @@ class Store:
             "id": queue["id"], "mode": queue["mode"], "state": state, "detail": queue["detail"],
             "max_tasks": queue["max_tasks"], "allowed_task_ids": json.loads(queue["task_ids"]),
             "started": sum(run_started(run) for run in history), "proposal": proposal,
+            "executor": HARNESS_NAMES[queue_executor(queue)],
             "limit": Store._queue_pause(db, queue),
             "current": ({"task_id": current["task_id"], **snapshot(current),
                          "recovery": Store._recovery_view(db, current)} if current else None),
@@ -2248,15 +2265,15 @@ class Store:
         """Проход, из-за которого отдельную задачу сейчас не выдать. Ждущий свою задачу или лимит не мешает."""
         queue = Store._open_queue(db, tasks_dir)
         if (queue and queue["state"] == "active" and queue["current_run"] is None and queue["candidate"] is None
-                and (Store._awaited_in_queue(db, queue["id"]) or Store._limit_hold(db, queue["lead_harness"]))):
+                and (Store._awaited_in_queue(db, queue["id"]) or Store._limit_hold(db, queue_executor(queue)))):
             return None
         return queue
 
     def start_queue(self, tasks_dir: Path, source: str, request_id: str, mode: str, task_ids: list[str],
                     max_tasks: int | None, text: str, context: str, constraints: str,
-                    lead_harness: str = DEFAULT_HARNESS) -> dict:
+                    lead_harness: str = DEFAULT_HARNESS, executor_harness: str = "") -> dict:
         scope = json.dumps(task_ids)
-        arguments = (mode, scope, max_tasks, text, context, constraints)
+        arguments = (mode, scope, max_tasks, text, context, constraints, executor_harness)
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             queue = db.execute("""
@@ -2264,7 +2281,7 @@ class Store:
             """, (str(tasks_dir), source, request_id)).fetchone()
             if queue:
                 if arguments != tuple(queue[key] for key in
-                                      ("mode", "task_ids", "max_tasks", "request", "context", "constraints")):
+                                      ("mode", "task_ids", "max_tasks", "request", "context", "constraints", "executor_harness")):
                     raise DispatchError("Этот идентификатор уже использован для другого запроса.")
                 return self._queue_view(db, queue)
             waiting = self._open_queue(db, tasks_dir)
@@ -2274,13 +2291,16 @@ class Store:
                 raise DispatchError("Для проекта уже есть незавершённый проход по очереди.")
             if not enabled(tasks_dir) or not ADAPTERS[lead_harness].trusted(tasks_dir.parent):
                 raise DispatchError("Включите автономность и откройте чат в доверенной папке проекта.")
+            reason = _queue_access(tasks_dir, executor_harness or lead_harness)
+            if reason:
+                raise DispatchError(reason, 403)
             if waiting:
                 task_id = self._awaited_in_queue(db, waiting["id"])["task_id"]
                 self._finish_queue(db, waiting, f"Начат новый проход. {task_id} продолжится отдельным поручением.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
-                                             mode, task_ids, max_tasks, request, context, constraints)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                             mode, task_ids, max_tasks, request, context, constraints, executor_harness)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (str(tasks_dir), lead_harness, source, request_id, *arguments))
             return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?",
                                                    (item.lastrowid,)).fetchone())
@@ -2459,8 +2479,12 @@ class Store:
                 return
             if current:
                 db.execute("UPDATE dispatch_queues SET current_run = NULL WHERE id = ?", (queue_id,))
-            if not registry.find_project(tasks_dir) or not enabled(tasks_dir) or not ADAPTERS[queue["lead_harness"]].trusted(tasks_dir.parent):
-                detail = "Выдача приостановлена. Проверьте регистрацию проекта, автономность и доверие в Codex."
+            executor = queue_executor(queue)
+            reason = ("Проверьте регистрацию проекта и автономность."
+                      if not registry.find_project(tasks_dir) or not enabled(tasks_dir)
+                      else _queue_access(tasks_dir, executor))
+            if reason:
+                detail = f"Выдача приостановлена. {reason}"
                 db.execute("UPDATE dispatch_queues SET state = 'paused', detail = ? WHERE id = ?",
                            (detail, queue_id))
                 self._queue_event(db, queue_id, "queue_paused", detail)
@@ -2471,7 +2495,7 @@ class Store:
             if not candidate:
                 self._end_queue(db, queue, "В To Do нет доступных задач в заданных границах.")
                 return
-            if self._limit_hold(db, queue["lead_harness"]):
+            if self._limit_hold(db, executor):
                 # Предложение и согласие сохраняются, запуск ждёт лимита.
                 if queue["detail"]:
                     db.execute("UPDATE dispatch_queues SET detail = NULL WHERE id = ?", (queue_id,))
@@ -2500,7 +2524,7 @@ class Store:
             scope = f"В этом поручении разрешена только задача {task_id}. Передай её на индивидуальную проверку."
             run = self._enqueue(db, tasks_dir, task_id, queue["source_session_id"], f"Возьми {task_id}.",
                                 queue["context"], f"{scope}\n{queue['constraints']}".strip(), work, queue_id=queue_id,
-                                lead_harness=queue["lead_harness"])
+                                lead_harness=queue["lead_harness"], harness=executor)
             db.execute("""
                 UPDATE dispatch_queues SET current_run = ?, candidate = NULL, proposal_id = NULL, approved = 0, detail = NULL
                 WHERE id = ?
@@ -3794,7 +3818,9 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
                   allowed_task_ids: list[str] | None = None, max_tasks: int | None = None,
                   proposal_id: int | None = None, run_id: int | None = None, turn_id: str = "",
                   text: str = "", context: str = "", constraints: str = "",
-                  harness: str = DEFAULT_HARNESS) -> dict:
+                  harness: str = DEFAULT_HARNESS, executor_harness: str = "") -> dict:
+    if executor_harness and operation != "start":
+        raise DispatchError("Среду исполнителя выбирают при запуске. Завершите проход и начните новый.", 400)
     if harness not in LEAD_HARNESSES:
         raise DispatchError(f"Ведущий чат в {HARNESS_NAMES[harness]} пока недоступен. Откройте Codex или Claude Code.", 403)
     if not source.strip():
@@ -3809,7 +3835,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
             raise DispatchError("Укажите режим и текст поручения. Для одной задачи предел равен одному.", 400)
         attach_lead(harness, source, tasks_dir)
         queue = store.start_queue(tasks_dir, source, request_id, mode, ids, 1 if mode == "once" else max_tasks,
-                                  text, context, constraints, harness)
+                                  text, context, constraints, harness, executor_harness)
     else:
         if operation != "status" and queue_id is None:
             raise DispatchError("Укажите номер прохода из его текущего состояния.", 400)

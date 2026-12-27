@@ -272,6 +272,7 @@ function QueuePass({ pass, runs, onOpen, onShowQueue, children }) {
             {pass.request && <span className="dispatcher-pass-request">Исходная просьба: {pass.request}</span>}
             {QUEUE_MODES[pass.mode][1]}
           </Hint>
+          {pass.executor_label && <span>Исполнитель — {pass.executor_label}</span>}
         </div>
         {!all_tasks && (
           <div role="group" aria-label="Состояния задач прохода" className="dispatcher-pass-bar">
@@ -558,12 +559,13 @@ function groupByLead(project, passes) {
   return [...groups.values()]
 }
 
-function LeadPass({ pass: { composition, state, candidate } }) {
+function LeadPass({ pass: { composition, state, candidate, executor_label } }) {
   const progress = composition.all_tasks ? `запусков: ${composition.started}`
     : `${composition.counts.accepted} из ${composition.members.length} принято`
   const status = state === 'confirming' ? ` · Ожидает подтверждения ${candidate || ''}`
     : state === 'paused' ? ' · Приостановлен' : ''
-  return <span className="dispatcher-leader-activity">Проход №{composition.id} · {progress}{status}</span>
+  const executor = executor_label ? ` · Исполнитель — ${executor_label}` : ''
+  return <span className="dispatcher-leader-activity">Проход №{composition.id} · {progress}{status}{executor}</span>
 }
 
 function LeadGroup({ group, project, transfer, onTransfer, children }) {

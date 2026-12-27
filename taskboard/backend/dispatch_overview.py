@@ -133,7 +133,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
         """) if dispatch.Store._returned_to_work(db, row["id"])]
         queues, finished = {}, defaultdict(list)
         for row in db.execute(f"""
-            SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, source_session_id, mode, state, detail, candidate,
+            SELECT id, tasks_dir, task_ids, max_tasks, lead_harness, executor_harness, source_session_id, mode, state, detail, candidate,
                    proposal_id, approved, current_run, request
             FROM dispatch_queues queue WHERE state <> 'finished' OR id IN ({','.join('?' * len(returned))}) OR (mode <> 'once' AND EXISTS (
                 SELECT 1 FROM dispatch_runs run WHERE run.queue_id = queue.id AND run.state NOT IN ('paused', 'closed')
@@ -232,7 +232,9 @@ def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list, assignme
         free = {task["id"] for task in tasks if not task.get("stalled")}
         pause = {**pause, "more": (current["max_tasks"] is None or len(current["history"]) < current["max_tasks"])
                  and any(task["state"] == "waiting" and task["id"] in free for task in composition["members"])}
-    return {"composition": composition, "pause": pause, "state": state, "mode": current["mode"],
+    executor = dispatch.queue_executor(current)
+    return {"executor_label": dispatch.HARNESS_NAMES[executor] if executor != current["lead_harness"] else "",
+            "composition": composition, "pause": pause, "state": state, "mode": current["mode"],
             "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
             "request": current["request"], "occupant": current["occupant"], "lead": current["source_session_id"],
             "detail": current["detail"]}

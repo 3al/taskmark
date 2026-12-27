@@ -1199,6 +1199,7 @@ class DispatchReplyIn(DispatchMessageIn):
 
 
 class DispatchQueueIn(DispatchCaller):
+    executor_harness: Literal["", "codex", "claude"] = ""
     tasks_dir: str
     session_id: str = Field(min_length=1, max_length=128)
     operation: Literal["start", "status", "approve", "pause", "resume", "stop", "finish"]

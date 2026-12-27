@@ -631,11 +631,26 @@ function mockPass(queue = {}, composition = {}) {
 const todoOf = panel => within(panel.getByText('To Do', { selector: 'summary' }).closest('details'))
 const numbers = scope => scope.getAllByRole('button', { name: /^Открыть TASK/ }).map(item => item.textContent)
 
+test('среда прохода на одну задачу указана у ведущего', async () => {
+  mockPass({ mode: 'once', executor_label: 'Codex' })
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  expect(panel.getByText(/Проход №20 .*Исполнитель — Codex/)).toBeTruthy()
+})
+
+test('среда прохода видна один раз в заголовке', async () => {
+  mockPass({ executor_label: 'Claude Code' })
+  const panel = await openDispatcher()
+  const pass = panel.getByRole('region', { name: 'Проход №20' })
+  expect(pass.contains(panel.getByText('Исполнитель — Claude Code'))).toBe(true)
+})
+
 test('проход держит взятые задачи внутри, остальные поручения стоят отдельно', async () => {
   const { p, changed } = mockPass()
   const panel = await openDispatcher()
   const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
   expect(pass.getByText('автоматический')).toBeTruthy()
+  expect(pass.queryByText(/Исполнитель —/)).toBeNull()
   expect(pass.getByText('Принято 1 из 5')).toBeTruthy()
   expect(panel.queryByText(/Активен/)).toBeNull()
   expect(pass.getByRole('button', { name: /Проверить руководство/ })).toBeTruthy()
