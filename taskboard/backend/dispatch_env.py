@@ -30,8 +30,31 @@ def _plain(path: Path) -> bool:
     return path.resolve() == path and not path.is_symlink()
 
 
+def _specs(root, key):
+    """Записи поставки, которые есть в основной папке.
+
+    Пока обновление ждёт в баннере, новых там ещё нет: копия не должна звать
+    обработчик, которого в проекте не развернули.
+    """
+    return [spec for spec in scaffold.HOOK_REGISTRATIONS[key] if scaffold.hook_registered(root, key, [spec])]
+
+
+def unregistered(cwd, root, active):
+    """Файлы настроек копии, где не хватает записей из основной папки."""
+    return [name for key, name in scaffold.HOOK_REGISTRATION_FILE.items()
+            if active[key] and (specs := _specs(root, key)) and not scaffold.hook_registered(cwd, key, specs)]
+
+
+def _own_part(entry, key, script):
+    """Наша часть записи: только команды, которые пишет сам Taskmark."""
+    command = scaffold._hook_command(key, script)
+    handlers = [item for item in (entry.get("hooks") if isinstance(entry, dict) else None) or []
+                if isinstance(item, dict) and item.get("command") in {command, command + " wait"}]
+    return {"matcher": entry["matcher"], "hooks": handlers} if handlers and "matcher" in entry else None
+
+
 def _registration(root, key):
-    """Только точные записи поставки, без чужих команд, разрешений и настроек."""
+    """Только записи Taskmark, в том числе прошлой версии, без чужих команд, разрешений и настроек."""
     path = root / scaffold.HOOK_REGISTRATION_FILE[key]
     if not _plain(path):
         raise EnvironmentError(f"Файл регистрации перенаправлен: {path}")
@@ -39,12 +62,12 @@ def _registration(root, key):
     hooks = data.get("hooks")
     result = {}
     if isinstance(hooks, dict):
-        for spec in scaffold.HOOK_REGISTRATIONS[key]:
-            event = spec["event"]
-            entries = hooks.get(event)
-            expected = scaffold._hook_entry(key, spec)
-            if isinstance(entries, list) and expected in entries:
-                result.setdefault(event, []).append(expected)
+        scripts = dict.fromkeys(spec["script"] for spec in scaffold.HOOK_REGISTRATIONS[key])
+        for event, entries in hooks.items():
+            for entry in entries if isinstance(entries, list) else ():
+                for script in scripts:
+                    if own := _own_part(entry, key, script):
+                        result.setdefault(event, []).append(own)
     if result:
         return json.dumps({"hooks": result}, ensure_ascii=False, indent=2).encode()
 
@@ -98,7 +121,9 @@ def refresh(cwd, root, record, active, git):
             del owned[name]
             record.write_text(json.dumps(owned), encoding="utf-8")
         data = scaffold._read_settings(cwd, key)
-        content = None if data is None or scaffold.hook_registered(cwd, key) else scaffold.with_hooks(data, key)
+        specs = _specs(root, key)
+        content = (None if data is None or scaffold.hook_registered(cwd, key, specs)
+                   else scaffold.with_hooks(data, key, specs))
         if (content is None or git(cwd, "ls-files", "--", name).stdout
                 or git(cwd, "check-ignore", "-q", "--", name, check=False).returncode):
             continue

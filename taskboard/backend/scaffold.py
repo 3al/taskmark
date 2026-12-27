@@ -1196,13 +1196,15 @@ def _is_dead(entry, expected: dict) -> bool:
             and not (entry.get("hooks") or []))
 
 
-def hook_registered(project_root: Path, harness: str = "claude") -> bool:
+def hook_registered(project_root: Path, harness: str = "claude", specs=None) -> bool:
     """Сослался ли файл настроек среды на все её обработчики поставки.
 
     Сверяется вся запись, кроме команды: с прежним матчером она слушает не те
     события, с прежним таймаутом среда её урезает, и считать такую запись
     подключённой значит не доставить новую. Команду не сверяем — она зависит
     от платформы, и общий репозиторий спорил бы сам с собой.
+
+    specs — сверить только эти записи, а не всю поставку.
     """
     data = _read_settings(project_root, harness)
     if data is None:
@@ -1212,7 +1214,7 @@ def hook_registered(project_root: Path, harness: str = "claude") -> bool:
                    and _without_command(entry)
                    == _without_command(_hook_entry(harness, spec))
                    for entry in (hooks.get(spec["event"]) or []))
-               for spec in HOOK_REGISTRATIONS[harness])
+               for spec in (HOOK_REGISTRATIONS[harness] if specs is None else specs))
 
 
 def _without_command(entry: dict) -> dict:
@@ -1259,14 +1261,17 @@ def _register_one(project_root: Path, harness: str) -> bool:
     return True
 
 
-def with_hooks(data: dict, harness: str) -> str | None:
-    """Содержимое файла настроек с нашими записями. None — менять нечего или блок хуков не разобрать."""
+def with_hooks(data: dict, harness: str, specs=None) -> str | None:
+    """Содержимое файла настроек с нашими записями. None — менять нечего или блок хуков не разобрать.
+
+    specs — дописать только эти записи, а не всю поставку.
+    """
     hooks = data.get("hooks") or {}
     if not isinstance(hooks, dict) or not all(isinstance(item, list) for item in hooks.values() if item):
         return None
     hooks = dict(hooks)
     changed = False
-    for spec in HOOK_REGISTRATIONS[harness]:
+    for spec in HOOK_REGISTRATIONS[harness] if specs is None else specs:
         event = spec["event"]
         entries = list(hooks.get(event) or [])
         entry = _hook_entry(harness, spec)
