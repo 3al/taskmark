@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import gzip
 import json
 import os
@@ -259,6 +260,7 @@ class Selection:
         self.moves: dict[str, list] = {}
         self.places: dict[str, dict[str, int]] = {}
         self.loose: list[str] = []
+        self.texts: dict[str, tuple[int, int]] = {}  # текст: сколько тестов проверяют содержание, сколько пропущено
         try:
             self.choose()
         except (subprocess.SubprocessError, OSError, SyntaxError, UnicodeError) as error:
@@ -274,6 +276,7 @@ class Selection:
             return
         self.add((name for name, test in self.known.items() if test["unknown"]), "связь с кодом неизвестна")
         units: list[set[str]] = []
+        installing: dict[str, set[str]] = {}
         for name, status in self.change.files.items():
             linked = self.readers(name, status)
             if name.endswith(".py"):
@@ -283,10 +286,16 @@ class Selection:
                     found.append(deploying)
                 units += found
                 linked |= set().union(*found, self.changed_tests(name))
+            # Слова текста проверяют те, кто его читает, а установку — несколько из остальных
+            elif deploying := {test for test, links in self.known.items() if name in links["deployed"]} - linked:
+                installing[name] = deploying
+                self.texts[name] = len(linked), 0
+                linked = linked | deploying
             if not linked and status != "A" and not self.only_grew(name):
                 self.loose.append(name)
-        self.unusual()
-        self.cover(units)
+        self.cover(units, self.unusual(), list(installing.values()))
+        for name, tests in installing.items():
+            self.texts[name] = self.texts[name][0], len(tests - self.why.keys())
 
     def only_grew(self, name: str) -> bool:
         """В код только добавили строки. Прежним тестам их не выполнить, а невыполненные назовёт конец прогона."""
@@ -355,6 +364,7 @@ class Selection:
         new = Source(text) if text else None
         spans: set[tuple[str, int, int]] = set()
         names: set[tuple[str, bool]] = set()
+        methods: set[str] = set()
         for start, count, first, size in self.change.hunks(name):
             if count:
                 lines = [line for line in range(start, start + count) if not old.blank(line)]
@@ -365,7 +375,11 @@ class Selection:
             for line in lines:
                 self.place(name, old, new, line, spans, names)
             if new:
-                self.fresh_names(old, new, first, size, names)
+                self.fresh_names(old, new, first, size, names, methods)
+        if name.startswith("taskboard/tests/"):
+            # Методы тестов видят только те, кто этот модуль импортирует, поэтому хватает имени
+            names |= {(title.rpartition(".")[2], True) for title in methods}
+            methods.clear()
         for word, member in names:
             self.references(name, word, member, spans, {(name, word)})
         units = []
@@ -379,7 +393,29 @@ class Selection:
                 self.add(tests, "новые или изменённые")
             if tests:
                 units.append(tests)
+        for title in sorted(methods):
+            units += self.method(name, old, title)
         return units
+
+    def method(self, name: str, old: Source, title: str) -> list[set[str]]:
+        """Тесты нового метода: те, что работали с его классом и проходили места, где метод с таким именем зовут.
+
+        По одному имени искать нельзя: `write` или `stop` есть у десятков посторонних классов.
+        Предок тоже ничего не говорит: исполнителей разных сред диспетчер зовёт одинаково,
+        а общего класса у них нет.
+        """
+        owner, _, word = title.rpartition(".")
+        inside = [item for item in old.functions if item[3].startswith(owner + ".")]
+        users = set().union(*(self.at(name, item[1], item[2]) for item in inside))
+        if inside and not users:
+            return []
+        places: set[tuple[str, int, int]] = set()
+        self.references(name, word, True, places, {(name, word)})
+        found = [self.at(*place) for place in sorted(places)]
+        # У класса без своих функций работу не видно, поэтому берём всех, кто проходит место вызова
+        found = [tests & users if users else tests for tests in found]
+        # Метод могут звать и не по имени: `__init__`, обработчик чужого базового класса
+        return [tests for tests in [*found, users] if tests]
 
     @staticmethod
     def beside(old: Source, new: Source, start: int, count: int, first: int) -> list[int]:
@@ -405,7 +441,8 @@ class Selection:
             # Подпись, декоратор или описание: важны все, кто вызывает функцию
             spans.add((name, head, end))
             for item in node.decorator_list:
-                names.update((word.id, False) for word in ast.walk(item) if isinstance(word, ast.Name))
+                names.update((word.id, False) for word in ast.walk(item)
+                             if isinstance(word, ast.Name) and not hasattr(builtins, word.id))
             return
         for start, end, words, node in old.outer:
             if start <= line <= end:
@@ -418,12 +455,17 @@ class Selection:
                 return
 
     @staticmethod
-    def fresh_names(old: Source, new: Source, first: int, size: int, names: set) -> None:
+    def fresh_names(old: Source, new: Source, first: int, size: int, names: set, methods: set) -> None:
         """Появившееся определение могло заменить прежнее с тем же именем."""
         before = {item[3] for item in old.functions}
+        classes = {item[3].name for item in old.outer if isinstance(item[3], ast.ClassDef)}
         for start, _, _, title, _ in new.functions:
             if first <= start < first + size and title not in before:
-                names.add((title.rpartition(".")[2], "." in title))
+                owner = title.rpartition(".")[0]
+                if not owner:
+                    names.add((title, False))
+                elif owner.rpartition(".")[2] in classes:  # новый класс прежний код ещё не зовёт
+                    methods.add(title)
 
     def references(self, origin: str, word: str, member: bool, spans: set, seen: set) -> None:
         """Места, где используется имя уровня модуля или класса."""
@@ -440,7 +482,9 @@ class Selection:
             source = self.source(name)
             if source is None or name != origin and not anywhere and not any(stem in text for text in source.text):
                 continue
-            dotted = re.compile(rf"\.{re.escape(word)}\b") if member and name != origin else pattern
+            # Необязательный метод ищут и по строке: hasattr(agent, "send")
+            dotted = re.compile(rf"\.{re.escape(word)}\b|attr\(.*[\"']{re.escape(word)}[\"']") if member and name != origin \
+                else pattern
             for line, text in enumerate(source.text, 1):
                 if not dotted.search(text) or source.blank(line):
                     continue
@@ -472,14 +516,20 @@ class Selection:
         text = path.read_text(encoding="utf-8", errors="replace")
         return word in text and (anywhere or stem in text)
 
-    def cover(self, units: list[set[str]]) -> None:
-        """Набрать тесты на изменённые места: сперва несколько на каждое, потом добор на отведённое время."""
+    def cover(self, units: list[set[str]], paths: list[set[str]] = (), texts: list[set[str]] = ()) -> None:
+        """Набрать тесты на изменённые места: сперва несколько на каждое, потом добор на отведённое время.
+
+        Необычные пути и установка текстов набираются вместе со строками: один тест закрывает сразу несколько мест.
+        """
         reason = "проходят через изменённые строки"
         left = []
-        for unit in map(frozenset, set(map(frozenset, units))):
+        reasons = {**dict.fromkeys(map(frozenset, texts), "только разворачивают изменённый текст"),
+                   **dict.fromkeys(map(frozenset, units), reason),
+                   **dict.fromkeys(map(frozenset, paths), "проходят изменённую функцию не так, как почти все")}
+        for unit, why in reasons.items():
             need = min(self.several, len(unit)) - len(unit & self.why.keys())
             if need > 0:
-                left.append([need, unit])
+                left.append([need, unit, why])
         where = defaultdict(list)
         for item in left:
             for test in item[1]:
@@ -488,7 +538,8 @@ class Selection:
         while left:
             best = max((test for test in where if test not in self.why),
                        key=lambda test: (sum(item[0] > 0 for item in where[test]) / (self.known[test]["time"] + 0.5), test))
-            self.why[best] = reason
+            serves = {item[2] for item in where[best] if item[0] > 0}
+            self.why[best] = next(why for why in reversed(list(dict.fromkeys(reasons.values()))) if why in serves)
             spent += self.known[best]["time"]
             for item in where[best]:
                 item[0] -= 1
@@ -499,8 +550,9 @@ class Selection:
                 break
             self.why[test] = reason
 
-    def unusual(self) -> None:
-        """Тесты, которые проходят изменённую функцию не так, как почти все остальные."""
+    def unusual(self) -> list[set[str]]:
+        """Тесты каждого пути, которым изменённую функцию проходят не так, как почти все остальные."""
+        found = []
         for name, start, end in sorted(self.touched):
             wanted = translate(self.moves[name], start, end)
             paths = defaultdict(list)
@@ -510,10 +562,8 @@ class Selection:
             usual = max(paths.values(), key=len)
             if len(usual) < USUAL * sum(map(len, paths.values())):
                 continue
-            for tests in paths.values():
-                if tests is not usual:
-                    tests.sort(key=lambda test: (self.known[test]["time"], test))
-                    self.add(tests[:self.several], "проходят изменённую функцию не так, как почти все")
+            found += [set(tests) for tests in paths.values() if tests is not usual]
+        return found
 
     def varied(self, tests: set[str]):
         """Остальные тесты изменённых мест: вперёд те, что проходят изменённые функции иначе, чем уже выбранные."""
