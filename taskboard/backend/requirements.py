@@ -124,34 +124,17 @@ def _step_requirements(cfg: dict, status: str, path) -> list[dict]:
     return unmet(move_requirements(cfg, pipeline, status, nxt), path)
 
 
-def unknown_requirement_ids(cfg: dict, pipeline, task_path) -> list[str]:
-    """Записи в `confirmed` / `waived`, которых нет ни у одного требования.
-
-    Зеркало функции скрипта. Движок незнакомое игнорирует: требование остаётся
-    невыполненным, хотя поле выглядит заполненным, и возврат назад такую запись
-    не снимает — снимается только распознанное. Задачу двигают и мышью, поэтому
-    сказать о ней должен ещё и валидатор.
-
-    Известны идентификаторы всех этапов маршрута, включая рекомендации каталога:
-    задача могла закрыть требование другого этапа раньше.
-    """
-    try:
-        content = Path(task_path).read_text(encoding="utf-8-sig")
-    except OSError:
+def old_requirement_marks(cfg: dict, pipeline, meta: dict) -> list[str]:
+    """Отметки без требования показываем только в открытой задаче в пути."""
+    if is_terminal(pipeline, _one_line(meta.get("status"))):
         return []
-    meta, _body = parse_frontmatter(content)
     written = (parse_req_ids(meta.get(CONFIRMED_FIELD))
                + parse_req_ids(meta.get(WAIVED_FIELD)))
-    if not written:
-        return []
-    rows = _rows(pipeline if pipeline is not None else load_pipeline(cfg))
-    known = {_one_line(r.get("id")).lower()
-             for s in rows for r in stage_requirements(cfg, rows, s["key"])}
-    out: list[str] = []
+    missing = {}
     for value in written:
-        if value.lower() not in known and value not in out:
-            out.append(value)
-    return out
+        if not requirement_by_id(cfg, pipeline, value):
+            missing.setdefault(value.lower(), value)
+    return list(missing.values())
 
 
 def declaration_issues(cfg: dict, pipeline: list[dict] | None = None) -> list[str]:
@@ -865,8 +848,8 @@ def task_waivers(tasks_dir, task_id: str, cfg: dict, pipeline=None) -> list[dict
 def _waivers(meta: dict, cfg: dict, rows: list[dict]) -> list[dict]:
     """То же по разобранному frontmatter задачи."""
     ids = parse_req_ids(meta.get(WAIVED_FIELD))
-    return [{"id": i, "text": t}
-            for i, t in zip(ids, requirement_names(cfg, rows, ids))]
+    return [{"id": i, "text": requirement_text(req)}
+            for i in ids if (req := requirement_by_id(cfg, rows, i))]
 
 
 def waived_tasks(tasks_dir) -> list[dict]:

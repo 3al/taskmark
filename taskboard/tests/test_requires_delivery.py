@@ -372,12 +372,6 @@ class OrphanRequirementTest(RequiresProject):
 
 
 class UnknownIdOnBoardTest(RequiresProject):
-    """Неопознанная запись видна на доске, а не только в консоли (TASK-133).
-
-    Задачу двигают и мышью, и тогда скрипт не зовут вовсе: единственный, кто
-    расскажет о записи, которую механизм не понимает, — валидатор.
-    """
-
     def _task(self, task_id: str, confirmed: str = "~", waived: str = "~") -> Path:
         path = self.tasks / f"{task_id}-t.md"
         path.write_text(f"""---
@@ -405,13 +399,32 @@ waived: {waived}
 """, encoding="utf-8")
         return path
 
-    def test_unknown_id_is_a_data_problem(self) -> None:
-        self._task("TASK-001", confirmed="testing/verified")
+    def test_old_marks_only_in_active_task(self):
+        from unittest.mock import patch
+        from backend.app import api_task
 
-        text = "\n".join(self.warnings(requires=REQUIRES))
-
-        self.assertIn("TASK-001", text)
-        self.assertIn("testing/verified", text)
+        path = self._task("TASK-001", confirmed="commits", waived="commits, verified")
+        self.assertNotIn("не опознано", "\n".join(self.warnings(requires=REQUIRES)))
+        original = path.read_text(encoding="utf-8")
+        cfg = self.config(requires=REQUIRES)
+        with patch("backend.app._ctx", return_value=(self.tasks, cfg)):
+            for status in ("testing", "done", "cancelled"):
+                content = original.replace("status: testing", f"status: {status}")
+                path.write_text(content, encoding="utf-8")
+                task = api_task("TASK-001")
+                self.assertEqual(task["old_marks"], ["commits"] if status == "testing" else [])
+                self.assertEqual([w["id"] for w in task["waived"]], ["verified"])
+                self.assertEqual(path.read_text(encoding="utf-8"), content)
+            path.write_text(original, encoding="utf-8")
+            cfg["requires"] = {"development": [{"id": "commits", "check": "confirm"}], **REQUIRES}
+            self.assertEqual(api_task("TASK-001")["old_marks"], [])
+            # verified остаётся рекомендацией этапа testing.
+            cfg["requires"] = {}
+            self.assertEqual(api_task("TASK-001")["old_marks"], ["commits"])
+            cfg["requires"] = REQUIRES
+            path.write_text(original.replace("commits, ", "").replace("confirmed: commits", "confirmed: ~"),
+                            encoding="utf-8")
+            self.assertEqual(api_task("TASK-001")["old_marks"], [])
 
     def test_known_id_is_silent(self) -> None:
         self._task("TASK-001", confirmed="verified")
@@ -421,8 +434,6 @@ waived: {waived}
         self.assertNotIn("не опознано", text)
 
     def test_waiver_itself_is_not_reported(self) -> None:
-        """Списание в «Проблемах данных» не показывается — принятое решение:
-        неустранимая строка обесценивала бы соседние. Речь только о неопознанном."""
         self._task("TASK-001", waived="verified")
 
         text = "\n".join(self.warnings(requires=REQUIRES))

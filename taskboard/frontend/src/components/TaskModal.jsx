@@ -1166,6 +1166,12 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                   </div>
                 )}
 
+                {task?.old_marks?.map((id) => (
+                  <div key={id} className="text-xs text-zinc-400 break-words">
+                    Требования {id} больше нет в маршруте. Старая отметка ничему не мешает, снять её может агент.
+                  </div>
+                ))}
+
                 {/* Кого держит эта задача — справочно: снимают блокировку с той
                     стороны, где она объявлена. Номер открывается кликом так же,
                     как у блокера: зависимость читают с обоих концов, и ходить по

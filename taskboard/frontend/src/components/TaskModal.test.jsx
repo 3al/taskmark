@@ -936,3 +936,11 @@ test('дата закреплена при прокрутке, текст ком
     style.remove()
   }
 })
+
+test('старая отметка объясняет, кто может её снять', async () => {
+  fetch.mockImplementation(async (url) => ({
+    ok: true, json: async () => ({ ...serve(url), old_marks: ['commits'] }),
+  }))
+  open()
+  expect(await screen.findByText('Требования commits больше нет в маршруте. Старая отметка ничему не мешает, снять её может агент.')).toBeTruthy()
+})
