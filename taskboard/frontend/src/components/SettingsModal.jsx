@@ -1030,7 +1030,7 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                         <span className="block text-[11px] text-zinc-400">
                           Чат поручает задачи отдельным агентам: одну или всю очередь. Доступен в Codex и Claude Code.
                         </span>
-                        <span className="mt-1 block text-xs text-zinc-300">
+                        <span className="mt-1 block text-[11px] leading-4 text-white">
                           Сейчас режим бесплатный. Позже он может стать платным, доска останется бесплатной.
                         </span>
                       </span>
