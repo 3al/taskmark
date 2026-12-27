@@ -99,6 +99,7 @@ class Turn:
     cause: str = ""  # Объяснение ошибки словами среды.
     declined: bool = False  # В ходе отклонено действие.
     answered: bool = False  # Есть итоговый ответ, а не только промежуточные реплики.
+    complete: bool = True  # Среда отдала ход целиком: чего в нём нет, того и не было.
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
+import Hint from './Hint'
 import { harnessName } from '../harness'
 import { mdComponents } from '../markdown'
 import { moment } from '../when'
@@ -17,6 +18,7 @@ const MESSAGE_LABELS = {
   queued: 'ожидает доставки',
   verifying: 'ожидает доставки',
   failed: 'не доставлено',
+  unknown: 'неизвестно, дошло ли',
 }
 
 const UNDELIVERED = ['failed', 'superseded']
@@ -32,7 +34,7 @@ const dialogueMarkdown = {
 }
 
 export function hasDispatchDialogue(run) {
-  return Boolean(run.can_message || run.can_reply || run.dialogue?.length || run.previous_dialogue?.length)
+  return Boolean(run.can_message || run.can_reply || run.consultation_notice || run.dialogue?.length || run.previous_dialogue?.length)
 }
 
 function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }) {
@@ -126,6 +128,34 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
   )
 }
 
+// Состояние сообщения приходит с доски, поэтому повтор уходит с ID, производным от исходного:
+// второе нажатие и вторая вкладка не создадут ещё одну копию.
+function ResendButton({ taskId, project, run, entry, onAccepted }) {
+  const [state, setState] = useState('')
+  async function resend() {
+    setState('sending')
+    try {
+      const { message } = await api.dispatchMessage(taskId, project, {
+        run_id: run.run_id, session_id: run.session_id || '', text: entry.text, request_id: `resend-${entry.id}`,
+      })
+      setState('sent')
+      onAccepted({ ...message, kind: 'message' })
+    } catch (failure) {
+      setState(failure.message)
+    }
+  }
+  if (state === 'sent') return null
+  return (
+    <>
+      <Hint label="Отправить ещё раз" symbol={state === 'sending' ? 'Отправляем…' : 'Отправить ещё раз'} compact
+            className="resend-button" onActivate={() => { if (state !== 'sending') resend() }}>
+        Исполнитель может получить сообщение дважды
+      </Hint>
+      {state && state !== 'sending' && <span role="alert" className="entry-mark text-red-300">{state}</span>}
+    </>
+  )
+}
+
 const AUTHORS = {
   agent: { label: 'Исполнитель', role: 'role-executor' },
   lead: { label: 'Ведущий', role: 'role-lead' },
@@ -137,7 +167,7 @@ function entryAuthor(entry) {
   return ['question', 'reaction', 'agent'].includes(entry.kind) ? AUTHORS.agent : AUTHORS.user
 }
 
-function DialogueEntries({ entries, agent, openQuestion, label = 'Диалог с исполнителем' }) {
+function DialogueEntries({ entries, agent, openQuestion, resend, label = 'Диалог с исполнителем' }) {
   const log = useRef(null)
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight
@@ -166,6 +196,10 @@ function DialogueEntries({ entries, agent, openQuestion, label = 'Диалог �
                 )}
                 {state && (
                   <span className={`entry-mark ${UNDELIVERED.includes(entry.state) ? 'text-rose-300' : 'text-zinc-400'}`}>{state}</span>
+                )}
+                {/* Своё дополнение повторяет сам ведущий: с доски оно ушло бы от имени пользователя */}
+                {resend && entry.kind === 'message' && entry.state === 'unknown' && !entry.resent && entry.source !== 'lead' && (
+                  <ResendButton {...resend} entry={entry} />
                 )}
                 {entry.detail && <span className="entry-mark text-zinc-400">{entry.detail}</span>}
               </div>
@@ -206,7 +240,11 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
       )}
       {entries.length > 0 && (
         <DialogueEntries entries={entries} agent={agent}
-                         openQuestion={run.question && !answered ? run.question_version : null} />
+                         openQuestion={run.question && !answered ? run.question_version : null}
+                         resend={canMessage ? { taskId, project, run, onAccepted } : null} />
+      )}
+      {run.consultation_notice && (
+        <p role="status" className="border-t border-[#2f2f36] p-3 text-zinc-300">{run.consultation_notice}</p>
       )}
       {(canReply || canMessage) && (
         <DispatchForm taskId={taskId} project={project} run={run}

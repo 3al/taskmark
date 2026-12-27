@@ -112,6 +112,8 @@ select option {
 .role-icon { flex: none; color: var(--role); }
 .entry-time { color: #7f7f8a; font-size: 11px; font-variant-numeric: tabular-nums; }
 .entry-mark { font-size: 11.5px; }
+.dispatcher-hint-button.resend-button { margin: 1px 0; padding: 3px 7px; font-family: inherit; border: 1px solid #b4831e; border-radius: 4px; font-size: 11.5px; color: #fde68a; }
+.dispatcher-hint-button.resend-button:is(:hover, :focus-visible) { background: #2a2110; color: #fef3c7; }
 
 /* Разделители ленты: новый день и смена автономного режима */
 .day-divider, .mode-divider { display: flex; align-items: center; gap: 10px; }

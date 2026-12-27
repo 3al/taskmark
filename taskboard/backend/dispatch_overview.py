@@ -41,7 +41,7 @@ def _load_history(db, runs, *, dialogue=False):
             run_by_id[reply["run_id"]]["replies"].append(dict(reply))
         if dialogue:
             for message in db.execute(f"""
-                SELECT id, run_id, text, state, detail, source, event_id FROM dispatch_messages
+                SELECT id, run_id, request_id, text, state, detail, source, event_id FROM dispatch_messages
                 WHERE run_id IN ({placeholders}) ORDER BY event_id
             """, tuple(run_by_id)):
                 run_by_id[message["run_id"]]["messages"].append(dict(message))
@@ -646,7 +646,8 @@ def overview() -> dict:
                 "display_state": state, "integration": places.get(run["task_id"]), "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
-                **dispatch._dialogue_controls(run, task, pipeline, workspace["phase"] if workspace else None),
+                **dispatch._dialogue_controls(run, task, pipeline, workspace["phase"] if workspace else None,
+                                              dispatch.store.read_only(run["harness"])),
             })
         if not autonomy and not assignments:
             continue
