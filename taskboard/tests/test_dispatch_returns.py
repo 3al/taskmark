@@ -248,8 +248,12 @@ class DispatchReturnTest(unittest.TestCase):
         view = self.panel("TASK-041")
         self.assertEqual(view["display_state"], "return_failed")
         self.assertIn("недоступен", view["detail"])
+        failure = next(e for e in reversed(view["events"]) if e["kind"] == "blocked")
+        self.assertEqual(view["waiting_since"], failure["occurred_at"])
         blocked = [event for event in self.command("inbox")["events"] if event["kind"] == "blocked"]
         self.assertEqual([event["task_id"] for event in blocked], ["TASK-041"])
+        dispatch.store.record_blocked(view["run_id"], "Другая ошибка", "later-error")
+        self.assertEqual(self.panel("TASK-041")["waiting_since"], failure["occurred_at"])
         self.assertIn("Другое", self.sent_to(other)[-1])
         self.redeliver("TASK-042")
         self.tick_queue()

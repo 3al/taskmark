@@ -378,10 +378,11 @@ function WaitingList({ assignments, multiple, onSelect, onAnswer }) {
     const { run } = target
     const { human, question } = dispatchAttention(run)
     const rank = question ? 0 : human ? 1 : stateOf(run) === 'ready' ? 2 : null
-    if (rank !== null) items.push({ target, rank, since: Date.parse(run.waiting_since) || Infinity })
+    const since = Date.parse(run.waiting_since)
+    if (rank !== null) items.push({ target, rank, since: Number.isFinite(since) ? since : Infinity })
   }
   if (!items.length) return null
-  items.sort((a, b) => a.rank - b.rank || a.since - b.since)
+  items.sort((a, b) => a.rank - b.rank || (a.since === b.since ? 0 : a.since - b.since))
   return (
     <section className="dispatcher-waiting" aria-label="Ждут вас">
       <h4>Ждут вас: {items.length}</h4>

@@ -2119,3 +2119,42 @@ test('Остановку разбирает ведущий, затем ожид�
   await waitFor(() => expect(panel.queryByRole('region', { name: 'Ждут вас' })).toBeNull())
   expect(panel.queryByText('Нет доступа')).toBeNull()
 })
+
+test.each([
+  ['сдача', { state: 'ready' }, 'На проверке'],
+  ['неудачный возврат', { state: 'ready', display_state: 'return_failed' }, 'Остановка'],
+  ['вопрос', { question: 'Продолжать?', display_state: 'question' }, 'Вопрос'],
+  ['ответ не доставлен', { question: 'Продолжать?', reply_delivery: 'failed', display_state: 'reply_failed' }, 'Остановка'],
+  ['прерывание с ведущим', { display_state: 'interrupted', recovery: { owner: 'lead' } }, null],
+  ['прерывание без ведущего', { display_state: 'interrupted', recovery: { owner: 'human' } }, 'Остановка'],
+  ['лимит', { display_state: 'limit', recovery: { owner: 'dispatcher', reason: 'limit' } }, null],
+  ['сеть', { display_state: 'network', waits: { kind: 'network' } }, null],
+  ['очередь интеграции', { integration: { state: 'waiting', position: 2 } }, null],
+  ['ожидает доработки', { state: 'returning' }, null],
+  ['пауза', { state: 'suspended' }, null],
+  ['неудачный запуск', { state: 'failed', detail: 'Не запущено' }, 'Остановка'],
+  ['запрос разрешения', { state: 'input', recovery: { owner: 'human', reason: 'approval' } }, 'Остановка'],
+])('Ждут вас — состояние: %s', async (_, fields, label) => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  p.runs = [{ ...p.runs[0], state: 'idle', question: null, ...fields }]
+  const panel = await openDispatcher()
+  const list = panel.queryByRole('region', { name: 'Ждут вас' })
+  if (!label) return expect(list).toBeNull()
+  expect(within(list).getByText(label)).toBeTruthy()
+  if (fields.display_state === 'return_failed') {
+    fireEvent.click(panel.getByText('По ведущим'))
+    expect(panel.getByText('1 требует внимания')).toBeTruthy()
+    expect(panel.queryByText('1 на проверке')).toBeNull()
+  }
+})
+
+test('Ждут вас — без времени сохраняется порядок после датированных строк', async () => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  p.runs = [8, 7, 9].map(id => ({ ...p.runs[1], task_id: 'TASK-00' + id, run_id: id,
+    waiting_since: id === 9 ? '2026-01-02T03:04:00Z' : null }))
+  const panel = await openDispatcher()
+  const list = within(panel.getByRole('region', { name: 'Ждут вас' }))
+  expect(list.getAllByRole('button').map(el => el.textContent.slice(0, 8))).toEqual(['TASK-009', 'TASK-008', 'TASK-007'])
+})

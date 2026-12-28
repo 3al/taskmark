@@ -111,6 +111,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             run["recovery"] = dispatch.Store._recovery_view(db, run)
             returned = dispatch.Store._last_return(db, run["id"])
             run["return_state"] = returned and returned["state"]
+            run["return_detail"] = returned and returned["detail"]
             run["earlier"] = dispatch.Store._earlier(db, run)
         _load_history(db, runs, dialogue=True)
         _load_history(db, [former for run in runs for former in run["earlier"]])
@@ -301,6 +302,11 @@ def _executor_detail(run: dict, state: str, executor: dict, activity) -> str | N
 
 
 def _waiting_since(run, state):
+    if state == "return_failed":
+        # Отказ и служебное событие пишутся вместе. Поздние ошибки не сбрасывают ожидание.
+        return next((event["occurred_at"] for event in reversed(run["events"])
+                     if event["kind"] == "blocked" and event["origin"] == "service"
+                     and not event["request_id"] and event["text"] == run["return_detail"]), None)
     kinds = {"question": {"question", "recovery_question"}, "ready": {"ready"},
              "reply_failed": {"blocked"}}.get(state)
     for event in reversed(run["events"]):

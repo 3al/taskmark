@@ -4,7 +4,9 @@ export function dispatchAttention(run) {
   const question = !run.reply_delivery && Boolean(run.question || run.display_state === 'question')
   const stopped = !run.recovery && !run.waits && !run.integration && !run.next_probe &&
     (run.state === 'failed' || (run.state === 'idle' && Boolean(run.detail || run.obstacle)))
-  const human = Boolean(stopped || failedReply || run.reply_interrupted || question || run.state === 'input'
+  // Возврат не начался, сама сдача по-прежнему доступна в карточке.
+  const failedReturn = run.display_state === 'return_failed'
+  const human = Boolean(failedReturn || stopped || failedReply || run.reply_interrupted || question || run.state === 'input'
     || (!run.waits && run.recovery?.owner === 'human' && !run.reply_delivery))
   let stop = null
   if (!question && !failedReply && !run.reply_interrupted) {
