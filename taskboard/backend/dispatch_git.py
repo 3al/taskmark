@@ -350,10 +350,7 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
     if selected is not None and not selected[harness]:
         raise WorkspaceError(f"В настройках окружения проекта не выбран {HARNESS_NAMES[harness]}.")
     fitness = env_fitness.review(tasks, cfg, started=any_mode, harness=harness)
-    groups = {label: list(names) for label, names in (
-        ("Не хватает", fitness.missing), ("Повреждены", fitness.broken),
-        ("Регистрация хуков", fitness.unregistered),
-        ("Написаны для выключенного автономного режима", fitness.other_mode)) if names}
+    groups = fitness.groups()
     paths = {root / name for name in ("AGENTS.md", "CLAUDE.md")
              if (root / name).exists() or (cwd / name).exists()}
     # Эти файлы сверяются только ради обновления: сами по себе работу они не останавливают.
@@ -424,8 +421,7 @@ def check_instructions(tasks: Path, cwd: Path, harness: str = "codex", *, any_mo
                      "а правки задачи в её ветке. Затем в рабочей папке слейте "
                      f"«{_branch_name(work)}» в ветку задачи и повторите.")
     if groups or fitness.script:
-        details = "\n".join([*(f"{label}: {', '.join(dict.fromkeys(names))}."
-                               for label, names in groups.items()), *fitness.script])
+        details = "\n".join(fitness.reasons(groups))
         raise WorkspaceError(f"Проверьте окружение проекта.\n{details}\n{' '.join(hints)}")
     if outdated:
         _transfer(work, outdated)

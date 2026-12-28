@@ -400,6 +400,24 @@ function WaitingList({ assignments, multiple, onSelect, onAnswer }) {
   )
 }
 
+function EnvironmentProblem({ problem }) {
+  const { harness, reasons, hints } = problem
+  return (
+    <div className="dispatcher-problem">
+      <strong>{harness ? `Новые задачи для ${harness} не запустятся` : 'Новые задачи не запустятся'}</strong>
+      {reasons.map(reason => {
+        const names = reason.split(', ')
+        return names.length > 3 ? (
+          <p key={reason}>{names.slice(0, 3).join(', ')} и&nbsp;ещё&nbsp;{names.length - 3}
+            <Hint label="Все файлы">{reason}</Hint>
+          </p>
+        ) : <p key={reason}>{reason}</p>
+      })}
+      {hints.map(hint => <p key={hint}>{hint}</p>)}
+    </div>
+  )
+}
+
 function ProjectSection({ project, grouping, transfers, onTransfer, selected, onSelect, onAnswer, onOpenTask }) {
   const { queue, runs, name } = project
   const [onlyPass, setOnlyPass] = useState(false)
@@ -448,6 +466,9 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
       {project.autonomy === false && <p className="dispatcher-disabled">
         Автономный режим выключен. Начатые задачи завершаются, новые не запускаются.
       </p>}
+      {project.environment_problems?.map(problem => (
+        <EnvironmentProblem key={problem.harness || 'all'} problem={problem} />
+      ))}
       {project.update_waiting && (
         <p className="dispatcher-mode dispatcher-update">Обновление окружения ждёт<Hint label="Об обновлении окружения">
           Работе не мешает: задачи идут на прежних файлах. Применить обновление можно в баннере на доске проекта.

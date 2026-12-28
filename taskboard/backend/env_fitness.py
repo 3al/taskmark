@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 import time
@@ -48,7 +49,17 @@ class Fitness:
 
     @property
     def blocked(self) -> bool:
-        return bool(self.missing or self.unregistered or self.broken or self.other_mode or self.script)
+        return bool(self.groups() or self.script)
+
+    def groups(self) -> dict[str, list[str]]:
+        return {label: list(names) for label, names in (
+            ("Не хватает", self.missing), ("Повреждены", self.broken),
+            ("Регистрация хуков", self.unregistered),
+            ("Написаны для выключенного автономного режима", self.other_mode)) if names}
+
+    def reasons(self, groups: dict[str, list[str]]) -> list[str]:
+        return [*(f"{label}: {', '.join(dict.fromkeys(names))}." for label, names in groups.items()),
+                *self.script]
 
     def _hint(self, text: str) -> None:
         if text not in self.hints:
@@ -86,36 +97,20 @@ def missing_commands(text: str) -> list[str]:
     return absent
 
 
-def _mode_lines(on: str, off: str) -> set[str]:
-    """Строки, которые есть только при включённом режиме. Номера шагов в заголовках зависят и от другого."""
-    return {line for line in set(on.splitlines()) - set(off.splitlines())
-            if line.strip() and not line.startswith("#")}
+def _rules_without_autonomy(targets: list) -> list[str]:
+    """При включении в управляемой секции остаются метки блока.
 
-
-def _written_for_other_mode(root: Path, cfg: dict, targets: dict) -> list[str]:
-    """Элементы, развёрнутые при выключенном режиме, хотя сейчас он включён."""
-    off = {part: {(name, path): text for name, path, text in scaffold.part_targets(root, part, scaffold.other_mode(cfg))}
-           for part in ("rules", "skills", "commands")}
-    found, rules_off = [], False
-    for part in off:  # Правила первыми: по ним видно, чем считать скиллы прошлой версии.
-        for name, path, on in targets.get(part, ()):
-            without = off[part].get((name, path))
-            current = scaffold._current_text(part, path)
-            if current is None or without is None or baseline.same_text(on, without) or baseline.same_text(current, on):
-                continue
-            lines = _mode_lines(on, without)
-            lacks = bool(lines) and lines.isdisjoint(current.splitlines())
-            base = baseline.read(root, part, name, cfg)
-            if part == "rules":
-                other = lacks
-                rules_off |= other
-            else:
-                # Прежняя версия скилла могла ещё не иметь части про режим,
-                # поэтому одного её отсутствия мало.
-                other = lacks and (rules_off or baseline.same_text(current, without)
-                                   or baseline.same_text(base, without))
-            if other:
-                found.append(name)
+    Скилл без блока мог быть развёрнут до появления этого блока. Даже
+    сохранённый слепок тогда совпадает с вариантом для выключенного режима.
+    """
+    found = []
+    for name, path, expected in targets:
+        if "<!-- autonomy -->" not in expected:
+            continue
+        current = scaffold._current_text("rules", path)
+        blocks = re.findall(r"<!-- autonomy -->(.*?)<!-- /autonomy -->", current or "", re.S)
+        if current and not any(block.strip() for block in blocks):
+            found.append(name)
     return found
 
 
@@ -130,17 +125,28 @@ def _registration_works(root: Path, name: str) -> bool:
                for script in scripts if (folder / script).is_file())
 
 
-def review(tasks: Path, cfg: dict, *, started: bool = False, harness: str = "") -> Fitness:
+def _reviews(tasks: Path, cfg: dict, harnesses: list[str], started: bool = False) -> dict[str, Fitness]:
     """Разобрать отличия от поставки: что останавливает поручение, а что ждёт в баннере.
 
     started — работа уже начата: смена режима её не останавливает.
     """
     root, result = tasks.parent, Fitness()
     selected = scaffold.harness_choice(cfg)
-    issues = scaffold.environment_issues(tasks, cfg)
-    parts = [part for part in _CHECKED if part == "status_script" or (selected is not None and (
-        part != "commands" or selected["opencode"]))]
-    targets = {part: scaffold.part_targets(root, part, cfg) for part in parts}
+    # Список развёрнутых правил сам читает их как UTF-8. Если чтение
+    # не удалось, до обычного разбора повреждённых файлов мы не дойдём.
+    try:
+        issues = scaffold.environment_issues(tasks, cfg)
+        parts = [part for part in _CHECKED if part == "status_script" or (selected is not None and (
+            part != "commands" or selected["opencode"]))]
+        targets = {part: scaffold.part_targets(root, part, cfg) for part in parts}
+
+    except (OSError, ValueError):
+        result.broken = [name for name in scaffold.rules_files(root, cfg)
+                         if (root / name).is_file() and scaffold._read(root / name) is None]
+        if not result.broken:
+            raise
+        result._hint(REPAIR)
+        return dict.fromkeys(harnesses, result)
 
     in_banner = {(issue["part"], name) for issue in issues for name in issue["names"]}
     broken = set()
@@ -191,34 +197,66 @@ def review(tasks: Path, cfg: dict, *, started: bool = False, harness: str = "") 
                 waiting.append(name)
             else:
                 result.missing.append(name)
-                result._hint(CHECK)
+                result._hint("Примените обновление в баннере на доске." if state in ("missing", "partial") else CHECK)
     result.waiting = {label: list(dict.fromkeys(names)) for label, names in result.waiting.items() if names}
+
+    # Дорогая сверка общая для обеих сред. Различаются только правила и
+    # поддержка адреса исполнителя в скрипте.
+    rules = (_rules_without_autonomy(targets["rules"])
+             if selected is not None and not started and cfg.get("autonomy_enabled") is True else [])
+    results = {}
+    for harness in harnesses:
+        item = replace(result, hints=list(result.hints), script=[])
+        if rules:
+            item.other_mode = [name for name in rules if not harness or name == scaffold.HARNESS_RULES_FILE[harness]]
+            if item.other_mode:
+                item._hint(APPLY)
+        results[harness] = item
 
     for name, path, expected in targets["status_script"]:
         text = scaffold._read(path)
-        if text is None or (("status_script", name) in broken) or baseline.same_text(text, expected):
+        if text is None or ("status_script", name) in broken or baseline.same_text(text, expected):
             continue
-        if absent := missing_commands(text):
-            result.script.append(f"Скрипт {name} не знает команд: {', '.join(absent)}.")
-        # Адрес этого исполнителя Taskmark передаёт через переменную, другого способа узнать его у скрипта нет.
-        if harness == "claude" and "TASKMARK_EXECUTOR" not in text:
-            result.script.append(f"Скрипт {name} не умеет работать с исполнителем {HARNESS_NAMES[harness]}.")
-        if result.script:
-            result._hint(APPLY if ("status_script", name) in in_banner else REPAIR)
+        absent = missing_commands(text)
+        for harness, item in results.items():
+            if absent:
+                item.script.append(f"Скрипт {name} не знает команд: {', '.join(absent)}.")
+            if harness == "claude" and "TASKMARK_EXECUTOR" not in text:
+                item.script.append(f"Скрипт {name} не умеет работать с исполнителем {HARNESS_NAMES[harness]}.")
+            if item.script:
+                item._hint(APPLY if ("status_script", name) in in_banner else REPAIR)
+    return results
 
-    if selected is not None and not started and cfg.get("autonomy_enabled") is True:
-        result.other_mode = _written_for_other_mode(root, cfg, targets)
-        if result.other_mode:
-            result._hint(APPLY)
-    return result
+
+def review(tasks: Path, cfg: dict, *, started: bool = False, harness: str = "") -> Fitness:
+    return _reviews(tasks, cfg, [harness], started)[harness]
+
+
+def _panel(tasks: Path, cfg: dict) -> dict:
+    selected = scaffold.harness_choice(cfg)
+    active = [h for h in ("codex", "claude") if selected is None or selected[h]]
+    reviews = _reviews(tasks, cfg, active or [""])
+    problems = []
+    for harness, item in reviews.items():
+        if item.blocked:
+            problems.append({"harness": HARNESS_NAMES.get(harness),
+                             "reasons": item.reasons(item.groups()), "hints": item.hints})
+    if len(problems) == len(reviews):
+        # Общие причины и подсказки обеих сред показываем один раз.
+        combined = {"harness": None}
+        for key in ("reasons", "hints"):
+            combined[key] = list(dict.fromkeys(line for problem in problems for line in problem[key]))
+        problems = [combined]
+    return {"update_waiting": None if problems else next(iter(reviews.values())).waiting or None,
+            "environment_problems": problems}
 
 
 _WAITING_SECONDS = 10
 _waiting: dict[Path, tuple] = {}
 
 
-def update_waiting(tasks: Path) -> dict[str, list[str]] | None:
-    """Обновление, которое ждёт в баннере и работе не мешает: группа → имена.
+def update_waiting(tasks: Path) -> dict:
+    """Предупреждения проекта для панели диспетчера.
 
     Панель спрашивает каждые несколько секунд, а полная сверка стоит долей
     секунды. Применение баннера и смена настроек видны сразу, по времени файлов.
@@ -237,9 +275,8 @@ def update_waiting(tasks: Path) -> dict[str, list[str]] | None:
     if saved and saved[0] == key and time.monotonic() - saved[1] < _WAITING_SECONDS:
         return saved[2]
     try:
-        fitness = review(tasks, cfg)
-        shown = None if fitness.blocked else fitness.waiting or None
+        shown = _panel(tasks, cfg)
     except (OSError, ValueError):
-        shown = None  # Причину назовёт проверка перед запуском.
+        shown = {"update_waiting": None, "environment_problems": []}
     _waiting[tasks] = (key, time.monotonic(), shown)
     return shown
