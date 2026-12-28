@@ -150,6 +150,7 @@ class ReplaceExecutorTest(unittest.TestCase):
     def test_limited_work_continues_at_once_and_old_session_stays_silent(self):
         old = self.begin()
         self.limit(old, reset=1)
+        self.request_run("resume", "Уточнение ведущего", request_id="continued")
         with dispatch.store.connection() as db:  # Срок лимита вот-вот наступит.
             db.execute("UPDATE dispatch_runs SET next_probe = 1, limit_scope = 'codex'")
         _, texts = self.shown()
@@ -162,6 +163,8 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.assertIn("ещё работает", self.state()["detail"])
         self.codex.turn(old["session_id"], "own", "completed")
         run, message = self.started()
+        self.assertIn("Ведущий:", message)
+        self.assertEqual(message.count("Уточнение ведущего"), 1)
         self.assertEqual(run["cwd"], old["cwd"])
         self.assertEqual((Path(run["cwd"]) / "message.txt").read_text("utf-8"), "правка\n")
         for part in ("Возьми TASK-042", "Без новых зависимостей", "Цвет из макета", "git diff"):

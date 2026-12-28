@@ -4803,9 +4803,10 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertFalse(any(call.args[0] == session for call in read.call_args_list))
         self.assertEqual(self.state()["recovery"]["reason"], "limit")
         self.assertEqual(api.api_dispatch_overview()["projects"][0]["runs"][0]["display_state"], "limit")
-        self.request_run("resume", request_id="after-limit")
+        self.request_run("resume", "После лимита", request_id="after-limit")
         self.worker.tick()
         self.assertEqual(self.state()["state"], "running")
+        self.assertIn("После лимита", self.codex.sent[-1][1])
         self.assertIsNone(self.state()["recovery"])
 
     def test_probe_queue_backoff_survives_restart(self):
@@ -4848,16 +4849,144 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.worker.tick()
         self.assertEqual((self.state()["state"], self.state()["turn_id"]), ("running", "new"))
 
-    def delivered_for_probe(self):
+    def delivered_for_probe(self, before_delivery=None, files=("message.txt",)):
         session = self.launch()
         self.task("TASK-042", "development")
-        (Path(self.state()["cwd"]) / "message.txt").write_text("Правка", encoding="utf-8")
+        cwd = Path(self.state()["cwd"])
+        for name in files:
+            path = cwd / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Правка", encoding="utf-8")
         self.request_run("prepare", source=session)
         self.request_run("checked", "Проверено", source=session)
         self.request_run("integrate", source=session)
+        if before_delivery:
+            before_delivery()
         self.request_run("delivered", "Рабочая версия", source=session)
         self.task("TASK-042", "testing")
         return session
+
+    def test_forward_delivery(self):
+        session = self.delivered_for_probe(lambda: self.git("commit", "--allow-empty", "-m", "Другой"))
+        self.request_run("result", "## Что изменилось\nТекст", session)
+        (self.tasks.parent / "message.txt").write_text("Ещё", encoding="utf-8")
+        self.git("commit", "-am", "Пересечение")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        report = self.state()["report"]
+        self.assertIn(self.git("rev-parse", "HEAD")[:7], report)
+        self.assertIn("message.txt", report)
+        cwd = Path(self.state()["cwd"])
+        self.request_run("confirm", "Проверено")
+        self.task("TASK-042", "done")
+        self.request_run("cleanup")
+        self.worker.tick()
+        self.assertFalse(cwd.exists())
+        self.assertEqual(self.git("show", "HEAD:message.txt"), "Ещё")
+
+    def test_delivery_warning_ignores_dist(self):
+        name = "taskboard/frontend/dist/index.html"
+        session = self.delivered_for_probe(files=(name,))
+        (self.tasks.parent / name).write_text("Сборка", encoding="utf-8")
+        self.git("commit", "-am", "Пересборка")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
+        ready, = [e for e in self.request_run("status")["dispatch"]["events"] if e["kind"] == "ready"]
+        self.assertNotIn(name, ready["text"])
+        self.assertNotIn(self.git("rev-parse", "HEAD")[:7], ready["text"])
+
+    def test_missing_before_acceptance(self):
+        self.delivered_to_lead()
+        commit = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-B", "dev", "HEAD^")
+        for operation in ("confirm", "return"):
+            with self.assertRaisesRegex(HTTPException, "git merge " + commit):
+                self.request_run(operation, "Проверка", request_id=operation)
+        self.assertTrue(Path(self.state()["cwd"]).exists())
+        self.git("merge", commit)
+        self.request_run("confirm", "Проверено")
+
+    def test_resume_with_question(self):
+        session = self.launch()
+        target = self.open_reply_target(session, text="Какой цвет?")
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.request_run("resume", "Сверь размеры", request_id="resume-q")
+        self.worker.tick()
+        self.assertIn("Сверь размеры", self.codex.sent[-1][1])
+        self.assertEqual(self.state()["question_id"], target["question_id"])
+        self.assertIsNone(self.state().get("reply_delivery"))
+        entries = api.api_dispatch_overview()["projects"][0]["runs"][0]["dialogue"]
+        self.assertEqual([(e["kind"], e["text"]) for e in entries],
+                         [("question", "Какой цвет?"), ("message", "Сверь размеры")])
+
+    def test_return_after_forward_delivery(self):
+        session = self.delivered_for_probe()
+        (self.tasks.parent / "other.txt").write_text("Другая задача", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-m", "Другой")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        events = self.request_run("status")["dispatch"]["events"]
+        ready, = [e for e in events if e["kind"] == "ready"]
+        self.assertNotIn("other.txt", ready["text"])
+        self.request_run("return", "Исправить", request_id="back")
+        self.worker.tick()
+        self.task("TASK-042", "development")
+        cwd = Path(self.state()["cwd"])
+        (cwd / "message.txt").write_text("Исправлено", encoding="utf-8")
+        self.request_run("prepare", source=session)
+        self.assertEqual((cwd / "other.txt").read_text("utf-8"), "Другая задача")
+
+    def test_resume_instruction(self):
+        session = self.launch()
+        for operation in ("resume", "refresh"):
+            with self.assertRaises(HTTPException) as error:
+                self.request_run(operation, "Уточнение", request_id="busy")
+            self.assertIn("dispatch message", str(error.exception.detail))
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        def resume(text):
+            return self.request_run("resume", text, request_id="again")["action"]
+        action = resume("Проверь ещё")
+        self.worker.tick()
+        self.assertEqual(resume("Проверь ещё")["id"], action["id"])
+        with self.assertRaises(HTTPException):
+            resume("Другое")
+        self.assertIn("Ведущий", self.codex.sent[-1][1])
+        self.assertEqual(sum(p.count("Проверь ещё") for _, p in self.codex.sent), 1)
+        self.assertTrue(any(e.get("source") == "lead" and e["text"] == "Проверь ещё"
+                            for e in self.state()["dialogue"]))
+
+    def test_refused_resume_instruction(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.request_run("resume", "Проверь ещё", request_id="refused")
+        self.codex.start_error = "Отказ"
+        self.worker.tick()
+        events = self.request_run("status")["dispatch"]["events"]
+        self.assertTrue(any(e["kind"] == "blocked" and "Текст продолжения не доставлен" in e["text"]
+                            for e in events))
+
+    def test_resume_instruction_races_with_manual_start(self):
+        session = self.launch()
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        self.task("TASK-042", "development", extra="paused: Ждём\n")
+        with self.assertRaisesRegex(HTTPException, "dispatch message"):
+            self.request_run("resume", "Дополнение", request_id="later")
+        self.task("TASK-042", "development")
+        self.request_run("resume", "Дополнение", request_id="later")
+        self.codex.turn(session, "manual", "inProgress")
+        self.worker.tick()
+        action = self.request_run("status")["dispatch"]["lead_action"]
+        self.assertEqual(action["state"], "failed")
+        self.assertIn("не доставлен", action["detail"])
+        self.assertEqual(self.state()["state"], "running")
+        self.assertEqual(len(self.codex.sent), 1)
 
     def test_ready_report_includes_delivery_once_and_saved_commit(self):
         session = self.delivered_for_probe()
@@ -4884,11 +5013,19 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertEqual(self.state()["turn_id"], "first")
             self.assertIn("другому ходу", self.state()["detail"])
             self.codex.threads[session]["turns"].pop()
+            commit = self.git("rev-parse", "HEAD")
+            self.git("checkout", "-B", "dev", "HEAD^")
             self.git("commit", "--allow-empty", "-m", "Другая версия")
             clock.return_value += 15
             self.worker.tick()
-        self.assertIn("коммит", self.state()["detail"])
+        self.assertIn("git merge " + commit, self.state()["detail"])
+        events = self.request_run("status")["dispatch"]["events"]
+        self.assertTrue(any(e["kind"] == "blocked" and "git merge " + commit in e["text"] for e in events))
         self.assertNotEqual(self.state()["state"], "ready")
+        self.git("merge", commit)
+        self.request_run("resume", request_id="restored")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "ready")
 
     def test_probe_recovers_existing_failed_delivery(self):
         session = self.delivered_for_probe()
@@ -5577,7 +5714,7 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.turn(session, "first", "failed")
         self.worker.tick()
         self.assertEqual(self.command("status", "TASK-042")["dispatch"]["state"], "failed")
-        action = ("resume", "TASK-042", "--request-id", "after-limit")
+        action = ("resume", "TASK-042", "Продолжай после сбоя", "--request-id", "after-limit")
         accepted = self.command(*action)["action"]
         self.codex.lose_response = True
         self.worker.tick()

@@ -595,6 +595,50 @@ def apply(work: dict) -> None:
         git(root, "update-ref", ref, candidate, work["merge_tip"])
 
 
+class MissingDelivery(WorkspaceError):
+    """История ветки больше не подтверждает поставку."""
+
+
+def delivery_tip(work: dict, retry: str) -> str:
+    root = Path(work["tasks_dir"]).parent
+    target, commit_id = work["target"], work["integration_commit"]
+    tip = head(root, target)
+    if tip != commit_id:
+        result = git(root, "merge-base", "--is-ancestor", commit_id, tip, check=False)
+        if result.returncode == 1:
+            raise MissingDelivery(
+                f"Ветка {target} не содержит коммит поставки {commit_id}. Рабочая папка сохранена. "
+                f"В папке ветки {target} выполните `git merge {commit_id}`, затем {retry}.")
+        if result.returncode:
+            raise WorkspaceError(f"Не удалось проверить коммит {commit_id} в ветке {target}.")
+    return tip
+
+
+def overlap_warning(work: dict, tip: str) -> str:
+    """Сравниваем пути каждого последующего коммита, включая отменённые правки."""
+    root = Path(work["tasks_dir"]).parent
+    commit_id = work["integration_commit"]
+    if tip == commit_id or commit_id == work["merge_tip"]:
+        return ""
+    try:
+        paths = git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit_id).stdout
+        own = {p for p in paths.split("\0") if p and not p.startswith(("taskboard/frontend/dist/", "frontend/dist/"))}
+        if not own:
+            return ""
+        history = git(root, "log", "--format=%x00%H", "--name-only", "-z", "--diff-merges=first-parent",
+                      f"{commit_id}..{tip}").stdout
+        for item in history.split("\0\0"):
+            revision, _, names = item.lstrip("\0").partition("\0")
+            common = sorted(own.intersection(names.removeprefix("\n").split("\0")))
+            if common:
+                listing = ", ".join(common[:3])[:180].replace("\n", " ")
+                more = "…" if len(common) > 3 or len(listing) == 180 else ""
+                return f"Коммит {revision[:7]} также изменил {listing}{more}."
+    except WorkspaceError:
+        return "Не удалось сверить файлы последующих коммитов."
+    return ""
+
+
 def cleanup(work: dict, *, idle_server=None) -> None:
     tasks_dir = Path(work["tasks_dir"])
     cwd = Path(work["cwd"])
@@ -604,8 +648,8 @@ def cleanup(work: dict, *, idle_server=None) -> None:
             or cwd.parent.resolve() != cwd.parent or work["branch"] != "taskmark/" + cwd.name):
         raise WorkspaceError("Папка или ветка больше не соответствует рабочей копии Taskmark.")
     candidate = work["integration_commit"]
-    if candidate and git(root, "merge-base", "--is-ancestor", candidate, work["target"], check=False).returncode:
-        raise WorkspaceError("Рабочая папка сохранена: интеграционная ветка не содержит принятый коммит.")
+    if candidate:
+        delivery_tip(work, "повторите dispatch cleanup")
 
     shared = cwd / tasks_dir.name
     if _registered_for_cleanup(root, cwd, ref):

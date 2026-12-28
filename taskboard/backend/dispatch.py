@@ -55,7 +55,7 @@ OCCUPIES = f"(NOT ({FINISHED}) AND state NOT IN ('{SUSPENDED}', '{RETURNING}') A
 # Сообщение о долгом ходе верно, пока ход не сдвинулся и не ждёт ответа.
 CURRENT_ACTIVITY = ("(event.id IS run.activity_event AND run.state IN ('running', 'reconcile') "
                     "AND run.question_id IS NULL)")
-DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer"}
+DIALOGUE_EVENTS = {"message", "message_reaction", "message_answer", "resume_instruction"}
 CHANGE_SIGNAL = b"changed\n"
 # Среда не приняла сообщение ведущего. Событие создаёт сама база: отметку «не доставлено»
 # ставят и триггеры закрытия поручения, и доставка.
@@ -1449,7 +1449,7 @@ class Store:
             """, ids)]
             orders = [order for order in dict.fromkeys(orders) if order not in run["request"]]
             if orders:
-                text += "\n\nУказания, которые прежний исполнитель мог не выполнить:\n" + "\n\n".join(orders)
+                text += "\n\nУказания, которые прежний исполнитель мог не выполнить:\nВедущий:\n" + "\n\n".join(orders)
             answers = [f"Вопрос: {row['question']}\nОтвет: {row['text']}" for row in db.execute(f"""
                 SELECT reply.text, COALESCE(question.text, '') AS question FROM dispatch_replies reply
                 LEFT JOIN dispatch_events question ON question.id = reply.question_version
@@ -2654,6 +2654,15 @@ class Store:
                 AND (state IN ('queued', 'verifying') OR (kind = 'refresh' AND state = 'started'))
                 ORDER BY rowid DESC LIMIT 1
             """, (run["id"],)).fetchone()
+            review = stage == _review_status(pipeline)
+            resumable = (stage in {pipeline.action("start"), pipeline.action("pick")}
+                         or review and self._return_begun(db, run))
+            work = self._workspace(db, run["tasks_dir"], run["task_id"]) if review else None
+            recheck = (kind == "resume" and review and run["state"] == "idle"
+                       and work and work["phase"] == "delivered" and run["checks"])
+            if kind == "resume" and text and (
+                    pending or run["state"] not in {"idle", "failed"} or not resumable):
+                raise DispatchError(f"Эта команда сейчас не принимает текст. Используйте dispatch message {run['task_id']}.")
             if any(choice) and run["state"] not in {"idle", "failed"}:
                 raise DispatchError("Модель и уровень работающего исполнителя не меняются. Сначала остановите его ход, "
                                     "затем повторите команду.")
@@ -2661,10 +2670,8 @@ class Store:
                 if pending["kind"] == kind and not any(choice):
                     return dict(pending)
                 raise DispatchError("Для поручения уже ждёт выполнения другой запрос.")
-            if kind in {"resume", "recover"} and (
-                    run["state"] in {"ready", "closed", "paused"}
-                    or stage not in {pipeline.action("start"), pipeline.action("pick")}
-                    and not (stage == _review_status(pipeline) and self._return_begun(db, run))):
+            if kind in {"resume", "recover"} and not recheck and (
+                    run["state"] in {"ready", "closed", "paused"} or not resumable):
                 raise DispatchError("Возобновить можно прерванное или действующее поручение на рабочем этапе.")
             if kind == "refresh" and run["state"] in FINISHED_STATES:
                 raise DispatchError("У завершившего работу исполнителя доступна сохранённая сводка.")
@@ -2679,6 +2686,12 @@ class Store:
                 INSERT INTO dispatch_lead_actions (id, run_id, kind, request_id, text, prior_state)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (action_id, run["id"], kind, request_id, text, run["state"]))
+            if kind in {"resume", "recover"} and text:
+                self._fact(db, run["id"], "resume_instruction", text, action_id)
+            if recheck:
+                # Ход уже завершён. Повторно сверяем его без нового сообщения исполнителю.
+                db.execute("UPDATE dispatch_lead_actions SET state = 'observing' WHERE id = ?", (action_id,))
+                db.execute("UPDATE dispatch_runs SET state = 'reconcile', next_probe = NULL WHERE id = ?", (run["id"],))
             if run["state"] in FINISHED_STATES:
                 db.execute("UPDATE dispatch_runs SET state = 'reconcile', detail = NULL WHERE id = ?", (run["id"],))
             return dict(db.execute(f"SELECT {fields} FROM dispatch_lead_actions WHERE id = ?",
@@ -2952,13 +2965,16 @@ class Store:
 
     def update_lead_action(self, action: dict, state: str, turn_id: str | None = None,
                            detail: str | None = None) -> bool:
+        if state == "failed" and action["kind"] in {"resume", "recover"} and action.get("text"):
+            detail = f"Текст продолжения не доставлен. {detail}"
         with self.connection() as db:
             item = db.execute("""
                 UPDATE dispatch_lead_actions SET state = ?, turn_id = ?, detail = ?
                 WHERE id = ? AND state = ? AND (? IS NULL OR text = ?)
             """, (state, turn_id, detail, action["id"], action["state"], action.get("text"), action.get("text")))
             if item.rowcount and state == "failed":
-                if action["prior_state"] in FINISHED_STATES:
+                # Ход, начатый вручную до отправки resume, уже надо наблюдать.
+                if action["prior_state"] in FINISHED_STATES and not (action["kind"] == "resume" and turn_id):
                     db.execute("UPDATE dispatch_runs SET state = ?, detail = ? WHERE id = ?",
                                (action["prior_state"], detail, action["run_id"]))
                 self._event(db, action["run_id"], "blocked", detail,
@@ -3055,11 +3071,11 @@ class Store:
             """, (run_id,))
             if not item.rowcount:
                 return False
-            self._ready_event(db, run_id)
+            self._ready_event(db, run_id, (observed or {}).get("delivery_warning", ""))
             return True
 
     @staticmethod
-    def _ready_event(db, run_id: int) -> int:
+    def _ready_event(db, run_id: int, warning: str = "") -> int:
         checks = db.execute("SELECT checks FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()["checks"]
         summary = db.execute("""
             SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'result'
@@ -3084,6 +3100,9 @@ class Store:
             text = result + REPORT_DETAILS + checks
         else:
             text = f"{result}\n\n{checks}" if result else checks
+        if warning:
+            heading, sep, body = text.partition("\n")
+            text = heading + "\n" + warning + sep + body
         return Store._event(db, run_id, "ready", text)
 
     @staticmethod
@@ -3454,6 +3473,8 @@ def return_command(tasks_dir: Path, task_id: str, source: str, operation: str, t
                 raise DispatchError("Карточка отсутствует или задача на паузе.")
             if run["session_id"] and (not work or not Path(run["cwd"]).is_dir() or work["cwd"] != run["cwd"]):
                 raise DispatchError("Исходная рабочая папка исполнителя недоступна.")
+            if work and work["phase"] == "delivered" and run["state"] == "ready":
+                _check_delivery(work, "dispatch return")
             action = store.queue_return(
                 run, text, request_id, stage, pipeline,
                 (executor_harness or run["harness"]) if new_executor else None, choice)
@@ -3495,6 +3516,8 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
         return {"ok": True}
     run = store.find(tasks_dir, task_id)
     check_return_lead(run, task_id, source)
+    if text.strip() and (operation == "refresh" or operation == "resume" and not run["session_id"]):
+        raise DispatchError(f"Эта команда сейчас не принимает текст. Используйте dispatch message {task_id}.")
     if not run["session_id"]:
         raise DispatchError("Сессия исполнителя ещё не открылась. Проверьте состояние поручения.")
     if not request_id.strip() or (operation in {"recover", "recover-question"} and not text.strip()):
@@ -3506,6 +3529,8 @@ def lead_command(tasks_dir: Path, task_id: str, source: str, operation: str,
             raise DispatchError("Для восстановления среда исполнителя должна доверять папке проекта.", 403)
     task = parse_task(tasks_dir, task_id)
     if not task or stall_of(task["meta"])["paused"]:
+        if operation == "resume" and text.strip():
+            raise DispatchError("Продолжение недоступно. Для дополнения используйте dispatch message.")
         raise DispatchError("Карточка отсутствует или задача на паузе.")
     pipeline = load_pipeline(config.load_project_config(tasks_dir))
     stage = task["meta"].get("status", "")
@@ -3592,6 +3617,8 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
             dialogue.append(((event_id, 0), _dialogue_entry("question", {**event, **author})))
         elif kind == "summary":
             dialogue.append(((event_id, 0), _dialogue_entry(kind, event)))
+        elif kind == "resume_instruction":
+            dialogue.append(((event_id, 0), _dialogue_entry("message", {**event, "source": "lead"})))
         elif kind in DIALOGUE_EVENTS:
             entry = by_event.get(event_id) if kind == "message" else event
             if entry:
@@ -4175,6 +4202,13 @@ def _publish_delivery(work: dict, run: dict) -> None:
     _record_delivery(work)
 
 
+def _check_delivery(work: dict, command: str) -> None:
+    try:
+        dispatch_git.delivery_tip(work, "повторите " + command)
+    except dispatch_git.WorkspaceError as exc:
+        raise DispatchError(str(exc)) from exc
+
+
 def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
     if work["phase"] == "delivered":
         return
@@ -4182,8 +4216,7 @@ def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
         raise DispatchError("Укажите, где и как проверить подготовленную рабочую версию.")
     _require_place(work, run)
     root = Path(work["tasks_dir"]).parent
-    if dispatch_git.head(root, work["target"]) != work["integration_commit"]:
-        raise DispatchError("Интеграционная ветка изменилась. Подготовьте версию заново.")
+    dispatch_git.delivery_tip(work, "повторите dispatch delivered")
     if (dispatch_git.registered_worktrees(root).get(work["target"]) == root
             and dispatch_git.value(root, "status", "--porcelain", "--untracked-files=no")):
         raise DispatchError("В интеграционной рабочей папке изменились отслеживаемые файлы.")
@@ -4216,6 +4249,7 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                     return status(tasks_dir, task_id)
                 if work["phase"] != "delivered" or stage != review or not text:
                     raise DispatchError("Подтверждается готовая рабочая версия на этапе проверки.")
+                _check_delivery(work, "dispatch confirm")
                 decision = " ".join(text.split())
                 notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
                 def record_decision() -> None:
@@ -4897,13 +4931,18 @@ class Worker:
         if turn.state != "completed":
             return False
         try:
-            current = dispatch_git.head(Path(run["tasks_dir"]).parent, work["target"])
+            current = dispatch_git.delivery_tip(work, f"выполните dispatch resume {run['task_id']} --request-id ID")
+        except dispatch_git.MissingDelivery as exc:
+            self.store.record_blocked(run["id"], str(exc), f"delivery:{turn.id}:{work['integration_commit']}")
+            self._update_state(run, "idle", detail=str(exc))
+            return True
         except (OSError, dispatch_git.WorkspaceError):
             self._retry(run, "Не удалось проверить интеграционную ветку.")
             return True
-        if work["cwd"] != run["cwd"] or current != work["integration_commit"]:
-            self._update_state(run, "idle", detail="Папка или коммит поставки не совпадает с рабочей версией.")
+        if work["cwd"] != run["cwd"]:
+            self._update_state(run, "idle", detail="Папка поставки не совпадает с рабочей версией.")
             return True
+        run["delivery_warning"] = dispatch_git.overlap_warning(work, current)
         return False
 
     def _record_recovery(self, run: dict, turn_id: str, reason: str, state: str = "idle",
@@ -4983,7 +5022,7 @@ class Worker:
             return stop("Состояние поручения изменилось. Проверьте его перед продолжением.")
         self.store.probe_limit(run)
         try:
-            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
+            turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action, turn),
                                             folders=_shared_folders(run), choice=_choice(run))
         except ChoiceRefused as exc:
             self._refuse_choice(run, str(exc), action)
@@ -5272,7 +5311,7 @@ class Worker:
         if self.store.move_lead_event(event["id"], event["delivery"], "inbox", event["source_session_id"]) and self.on_change is not None:
             self.on_change()
 
-    def _lead_prompt(self, run: dict, action: dict) -> str:
+    def _lead_prompt(self, run: dict, action: dict, previous: Turn | None = None) -> str:
         task_id = run["task_id"]
         if action["kind"] == "resume" and action["request_id"].startswith("limit:"):
             instruction = (f"Лимит {agent_name(run)} восстановлен. Продолжи в этой сессии с сохранённого шага. "
@@ -5303,6 +5342,13 @@ class Worker:
         else:
             instruction = ("Пользователь просит продолжить прерванную работу в этой сессии. "
                            "Сверь карточку, имеющиеся правки и открытый вопрос. Продолжай с сохранённого шага.")
+        if action["kind"] == "resume":
+            if previous and previous.unsent:
+                instruction = previous.unsent + "\n\n" + instruction
+            elif previous and (previous.network or previous.choice):
+                instruction += " Выполни оставшееся без ответа предыдущее сообщение."
+            if action.get("text"):
+                instruction += "\n\nВедущий (это не ответ на открытый вопрос):\n" + action["text"]
         return f"Taskmark, запрос {action['id']} по {task_id}.\n\n{instruction}" + self.store.environment_note(
             run["id"], run["turn_id"])
 
@@ -5380,8 +5426,9 @@ class Worker:
         kind = action["kind"]
         state = action["state"]
         if state == "verifying":
+            previous = next((item for item in snapshot.turns if item.id == run["turn_id"]), None)
             turn = (next((item for item in snapshot.turns if item.id == action["turn_id"]), None)
-                    or snapshot.input_turn(self._lead_prompt(run, action)))
+                    or snapshot.input_turn(self._lead_prompt(run, action, previous)))
             if turn and kind == "return" and any(_choice(run)):
                 # Возврат снимает сдачу. До первого ответа модель ещё может оказаться недоступной.
                 if turn.choice:
@@ -5422,7 +5469,10 @@ class Worker:
         if kind == "integrate" and (run["question_id"] or not self._may_deliver(run)):
             return False  # Пауза или конец маршрута снимут задачу с очереди.
         if snapshot.active:
-            if kind in {"resume", "recover"}:
+            if kind == "resume" and action["text"]:
+                self.store.update_lead_action(action, "failed", latest.id,
+                                              "Исполнитель уже работает. Используйте dispatch message.")
+            elif kind in {"resume", "recover"}:
                 self.store.update_lead_action(action, "observing", latest.id)
             return False
         if self.store.pending_replies(run["id"]):
@@ -5450,15 +5500,15 @@ class Worker:
                 return True
             action["state"] = "verifying"
             permissions = self.store.consultation_permissions(run["id"]) if kind == "return" else None
-            if kind == "resume" and (latest.network or latest.choice):
+            if kind == "resume" and not action["text"] and (latest.network or latest.choice):
                 # Прежнее сообщение исполнитель не выполнял: повторяем его, а не просьбу продолжить.
                 turn_id = self._agent(run).retry(run["session_id"], latest.id, choice=_choice(run))
-                if latest.network:
-                    self.store.network_retried(run, turn_id)
             else:
-                turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action),
+                turn_id = self._agent(run).send(run["session_id"], self._lead_prompt(run, action, latest),
                                                 permissions=permissions, folders=_shared_folders(run),
                                                 choice=_choice(run))
+            if kind == "resume" and latest.network:
+                self.store.network_retried(run, turn_id)
         except ChoiceRefused as exc:
             self._refuse_choice(run, str(exc), action)
         except SessionBusy:
