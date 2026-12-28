@@ -726,20 +726,28 @@ test('деления полосы называют состояние задач
 test('проход и диспетчер показывают состояние отправленного ответа, а остановки требуют внимания', async () => {
   const { p, changed } = mockPass({ lead: 'lead-1' })
   const run = p.runs[0]
-  Object.assign(run, { display_state: 'reply_pending', reply_delivery: 'pending', can_reply: false })
+  Object.assign(run, { harness: 'codex', display_state: 'reply_pending', reply_delivery: 'pending', can_reply: false })
+  const reply = { kind: 'reply', id: 'answer-7', question_version: 12, text: 'Правку подтверждаю', state: 'verifying' }
+  run.dialogue = [...run.dialogue, reply]
   const panel = await openDispatcher()
   fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
+  fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
   fireEvent.click(panel.getByText('По ведущим'))
   const bar = within(panel.getByRole('group', { name: 'Состояния задач прохода' }))
   const asks = () => panel.queryByRole('button', { name: 'Нужен ваш ответ' })
   expect(panel.getAllByText('Ответ ожидает доставки')).toHaveLength(1)
+  expect(panel.queryByText('сверяем доставку')).toBeNull()
+  expect(panel.queryByRole('img', { name: 'Доставлено' })).toBeNull()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ ожидает доставки' })).toBeTruthy()
   expect(panel.queryByText(/1 ждёт ответа/)).toBeNull()
   expect(asks()).toBeNull()
 
   Object.assign(run, { display_state: 'running', reply_delivery: 'delivered' })
+  reply.state = 'delivered'
   await act(async () => changed())
   expect(await panel.findByText('Ответ передан')).toBeTruthy()
+  const answer = within(panel.getByText('Правку подтверждаю').closest('.thread-entry'))
+  expect(answer.getByRole('img', { name: 'Доставлено' })).toBeTruthy()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ передан' })).toBeTruthy()
   expect(asks()).toBeNull()
 
@@ -753,6 +761,7 @@ test('проход и диспетчер показывают состояние
   fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
 
   Object.assign(run, { display_state: 'reply_failed', reply_delivery: 'failed', detail: 'Исполнитель не открыл чат.' })
+  reply.state = 'failed'
   await act(async () => changed())
   expect(await panel.findByText('Откройте чат исполнителя и отправьте ответ там.')).toBeTruthy()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ не доставлен' })).toBeTruthy()
@@ -763,6 +772,8 @@ test('проход и диспетчер показывают состояние
   run.participants[1].state = 'idle'
   await act(async () => changed())
   expect(await bar.findByRole('button', { name: 'TASK-007: Ждёт вас' })).toBeTruthy()
+  fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
+  expect(panel.getByText('Codex отклонил ответ')).toBeTruthy()
   expect(panel.getAllByRole('button', { name: 'Нужен ваш ответ' }).length).toBeGreaterThan(0)
   expect(panel.getByText(/1 ждёт ответа/)).toBeTruthy()
 })
@@ -1483,6 +1494,10 @@ test('в пустом диалоге диспетчера можно напис�
 test('диспетчер показывает реплики без подложек и безопасный Markdown', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
+  run.dialogue.push({ kind: 'question', id: 'updated-question', text:
+    '**Согласуете обновлённые сценарии?**\n\nПункты 1–4 без изменений.\n\n' +
+    '5. **Проход без активных поручений**\n   - Новые поручения добавляются в ту же группу.'
+  })
   run.dialogue.push({ kind: 'agent', id: 'markdown', text:
     '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
     '1. **Общий диалог.**\n2. [Ссылка](javascript:alert%281%29) и [файл](file:///C:/test.txt).\n\n' +
@@ -1499,6 +1514,8 @@ test('диспетчер показывает реплики без подлож
   expect(agentEntry.querySelector('.dispatch-entry-text').classList.contains('whitespace-pre-wrap')).toBe(false)
   expect(agentEntry.querySelector('p + ol')?.children).toHaveLength(2)
   expect(agentEntry.querySelector('pre code')?.textContent).toBe('шаг 1\n  шаг 2\n')
+  expect(thread.querySelector('ol[start="5"] strong').textContent).toBe('Проход без активных поручений')
+  expect(within(thread).getByText('Пункты 1–4 без изменений.').tagName).toBe('P')
   expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
   expect(within(thread).queryByRole('link')).toBeNull()
@@ -1508,27 +1525,35 @@ test('диспетчер показывает реплики без подлож
 test('диалог подписывает ответы с доски, от ведущего и из Telegram', async () => {
   const { dashboard } = mockDispatcher()
   const [run] = dashboard.projects[0].runs
+  run.harness = 'codex'
   run.dialogue.push(
-    { kind: 'reply', id: 'r1', text: 'Ответ с доски', source: 'board' },
-    { kind: 'reply', id: 'r2', text: 'Ответ ведущего', source: 'lead' },
-    { kind: 'reply', id: 'r3', text: 'Ответ из чата', source: 'telegram' },
+    { kind: 'reply', id: 'r1', text: 'Ответ с доски', source: 'board', state: 'delivered' },
+    { kind: 'reply', id: 'r2', text: 'Ответ ведущего', source: 'lead', state: 'delivered' },
+    { kind: 'reply', id: 'r3', text: 'Ответ из чата', source: 'telegram', state: 'delivered' },
     { kind: 'question', id: 'q4', text: 'Вопрос ведущего', source: 'lead' },
     { kind: 'message', id: 'm5', text: 'Сообщение с доски', source: 'board', state: 'delivered' },
     { kind: 'message', id: 'm6', text: 'Дополнение ведущего', source: 'lead', state: 'queued' },
-    { kind: 'message', id: 'm7', text: 'Опоздавшее дополнение', source: 'lead', state: 'failed' })
+    { kind: 'message', id: 'm7', text: 'Опоздавшее дополнение', source: 'lead', state: 'failed' },
+    { kind: 'message', id: 'm8', text: 'Исход неизвестен', source: 'lead', state: 'unknown' },
+    { kind: 'reply', id: 'r9', text: 'Ответ на прежний вопрос', question_version: 4, state: 'failed' })
   const dialog = await openDispatcher()
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
   const thread = within(dialog.getByRole('list', { name: 'Диалог с исполнителем' }))
   const header = text => thread.getByText(text).closest('li').firstElementChild
   expect(header('Подтверждаете правку?').textContent).toBe('Исполнительвопрос')
-  expect(header('Ответ с доски').textContent).toBe('Вы')
-  expect(header('Ответ из чата').textContent).toBe('ВыИз Telegram')
-  expect(header('Сообщение с доски').textContent).toBe('Вы')
+  expect(header('Ответ с доски').textContent).toBe('Вы✓')
+  expect(header('Ответ из чата').textContent).toBe('Вы✓Из Telegram')
+  expect(header('Сообщение с доски').textContent).toBe('Вы✓')
   expect(header('Дополнение ведущего').textContent).toBe('Ведущийожидает доставки')
   expect(header('Опоздавшее дополнение').textContent).toBe('Ведущийне доставлено')
+  expect(header('Исход неизвестен').textContent).toBe('Ведущийнеизвестно, дошло ли')
+  expect(header('Ответ на прежний вопрос').textContent).toBe('ВыCodex отклонил ответ')
+  expect(header('Ответ ведущего').textContent).toBe('Ведущий✓')
   for (const text of ['Ответ ведущего', 'Вопрос ведущего']) {
-    expect(header(text).textContent).toBe('Ведущий')
     expect(thread.getByText(text).closest('li').className).toBe('thread-entry role-lead')
+  }
+  for (const text of ['Ответ с доски', 'Ответ из чата', 'Ответ ведущего', 'Сообщение с доски']) {
+    expect(within(header(text)).getByRole('img', { name: 'Доставлено' }).title).toBe('Доставлено')
   }
 })
 

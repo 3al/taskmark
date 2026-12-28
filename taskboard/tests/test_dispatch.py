@@ -5178,6 +5178,28 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual((second["task_id"], second["kind"]), ("TASK-041", "blocked"))
         self.assertEqual(self.command("inbox")["events"], [ready])
 
+    def test_markdown_question_survives_file_event_and_dialogue(self):
+        session = self.launch()
+        text = ('**Согласуете обновлённые сценарии TASK-422?**\n\n'
+                'Пункты 1–4 без изменений.\n\n'
+                '5. **Проход без активных поручений**\n'
+                '   - Убираем раздел «Другие передачи».\n'
+                '   - Новые поручения добавляются в ту же группу без дублей.\n\n'
+                'Проверим через API и компонентные тесты.')
+        source = self.home / "question.md"
+        source.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
+        for _ in range(2):
+            self.command("question", "TASK-042", "--text-file", str(source),
+                         "--request-id", "markdown-question", source=session)
+
+        [event] = self.command("inbox")["events"]
+        self.assertEqual((event["kind"], event["text"]), ("question", text))
+        for read in (lambda: api.api_task("TASK-042")["dispatch"],
+                     lambda: api.api_dispatch_overview()["projects"][0]["runs"][0]):
+            for _ in range(2):
+                [entry] = read()["dialogue"]
+                self.assertEqual((entry["kind"], entry["text"]), ("question", text))
+
     def test_lead_status_reads_saved_summary_and_queues_a_fresh_one_once(self):
         session = self.launch()
         first = self.command("refresh", "TASK-042", "--request-id", "refresh-1")["action"]
@@ -5190,12 +5212,18 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.worker.tick()
         self.assertEqual(len(self.codex.sent), 2)
-        self.command("summary", "TASK-042", "Парсер готов, проверяю доставку",
+        text = '**Парсер готов.**\n\nПроверяю доставку.\n\n- Вопрос\n- Ответ'
+        source = self.home / "summary.md"
+        source.write_text(text, encoding="utf-8")
+        self.command("summary", "TASK-042", "--text-file", str(source),
                      "--request-id", first["id"], source=session)
-        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["summary"]["text"],
-                         "Парсер готов, проверяю доставку")
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["summary"]["text"], text)
         self.assertEqual(len(self.codex.sent), 2)
-        self.assertEqual(self.command("inbox")["events"][0]["kind"], "summary")
+        [event] = self.command("inbox")["events"]
+        self.assertEqual((event["kind"], event["text"]), ("summary", text))
+        for run in (api.api_task("TASK-042")["dispatch"], api.api_dispatch_overview()["projects"][0]["runs"][0]):
+            [entry] = run["dialogue"]
+            self.assertEqual((entry["kind"], entry["text"]), ("agent", text))
 
     def unloaded_delivery(self, kind):
         session = self.launch()

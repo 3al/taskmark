@@ -3545,7 +3545,7 @@ def workspace_view(tasks_dir: Path, task_id: str) -> dict | None:
 
 
 def _dialogue_entry(kind: str, entry: dict) -> dict:
-    kind = {"message_reaction": "reaction", "message_answer": "agent"}.get(kind, kind)
+    kind = {"message_reaction": "reaction", "message_answer": "agent", "summary": "agent"}.get(kind, kind)
     return {"kind": kind, "id": entry["id"], "text": entry["text"],
             **{key: entry[key] for key in ("state", "detail", "source", "occurred_at", "resent") if entry.get(key)}}
 
@@ -3565,6 +3565,8 @@ def dialogue_view(run: dict, events: list[dict], replies: list[dict], messages=(
             # Вопрос о восстановлении задаёт ведущий, остальные — исполнитель.
             author = {"source": "lead"} if kind == "recovery_question" else {}
             dialogue.append(((event_id, 0), _dialogue_entry("question", {**event, **author})))
+        elif kind == "summary":
+            dialogue.append(((event_id, 0), _dialogue_entry(kind, event)))
         elif kind in DIALOGUE_EVENTS:
             entry = by_event.get(event_id) if kind == "message" else event
             if entry:
