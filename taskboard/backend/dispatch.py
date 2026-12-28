@@ -4253,8 +4253,11 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
         raise DispatchError("Укажите текст вопроса, решения или проверок.", 400)
     if run["kind"] == "discard" and operation != "cleanup_report":
         raise DispatchError("Исполнитель разбирает только остатки отменённого поручения.")
+    question_markdown = None
     if operation == "question":
-        if store.open_question(run["id"], text.strip(), request_id):
+        question = text.strip()
+        if store.open_question(run["id"], question, request_id):
+            question_markdown = question
             project = registry.find_project(tasks_dir)
             model, effort = store.participant_model(source)
             notices.emit("agent", f"{task_id} · Исполнитель ждёт ответа",
@@ -4301,7 +4304,10 @@ def agent_update(tasks_dir: Path, task_id: str, source: str, operation: str,
     elif operation == "cleanup_report":
         if run["kind"] != "discard" or not store.update(run["id"], checks=text.strip()):
             raise DispatchError("Команда доступна действующему исполнителю очистки.")
-    return {"dispatch": snapshot(store.find(tasks_dir, task_id))}
+    result = {"dispatch": snapshot(store.find(tasks_dir, task_id))}
+    if operation == "question":
+        result["question_markdown"] = question_markdown
+    return result
 
 
 def _decision_note(task_id: str) -> str:
@@ -4325,6 +4331,18 @@ def _not_started(reason: str, returned: bool | str) -> str:
 
 def _shared_folders(run: dict) -> tuple[Path, ...]:
     return dispatch_git.shared_folders(Path(run["cwd"]), Path(run["tasks_dir"]))
+
+
+def _question_instructions(task_id: str) -> str:
+    return (
+        f"Новый вопрос или уточнение сохрани через `py tasks/set_status.py dispatch question {task_id} "
+        '"текст" --request-id ID` с новым ID. Для многострочного текста используй --text-file. '
+        "Одной обычной репликой выведи только Markdown из ответа команды дословно "
+        "(в JSON это поле question_markdown). При повторе с тем же ID новой реплики нет. "
+        f"При восстановлении сверь вопрос и доставку ответа через `dispatch status {task_id}`. "
+        "Если вопрос открыт и ответа нет, дай одну короткую строку со ссылкой на карточку. "
+        "Если ответ доставлен, продолжай с ним. "
+    )
 
 
 def _prompt(run: dict) -> str:
@@ -4351,8 +4369,8 @@ def _prompt(run: dict) -> str:
             "сохрани принятое поведение и изменения интеграционной ветки. "
             "Разреши конфликт только здесь и запусти проверки. "
             "Индекс, слияние и коммит обработает Taskmark. "
-            f"Если нужно выбрать поведение, сохрани вопрос через `py {command} question {task_id} "
-            f'"текст" --request-id ID`. После ответа {_decision_note(task_id)}. Затем закрой вопрос через '
+            f"{_question_instructions(task_id)}"
+            f"После ответа {_decision_note(task_id)}. Затем закрой вопрос через "
             f'`py {command} resolve {task_id} "та же строка"` с текущими ID и версией. '
             f"Если принятое поведение сохранилось, выполни `py {command} reconciled {task_id} "
             f'"проверки"`. Если поведение изменилось, выполни `py {command} recheck {task_id} '
@@ -4365,16 +4383,12 @@ def _prompt(run: dict) -> str:
         f"Пользователь поручил тебе выполнить ровно {task_id} в этом проекте. "
         "Прочитай проектные инструкции и веди задачу обычными скиллами до передачи человеку. "
         "Ты уже исполнитель поручения. Сохраняй работу в этой сессии, не передавай её диспетчеру заново. "
-        f"Перед вопросом сохрани его командой `py {command} question {task_id} \"текст\" --request-id ID`. "
-        "Для каждого вопроса или уточнения используй новый ID, при повторе команды используй тот же ID. "
-        "Задай вопрос обычной репликой в этой сессии. "
+        f"{_question_instructions(task_id)}"
         "Решения в границах поручения принимай самостоятельно и значимое записывай в карточку. "
         f'Записывай через `py tasks/set_status.py {task_id} --note "суть" --agent "твоя модель"` завершение '
         "каждой самостоятельной части и начало долгой проверки: что запущено и сколько примерно займёт. "
         f"Если работа встала, сохрани причину для ведущего через `py {command} blocked {task_id} "
         '"причина" --request-id ID`. '
-        f"Открытый вопрос можно прочитать через `py {command} status {task_id}`. "
-        "Если нужен встречный вопрос, сохрани его текст той же командой question. "
         f"Когда пользователь действительно принял решение, {_decision_note(task_id)}. "
         f"Затем вызови `py {command} resolve {task_id} \"та же строка\" --question-id ID --question-version ВЕРСИЯ`, "
         "взяв question_id и question_version из текущего состояния. "

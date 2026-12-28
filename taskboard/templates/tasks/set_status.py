@@ -4001,7 +4001,14 @@ def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
             if result is not None:
                 result.update(json.load(response))
             elif not quiet:
-                print(response.read().decode("utf-8"))
+                output = response.read().decode("utf-8")
+                if payload["operation"] == "question":
+                    reply = json.loads(output)
+                    if "question_markdown" in reply:
+                        if reply["question_markdown"] is not None:
+                            print(reply["question_markdown"])
+                        return 0
+                print(output)
     except HTTPError as exc:
         if standalone and exc.code == 404:
             print(json.dumps({"route": "local"}))
