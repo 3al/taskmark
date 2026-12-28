@@ -212,7 +212,10 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
+  const stopped = !recovery && !run.waits && !run.integration && !run.next_probe &&
+    (run.state === 'failed' || (run.state === 'idle' && Boolean(run.detail)))
   const heading = run.reply_interrupted ? 'Ход прервался'
+    : stopped && !failedReply && !hasQuestion ? (run.state === 'failed' ? 'Запуск остановлен' : 'Ход остановился')
     : reply && (!recovery || failedReply) ? reply.label
     : hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
@@ -221,7 +224,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     : recovery ? label
     : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
     : dispatchLabel(run.state, agent) || label
-  const attention = !!(failedReply || run.reply_interrupted || hasQuestion || run.state === 'input'
+  const attention = !!(stopped || failedReply || run.reply_interrupted || hasQuestion || run.state === 'input'
     || (!run.waits && recovery?.owner === 'human' && !reply))
   const colors = failedReply || run.reply_interrupted ? 'border-rose-400/50 bg-rose-500/10 text-rose-200'
     : attention ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'

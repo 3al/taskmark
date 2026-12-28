@@ -1134,3 +1134,24 @@ test('открытая карточка следует за вопросом и 
     vi.useRealTimers()
   }
 })
+
+test.each([
+  ['Запуск остановлен', { state: 'failed', detail: 'Codex не принял выбор' }, true],
+  ['Ход остановился', { detail: 'Нет доступа к npm' }, true],
+  ['Ход Codex завершён', { detail: null }, false],
+  ['Разбор остановки', { recovery: { owner: 'lead' } }, false],
+  ['Ждёт сети', { waits: { kind: 'network' } }, false],
+  ['Ждёт лимита', { waits: { kind: 'limit' } }, false],
+  ['Поручение принято', { state: 'queued' }, false],
+  ['Ждёт интеграции', { integration: { state: 'waiting' } }, false],
+  ['Идёт интеграция', { integration: { state: 'active' } }, false],
+])('остановка и ожидание — %s', async (heading, fields, attention) => {
+  const dispatch = { state: 'idle', harness: 'codex', detail: 'Причина', ...fields }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  const button = await screen.findByRole('button', { name: heading })
+  expect(button.getAttribute('aria-expanded')).toBe(String(attention))
+  const section = button.closest('section')
+  expect(section.className.includes('amber')).toBe(attention)
+  if (attention) expect(within(section).getByText(dispatch.detail)).toBeTruthy()
+})
