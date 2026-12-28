@@ -312,6 +312,43 @@ async function openDispatcher() {
   return dialog
 }
 
+test('развёрнутый диалог диспетчера удерживает Tab и возвращает к выбранному поручению', async () => {
+  mockDispatcher()
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
+  fireEvent.click(panel.getByRole('button', { name: 'Развернуть диалог' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Развёрнутый диалог' }))
+  const collapse = dialog.getByRole('button', { name: 'Свернуть' })
+  expect(document.activeElement).toBe(collapse)
+  expect(dialog.getByText('Проверить руководство')).toBeTruthy()
+  const menu = dialog.getByRole('button', { name: 'Действия с сообщением' })
+  fireEvent.keyDown(collapse, { key: 'Tab', shiftKey: true })
+  expect(document.activeElement).toBe(menu)
+  fireEvent.keyDown(menu, { key: 'Tab' })
+  expect(document.activeElement).toBe(collapse)
+  fireEvent.keyDown(collapse, { key: 'Escape' })
+  expect(panel.getByRole('heading', { name: 'Проверить руководство' })).toBeTruthy()
+  expect(panel.getByRole('radio', { name: 'Диалог' }).checked).toBe(true)
+  expect(document.activeElement).toBe(panel.getByRole('button', { name: 'Развернуть диалог' }))
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: 'Диспетчер' })).toBeNull()
+})
+
+test('новый запуск в диспетчере открывается без разворачивания и прежнего черновика', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
+  fireEvent.click(panel.getByRole('button', { name: 'Развернуть диалог' }))
+  const expanded = within(screen.getByRole('dialog', { name: 'Развёрнутый диалог' }))
+  fireEvent.change(expanded.getByRole('textbox'), { target: { value: 'Прежний черновик' } })
+  Object.assign(dashboard.projects[0].runs[0], { run_id: 82, question: null })
+  await act(async () => changed())
+  expect(screen.queryByRole('dialog', { name: 'Развёрнутый диалог' })).toBeNull()
+  fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
+  expect(panel.getByRole('button', { name: 'Развернуть диалог' })).toBeTruthy()
+  expect(panel.getByRole('textbox').value).toBe('')
+})
+
 test('возврат на доску запрашивает сверку текущего проекта', async () => {
   mockNetwork({ active: project, dispatcherAvailable: true })
   await act(async () => { render(<App />) })

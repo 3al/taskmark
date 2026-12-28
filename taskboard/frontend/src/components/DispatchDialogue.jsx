@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
 import Hint from './Hint'
@@ -37,15 +38,14 @@ export function hasDispatchDialogue(run) {
   return Boolean(run.can_message || run.can_reply || run.consultation_notice || run.dialogue?.length || run.previous_dialogue?.length)
 }
 
-function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }) {
+function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage,
+                        menuOpen, setMenuOpen, menuButton, closeMenu }) {
   const field = useId()
   const menuId = useId()
   const [text, setText] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
-  const [menuOpen, setMenuOpen] = useState(false)
   const attempts = useRef(new Map())
-  const menuButton = useRef(null)
   const replyAction = Boolean((run.question && !run.reply_delivery) || canReply)
 
   async function send(reply) {
@@ -89,8 +89,7 @@ function DispatchForm({ taskId, project, run, onAccepted, canReply, canMessage }
           onKeyDown={(event) => {
             if (event.key === 'Escape' && menuOpen) {
               event.stopPropagation()
-              setMenuOpen(false)
-              menuButton.current?.focus()
+              closeMenu()
             }
           }} className="space-y-2 border-t border-[#2f2f36] p-3">
       <label htmlFor={field}>Сообщение исполнителю</label>
@@ -167,15 +166,12 @@ function entryAuthor(entry) {
   return ['question', 'reaction', 'agent'].includes(entry.kind) ? AUTHORS.agent : AUTHORS.user
 }
 
-function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend, label = 'Диалог с исполнителем' }) {
-  const log = useRef(null)
-  useEffect(() => {
-    if (log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [entries.length])
-
+function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend, log, onScroll,
+                           label = 'Диалог с исполнителем' }) {
   let day = null
   return (
-    <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto pb-1">
+    <ol ref={log} aria-label={label} aria-live="polite" onScroll={onScroll}
+        className="dispatch-dialogue-entries max-h-64 overflow-y-auto pb-1">
       {entries.map((entry) => {
         const author = entryAuthor(entry)
         const reply = entry.kind === 'reply'
@@ -223,43 +219,242 @@ function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend
   )
 }
 
-export default function DispatchDialogue({ taskId, project, run, showHeader = true, collapsePrevious = false }) {
+function atEnd(scroller) {
+  return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2
+}
+
+function readingAnchor(scroller) {
+  const { top } = scroller.getBoundingClientRect()
+  const blocks = scroller.querySelectorAll('.dispatch-entry-text :is(p, li, pre, th, td, h1, h2, h3, h4, h5, h6)')
+  const block = [...blocks].find(element => element.getBoundingClientRect().bottom > top + 1)
+  if (!block) return { scrollTop: scroller.scrollTop }
+  const rect = block.getBoundingClientRect()
+  const y = Math.max(top, rect.top) + 2
+  const x = rect.left + 2
+  const document = scroller.ownerDocument
+  let range = document.caretRangeFromPoint?.(x, y)
+  if (!range) {
+    const caret = document.caretPositionFromPoint?.(x, y)
+    if (caret) {
+      range = document.createRange()
+      range.setStart(caret.offsetNode, caret.offset)
+      range.collapse(true)
+    }
+  }
+  if (range && block.contains(range.startContainer)) {
+    return { block, range, gap: range.getBoundingClientRect().top - top }
+  }
+  return { block, gap: rect.top - top }
+}
+
+function restoreReading(scroller, anchor) {
+  if (!anchor.block || !scroller.contains(anchor.block)) {
+    scroller.scrollTop = anchor.scrollTop ?? 0
+    return
+  }
+  const rect = (anchor.range || anchor.block).getBoundingClientRect()
+  scroller.scrollTop += rect.top - scroller.getBoundingClientRect().top - anchor.gap
+}
+
+function DialogueButton({ button, expanded, controls, onClick }) {
+  const label = expanded ? 'Свернуть' : 'Развернуть диалог'
+  return (
+    <button ref={button} type="button" className="dispatch-dialogue-toggle" aria-label={label} title={label}
+            aria-expanded={expanded} aria-controls={controls} onClick={onClick}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"
+           strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d={expanded ? 'M9 3v6H3m12 12v-6h6' : 'M14 4h6v6M4 14v6h6m10-16-6 6M4 20l6-6'} />
+      </svg>
+      <span>{label}</span>
+    </button>
+  )
+}
+
+export default function DispatchDialogue({ taskId, title, project, run, compactActionHost, collapsePrevious = false }) {
   const [accepted, setAccepted] = useState([])
+  const [expanded, setExpanded] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const controls = useId()
+  const slot = useRef(null)
+  const thread = useRef(null)
+  const conversation = useRef(null)
+  const currentLog = useRef(null)
+  const previousLog = useRef(null)
+  const lastList = useRef(null)
+  const followEnd = useRef(true)
+  const position = useRef(null)
+  const restored = useRef(null)
+  const hostScroll = useRef([])
+  const expandButton = useRef(null)
+  const collapseButton = useRef(null)
+  const menuButton = useRef(null)
   const agent = harnessName(run.harness)
   const history = run.dialogue || []
   const entries = [...history, ...accepted.filter((entry) => !history.some((row) => row.id === entry.id))]
+  const hasEntries = entries.length > 0
   const answered = entries.some((entry) => entry.kind === 'reply' && entry.question_version === run.question_version)
   const canReply = run.can_reply && !answered
   const canMessage = run.can_message
+  const canOpenMenu = canMessage && Boolean((run.question && !run.reply_delivery) || canReply)
   const previous = run.previous_dialogue || []
   const onAccepted = (entry) => setAccepted((old) =>
     [...old.filter((row) => row.id !== entry.id && !history.some((saved) => saved.id === row.id)), entry])
 
+  function rememberScroll(event) {
+    const scroller = event.currentTarget
+    if (restored.current?.scroller === scroller && restored.current.scrollTop === scroller.scrollTop) return
+    restored.current = null
+    if (scroller !== conversation.current) lastList.current = scroller
+    followEnd.current = scroller !== previousLog.current && atEnd(scroller)
+  }
+
+  function scrollToLatest(scroller) {
+    scroller.scrollTop = scroller.scrollHeight
+    restored.current = { scroller, scrollTop: scroller.scrollTop, anchor: null }
+  }
+
+  function closeMenu() {
+    setMenuOpen(false)
+    menuButton.current?.focus({ preventScroll: true })
+  }
+
+  function changeMode() {
+    const archive = previousLog.current
+    const compact = lastList.current === archive && archive?.closest('details').open
+      ? archive : currentLog.current || archive
+    const scroller = expanded ? conversation.current : compact
+    const remembered = restored.current
+    const anchor = remembered?.scroller === scroller && remembered.scrollTop === scroller.scrollTop
+      ? remembered.anchor : null
+    const bottom = scroller && !anchor && compact !== archive && atEnd(scroller)
+    position.current = { anchor: !bottom && scroller ? anchor || readingAnchor(scroller) : null, compact, bottom }
+    if (!expanded) {
+      slot.current.style.minHeight = `${slot.current.offsetHeight}px`
+      // Высота карточки может увеличиться и ограничить её прежнюю прокрутку.
+      hostScroll.current = ['.task-content', '.dispatcher-task', '.dispatcher-layout']
+        .map(selector => slot.current.closest(selector)).filter(Boolean)
+        .map(element => [element, element.scrollTop])
+    }
+    setMenuOpen(false)
+    setExpanded(!expanded)
+  }
+
+  useLayoutEffect(() => {
+    const pending = position.current
+    if (pending) {
+      const archive = previousLog.current
+      const anchoredArchive = pending.anchor?.block && archive?.contains(pending.anchor.block)
+      const scroller = expanded ? conversation.current : anchoredArchive ? archive : pending.compact
+      restored.current = null
+      if (scroller && pending.bottom) scrollToLatest(scroller)
+      if (scroller && pending.anchor) {
+        restoreReading(scroller, pending.anchor)
+        restored.current = { scroller, scrollTop: scroller.scrollTop, anchor: pending.anchor }
+      }
+      followEnd.current = Boolean(pending.bottom)
+      lastList.current = scroller === archive ? archive : null
+      position.current = null
+      if (!expanded) {
+        slot.current.style.minHeight = ''
+        for (const [element, top] of hostScroll.current) element.scrollTop = top
+        hostScroll.current = []
+      }
+      (expanded ? collapseButton : expandButton).current?.focus({ preventScroll: true })
+    } else if (followEnd.current) {
+      const scroller = expanded ? conversation.current : currentLog.current
+      if (scroller) scrollToLatest(scroller)
+    }
+  }, [expanded, entries.length])
+
+  useLayoutEffect(() => {
+    if (expanded && (!thread.current.contains(document.activeElement) || document.activeElement.disabled)) {
+      collapseButton.current?.focus({ preventScroll: true })
+    }
+  }, [expanded, canReply, canMessage])
+
+  useEffect(() => {
+    const scroller = expanded ? conversation.current : currentLog.current
+    if (!scroller || typeof ResizeObserver === 'undefined') return
+    // Секция карточки может открыться уже после загрузки переписки.
+    const observer = new ResizeObserver(() => {
+      if (followEnd.current) scrollToLatest(scroller)
+    })
+    observer.observe(scroller)
+    if (currentLog.current?.lastElementChild) observer.observe(currentLog.current.lastElementChild)
+    return () => observer.disconnect()
+  }, [expanded, hasEntries, entries.length])
+
+  useEffect(() => {
+    if (!expanded) return
+    function onKeyDown(event) {
+      if (thread.current.closest('[hidden], [aria-hidden="true"], [data-dialogue-covered="true"]')) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (menuOpen && canOpenMenu) closeMenu()
+        else changeMode()
+      }
+      if (event.key === 'Tab') {
+        const targets = [...thread.current.querySelectorAll('button, a[href], textarea, summary, [tabindex="0"]')]
+          .filter(element => !element.disabled && !element.closest('details:not([open]) > :not(summary)'))
+        const first = targets[0]
+        const last = targets.at(-1)
+        if (!thread.current.contains(event.target) || event.target === (event.shiftKey ? first : last)) {
+          event.preventDefault()
+          event.stopPropagation()
+          const next = event.shiftKey ? last : first
+          next.focus()
+        }
+      }
+    }
+    // Щелчок по тексту может вернуть фокус в body. Esc всё равно закрывает диалог.
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  })
+
+  const expand = <DialogueButton button={expandButton} controls={controls} expanded={false} onClick={changeMode} />
   return (
-    <div className="dispatcher-thread overflow-hidden rounded-md border border-[#2f2f36] bg-[#0b0b0d] font-mono text-[13px] leading-[1.55] text-[#dedee3]">
-      {showHeader && <div className="flex flex-wrap gap-x-3 gap-y-1 border-b border-zinc-700 bg-[#191919] px-3 py-2">
-        <span className="font-semibold text-zinc-100">{agent}</span>
-        <span className="break-all text-zinc-400">{run.session_id}</span>
-      </div>}
-      {previous.length > 0 && (
-        <details className="border-b border-zinc-700" open={!collapsePrevious}>
-          <summary className="cursor-pointer px-3 py-2 text-zinc-400">Сообщения предыдущих поручений</summary>
-          <DialogueEntries entries={previous} agent={agent} label="Диалог предыдущих поручений" />
-        </details>
-      )}
-      {entries.length > 0 && (
-        <DialogueEntries entries={entries} agent={agent}
-                         openQuestion={run.question && !run.reply_delivery && !answered ? run.question_version : null}
-                         summarizedReply={run.reply_delivery ? run.question_version : null}
-                         resend={canMessage ? { taskId, project, run, onAccepted } : null} />
-      )}
-      {run.consultation_notice && (
-        <p role="status" className="border-t border-[#2f2f36] p-3 text-zinc-300">{run.consultation_notice}</p>
-      )}
-      {(canReply || canMessage) && (
-        <DispatchForm taskId={taskId} project={project} run={run}
-                      canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />
-      )}
+    <div ref={slot} className="dispatch-dialogue-slot">
+      <div ref={thread} role={expanded ? 'dialog' : undefined}
+           aria-label={expanded ? 'Развёрнутый диалог' : undefined} aria-modal={expanded || undefined}
+           className={`dispatcher-thread overflow-hidden rounded-md border border-[#2f2f36] bg-[#0b0b0d] font-mono text-[13px] leading-[1.55] text-[#dedee3]${expanded ? ' dispatch-dialogue-expanded' : ''}`}>
+        {expanded ? <div className="dispatch-dialogue-heading">
+          <strong className="shrink-0 text-zinc-100">{taskId}</strong>
+          <span className="min-w-0 flex-1 truncate" title={title}>{title}</span>
+          <span className="shrink-0 text-zinc-400">{agent}</span>
+          <DialogueButton button={collapseButton} expanded controls={controls} onClick={changeMode} />
+        </div> : compactActionHost === undefined ? (
+          <div className="dispatch-dialogue-heading">
+            <span className="shrink-0 font-semibold text-zinc-100">{agent}</span>
+            {run.session_id && <span className="min-w-0 break-all text-zinc-400">{run.session_id}</span>}
+            {expand}
+          </div>
+        ) : compactActionHost && createPortal(expand, compactActionHost)}
+        <div ref={conversation} id={controls} onScroll={expanded ? rememberScroll : undefined}
+             tabIndex={expanded ? 0 : undefined} className="dispatch-dialogue-conversation">
+          {previous.length > 0 && (
+            <details className="border-b border-zinc-700" open={!collapsePrevious}>
+              <summary className="cursor-pointer px-3 py-2 text-zinc-400">Сообщения предыдущих поручений</summary>
+              <DialogueEntries entries={previous} agent={agent} log={previousLog}
+                               onScroll={expanded ? undefined : rememberScroll} label="Диалог предыдущих поручений" />
+            </details>
+          )}
+          {hasEntries && (
+            <DialogueEntries entries={entries} agent={agent} log={currentLog} onScroll={expanded ? undefined : rememberScroll}
+                             openQuestion={run.question && !run.reply_delivery && !answered ? run.question_version : null}
+                             summarizedReply={run.reply_delivery ? run.question_version : null}
+                             resend={canMessage ? { taskId, project, run, onAccepted } : null} />
+          )}
+        </div>
+        {run.consultation_notice && (
+          <p role="status" className="border-t border-[#2f2f36] p-3 text-zinc-300">{run.consultation_notice}</p>
+        )}
+        {(canReply || canMessage) && (
+          <DispatchForm taskId={taskId} project={project} run={run} closeMenu={closeMenu} menuButton={menuButton}
+                        menuOpen={menuOpen && canOpenMenu} setMenuOpen={setMenuOpen}
+                        canReply={canReply} canMessage={canMessage} onAccepted={onAccepted} />
+        )}
+      </div>
     </div>
   )
 }

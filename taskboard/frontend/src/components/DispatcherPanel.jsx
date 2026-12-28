@@ -909,6 +909,7 @@ function History({ run, stage, onShowAll }) {
 
 function Dialogue({ run, project, answering, onAnswerReady }) {
   const [role, setRole] = useState(run.session_id ? 'executor' : 'lead')
+  const [dialogueActions, setDialogueActions] = useState(null)
   const view = useRef(null)
   useEffect(() => {
     if (!answering) return
@@ -924,28 +925,31 @@ function Dialogue({ run, project, answering, onAnswerReady }) {
   const session = role === 'lead' ? run.source_session_id : run.session_id
   const harness = role === 'lead' ? run.lead_harness : run.harness
   const opening = chatOpening(harness, session, role === 'lead' ? run.lead_open : run.executor_open)
+  const hasDialogue = role === 'executor' && hasDispatchDialogue(run)
   return (
     <section ref={view} tabIndex={-1} className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
       <div className="dispatcher-dialogue-header">
-        <label>
-          <RoleIcon role={role} />
-          Чат
-          <select value={role} onChange={event => setRole(event.target.value)}>
-            <option value="executor" disabled={!run.session_id}>Исполнитель</option>
-            <option value="lead" disabled={!run.source_session_id}>Ведущий</option>
-          </select>
-        </label>
-        {session && (
-          <CopyButton key={session} text={opening.command} className="dispatcher-control"
-                      title="Скопировать команду открытия чата" label="Скопировать команду открытия чата" />
-        )}
-        {session && harness && <small>Вставьте в {opening.place}</small>}
+        <div className="dispatcher-dialogue-chats">
+          <label>
+            <RoleIcon role={role} />
+            Чат
+            <select value={role} onChange={event => setRole(event.target.value)}>
+              <option value="executor" disabled={!run.session_id}>Исполнитель</option>
+              <option value="lead" disabled={!run.source_session_id}>Ведущий</option>
+            </select>
+          </label>
+          {session && (
+            <CopyButton key={session} text={opening.command} className="dispatcher-control"
+                        title="Скопировать команду открытия чата" label="Скопировать команду открытия чата" />
+          )}
+          {session && harness && <small>Вставьте в {opening.place}</small>}
+        </div>
+        {hasDialogue && <div ref={setDialogueActions} className="dispatcher-dialogue-action" />}
       </div>
-      {role === 'executor' && hasDispatchDialogue(run)
-        ? <DispatchDialogue key={run.run_id} taskId={run.task_id} project={project} run={run} showHeader={false} />
-        : <p>
-            {role === 'lead' && session ? 'История доступна в чате ведущего.' : 'Переписки по поручению пока нет.'}
-          </p>}
+      {hasDialogue
+        ? <DispatchDialogue key={run.run_id} taskId={run.task_id} title={run.title} project={project} run={run}
+                            compactActionHost={dialogueActions} />
+        : <p>{role === 'lead' && session ? 'История доступна в чате ведущего.' : 'Переписки по поручению пока нет.'}</p>}
     </section>
   )
 }
@@ -1110,7 +1114,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
         onToggle(false)
         tab.current?.focus()
       }
-      if (event.key === 'Tab') {
+      if (event.key === 'Tab' && !drawer.current.querySelector('.dispatch-dialogue-expanded')) {
         const items = [...drawer.current.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
           .filter(item => !item.disabled && !item.closest('details:not([open]) > :not(summary)'))
         if (!items.length) return
@@ -1181,7 +1185,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
       }} />}
       <section ref={drawer} role={open ? 'dialog' : undefined} aria-modal={open && !covered ? true : undefined}
                aria-hidden={covered || undefined} aria-labelledby={open ? 'dispatcher-title' : undefined}
-               className="dispatcher-drawer" data-open={open}>
+               className="dispatcher-drawer dispatch-dialogue-host" data-open={open}>
         <button type="button" ref={tab} className="dispatcher-tab" aria-expanded={open} aria-controls="dispatcher-panel"
                 aria-label={open ? 'Свернуть диспетчер' : 'Диспетчер'} onClick={() => onToggle(!open)}>
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"

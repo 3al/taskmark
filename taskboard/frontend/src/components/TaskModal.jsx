@@ -147,16 +147,18 @@ const dispatchLabel = (state, agent) => ({
   failed: 'Запуск остановлен',
 }[state])
 
-function DispatchSection({ label, heading, status, colors, keepMounted = false, attention = false, stateKey = heading, children }) {
+function DispatchSection({ label, heading, status, colors, keepMounted = false, attention = false,
+                           stateKey = heading, actionSlot, children }) {
   const content = useRef(null)
   const [expanded, setExpanded] = useState(attention)
   useLayoutEffect(() => {
     if (attention) setExpanded(true)
-    else if (!content.current?.querySelector('textarea')?.value) setExpanded(false)
+    else if (!content.current?.querySelector('.dispatch-dialogue-expanded')
+             && !content.current?.querySelector('textarea')?.value) setExpanded(false)
   }, [stateKey, attention])
   const contentId = useId()
   return (
-    <section aria-label={label} className={`min-w-0 rounded-lg border text-sm ${colors}`}>
+    <section aria-label={label} className={`min-w-0 rounded-lg border text-sm ${colors}${actionSlot ? ' dispatch-section-action' : ''}`}>
       <button
         type="button"
         aria-expanded={expanded}
@@ -173,21 +175,24 @@ function DispatchSection({ label, heading, status, colors, keepMounted = false, 
           {status && <span className="text-xs font-normal text-zinc-400">{status}</span>}
         </span>
       </button>
-      <div ref={content} id={contentId} hidden={!expanded} className="space-y-1.5 px-3 pb-2.5">
+      {actionSlot && <div ref={actionSlot} className="dispatch-section-action-slot" />}
+      <div ref={content} id={contentId} hidden={!expanded} className="col-span-full space-y-1.5 px-3 pb-2.5">
         {(expanded || keepMounted) && children}
       </div>
     </section>
   )
 }
 
-function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
+function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project }) {
+  const [dialogueActions, setDialogueActions] = useState(null)
   if (!run) return null
   if (run.state === 'paused' || run.state === 'closed') {
     if (!run.dialogue?.length && !run.previous_dialogue?.length) return null
     return (
       <DispatchSection label="Сообщения исполнителю" heading="Сообщения исполнителю"
-                       colors="border-zinc-700 bg-zinc-800/50 text-zinc-100">
-        <DispatchDialogue collapsePrevious key={run.run_id} run={run} showHeader={false} />
+                       actionSlot={setDialogueActions} colors="border-zinc-700 bg-zinc-800/50 text-zinc-100">
+        <DispatchDialogue collapsePrevious key={run.run_id} run={run} taskId={taskId} title={title}
+                          compactActionHost={dialogueActions} />
       </DispatchSection>
     )
   }
@@ -289,7 +294,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
                          status={reply && heading !== reply.label ? reply.label
                            : hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
           {hasDialogue
-            ? <DispatchDialogue collapsePrevious key={run.run_id} taskId={taskId} project={project} run={run} />
+            ? <DispatchDialogue collapsePrevious key={run.run_id} taskId={taskId} title={title} project={project} run={run} />
             : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
           {!isReady && details}
         </DispatchSection>
@@ -736,7 +741,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
           в расчёт не входят (w-0 min-w-full, .task-content), поэтому ширина
           обычного окна не зависит от названия и длины строк */}
       <div
-        className="bg-zinc-900 border border-zinc-700 rounded-2xl w-fit min-w-[min(55.1875rem,92vw)] max-w-[92vw] max-h-[85vh] flex flex-col shadow-2xl overflow-hidden"
+        className="bg-zinc-900 border border-zinc-700 rounded-2xl w-fit min-w-[min(55.1875rem,92vw)] max-w-[92vw] max-h-[85vh] flex flex-col shadow-2xl overflow-hidden relative task-dialogue-host dispatch-dialogue-host"
+        data-dialogue-covered={covered || undefined}
         onClick={(e) => e.stopPropagation()}
       >
         <div className={`flex w-0 min-w-full items-start gap-3 px-5 py-4 border-b ${style.modalHeader}`}>
@@ -1345,7 +1351,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
           <div key={`${project}:${taskId}`}
                className="mb-4 grid w-0 min-w-full grid-cols-1 gap-3 empty:hidden">
             <DispatchStatus run={task?.dispatch} showPath={!task?.workspace || Boolean(reviewWorkspace)}
-              reviewWorkspace={reviewWorkspace} taskId={taskId} project={project} />
+              reviewWorkspace={reviewWorkspace} taskId={taskId} title={task?.meta?.title} project={project} />
             {task?.workspace && !reviewWorkspace && (
               <WorkspaceStatus workspace={task.workspace} showSession={showWorkspaceSession} />
             )}
