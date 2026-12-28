@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 
@@ -92,6 +93,14 @@ def _executors(db, items, harness, choice=""):
 
 def _apply(db, path, items, target, harness):
     _withdraw(db, path, items)
+    saved = []
+    for item in items:
+        table, key = ("dispatch_queues", item["queue"]) if "queue" in item else ("dispatch_runs", item["runs"][0]["id"])
+        source_harness = db.execute(f"SELECT lead_harness FROM {table} WHERE id = ?", (key,)).fetchone()[0]
+        saved.append(dict(item, source_harness=source_harness))
+    transfer_id = db.execute("""
+        INSERT INTO dispatch_transfers(tasks_dir, target, target_harness, items) VALUES (?, ?, ?, ?)
+    """, (path, target, harness, json.dumps(saved, ensure_ascii=False))).lastrowid
     for item in items:
         if "queue" in item:
             db.execute("UPDATE dispatch_queues SET source_session_id = ?, lead_harness = ? WHERE id = ?",
@@ -111,9 +120,57 @@ def _apply(db, path, items, target, harness):
                 WHERE event_id IN (SELECT id FROM dispatch_events WHERE run_id = ?)
                   AND (state <> 'seen' OR event_id IN (SELECT question_version FROM dispatch_runs WHERE id = ?))
             """, (run["id"], run["id"]))
-            dispatch_replace.apply(db, run["id"], run["executor"])
-    db.execute("INSERT INTO dispatch_transfers(tasks_dir, target, target_harness, items) VALUES (?, ?, ?, ?)",
-               (path, target, harness, json.dumps(items, ensure_ascii=False)))
+            dispatch_replace.apply(db, run["id"], run["executor"], transfer_id=transfer_id)
+
+
+def available_items(tasks_dir: Path) -> list:
+    """Состав окна передачи в обзоре. Токен выдаётся при предпросмотре."""
+    if not dispatch.store.path.is_file():
+        return []
+    with dispatch.store.connection() as db:
+        return _items(db, str(tasks_dir))
+
+
+def _label(session, harness):
+    short = f"{session[:8]}…{session[-4:]}" if len(session) > 16 else session
+    return f"{dispatch.HARNESS_NAMES[harness]} {short}" if harness else short
+
+
+def timeline(db, runs, queues):
+    """Добавить сведения о передачах к видимым цепочкам поручений и проходам."""
+    by_run = {run["id"]: current for current in runs for run in (*current["earlier"], current)}
+    by_queue = {queue["id"]: queue for queue in queues}
+    paths = {row["tasks_dir"] for row in (*runs, *queues)}
+    if not paths:
+        return
+    rows = db.execute(f"""
+        SELECT id, target, target_harness, created, items FROM dispatch_transfers
+        WHERE tasks_dir IN ({','.join('?' * len(paths))}) ORDER BY created, id
+    """, tuple(paths)).fetchall()
+    harnesses = {row["target"]: row["target_harness"] for row in rows}
+    for entry in (*runs, *queues):
+        if entry["source_session_id"]:
+            harnesses[entry["source_session_id"]] = entry["lead_harness"]
+    for row in rows:
+        target_harness = row["target_harness"]
+        when = datetime.fromisoformat(row["created"].replace("Z", "+00:00")).isoformat(timespec="microseconds")
+        for item in json.loads(row["items"]):
+            source_harness = item.get("source_harness") or harnesses.get(item["source"])
+            changed = source_harness in dispatch.HARNESS_NAMES and target_harness in dispatch.HARNESS_NAMES and (
+                source_harness != target_harness)
+            source = _label(item["source"], source_harness if changed else None)
+            target = _label(row["target"], target_harness if changed else None)
+            event = dict(id=f"lead-transfer-{row['id']}", occurred_at=when,
+                         text=f"Ведущий сменился: {source} → {target}.")
+            for member in item["runs"]:
+                current = by_run.get(member["id"])
+                if current is not None:
+                    current.setdefault("lead_transfers", []).append(dict(
+                        event, run_id=member["id"], kind="lead_transferred",
+                        executor=member.get("executor") or {},
+                        request_id=f"transfer:{row['id']}" if "source_harness" in item else None))
+            if not item["runs"] and item.get("queue") in by_queue:
+                by_queue[item["queue"]].setdefault("lead_transfers", []).append(event)
 
 
 def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=False,
@@ -131,6 +188,8 @@ def transfer(tasks_dir: Path, target="", keys=None, confirm="", *, outgoing=Fals
         history = []
         for row in rows:
             saved = json.loads(row["items"])
+            for item in saved:
+                item.pop("source_harness", None)
             history.append(dict(id=row["id"], time=row["created"], target=row["target"],
                                 previous=sorted({i["source"] for i in saved}), items=saved))
         items = [i for i in _items(db, path) if (i["source"] == target) == outgoing

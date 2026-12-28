@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
 import { api } from '../api'
-import LeadTransfer, { shortId, TransferHistory } from './LeadTransfer'
+import LeadTransfer, { shortId } from './LeadTransfer'
 import Hint from './Hint'
 import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
@@ -258,6 +258,18 @@ function passSteps(members, taken) {
   return steps.sort((a, b) => a.order - b.order)
 }
 
+function PassHint({ pass }) {
+  return <Hint label="О проходе">
+    {pass.request && <span className="dispatcher-pass-request">Исходная просьба: {pass.request}</span>}
+    {QUEUE_MODES[pass.mode][1]}
+    {pass.lead_transfers?.map(event => (
+      <span className="dispatcher-pass-transfer" key={event.id}>
+        <Timestamp value={event.occurred_at} date />{' · '}<span>{event.text}</span>
+      </span>
+    ))}
+  </Hint>
+}
+
 // Блок прохода одинаков в обеих группировках: взятые задачи внутри, остальные остаются в To Do
 function QueuePass({ pass, runs, onOpen, onShowQueue, children }) {
   const { id, all_tasks, members, counts, started, max_tasks } = pass.composition
@@ -273,10 +285,7 @@ function QueuePass({ pass, runs, onOpen, onShowQueue, children }) {
         <div className="dispatcher-pass-title">
           <strong>Проход №{id}</strong>
           <span>{PASS_MODES[pass.mode]}</span>
-          <Hint label="О проходе">
-            {pass.request && <span className="dispatcher-pass-request">Исходная просьба: {pass.request}</span>}
-            {QUEUE_MODES[pass.mode][1]}
-          </Hint>
+          <PassHint pass={pass} />
           {pass.executor_label && <span>Исполнитель — {pass.executor_label}</span>}
         </div>
         {!all_tasks && (
@@ -477,9 +486,10 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
           ))}
         </Hint></p>
       )}
-      <TransferHistory project={project} />
       {!active && (!passes.length || queue.composition) && <>
-        <p className="dispatcher-mode">{mode}<Hint label="О режиме запуска">{description}</Hint></p>
+        <p className="dispatcher-mode">{mode}<Hint label="О режиме запуска">{description}</Hint>
+          {queue.mode === 'once' && queue.lead_transfers?.length > 0 && <PassHint pass={queue} />}
+        </p>
         {queue.state === 'paused' && <p className="dispatcher-queue-state">Запуск приостановлен</p>}
         {queue.detail && <p className="dispatcher-queue-state">{queue.detail}</p>}
       </>}
@@ -882,7 +892,9 @@ function History({ run, stage, onShowAll }) {
                   {event.run_id && event.run_id !== run.run_id && <> · <RunNumber id={event.run_id} /></>}
                 </small>
                 {event.important && <strong>Препятствие</strong>}
-                {event.report ? <ReadyReport text={event.text} /> : <span>{event.text}</span>}
+                {event.report ? <div className="dispatcher-event-report"><ReadyReport text={event.text} /></div>
+                  : <span>{event.text}</span>}
+                {event.executor_change && <p>{event.executor_change}</p>}
                 {event.decision && <p className="dispatcher-decision">Решение: {event.decision}</p>}
                 {event.action && <p>{event.action}</p>}
                 {event.details && <details><summary>Подробности</summary>{event.details}</details>}

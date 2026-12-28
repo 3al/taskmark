@@ -71,12 +71,13 @@ def plan(db, run, harness: str, choice: str = "") -> dict:
     return {"new": bool(new), "harness": new or run["harness"], "situation": situation, "text": text}
 
 
-def apply(db, run_id: int, decision: dict, request_id: str = "", choice: Choice = (None, None)) -> None:
+def apply(db, run_id: int, decision: dict, request_id: str = "",
+          choice: Choice = (None, None), *, transfer_id: int | None = None) -> None:
     """Исполнить согласованное решение. Ведущий поручения к этому моменту уже записан."""
     run = db.execute("SELECT * FROM dispatch_runs WHERE id = ?", (run_id,)).fetchone()
     if run["kind"] == "local":
         return
-    key = request_id or uuid4().hex
+    key = request_id or (f"transfer:{transfer_id}" if transfer_id is not None else uuid4().hex)
     if decision["situation"] in {"delivered", "returning"}:
         harness = decision["harness"] if decision["new"] else None
         if harness and run["state"] not in {"ready", RETURNING}:

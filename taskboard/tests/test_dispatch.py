@@ -5042,6 +5042,66 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.request_run("reply", "Да", request_id="old", **question)
         self.request_run("reply", "Да", source="new", request_id="new", **question)
         self.assertEqual(self.command("transfer", source="new")["history"][0]["previous"], ["sender"])
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        self.assertNotIn("history", project["transfer"])
+        [event] = [row for row in project["runs"][0]["events"] if row["kind"] == "lead_transferred"]
+        self.assertEqual(event["text"], "Ведущий сменился: sender → new.")
+        self.assertEqual(event["source"], "Диспетчер")
+
+    def test_overview_places_old_transfers_in_order_only_in_the_member_run(self):
+        self.enable()
+        old_choice = "Если вернёте на доработку, её сделает новый исполнитель Claude Code."
+        with dispatch.store.connection() as db:
+            for i, task in enumerate(("TASK-041", "TASK-042"), start=1):
+                self.task(task, "development")
+                db.execute("""INSERT INTO dispatch_runs
+                    (id, tasks_dir, task_id, cwd, harness, request, state, source_session_id)
+                    VALUES (?, ?, ?, ?, 'codex', '{}', 'running', 'last')""",
+                           (i, str(self.tasks), task, str(self.tasks.parent / task)))
+            db.execute("UPDATE dispatch_runs SET state = 'closed' WHERE id = 1")
+            db.execute("""INSERT INTO dispatch_runs
+                (id, tasks_dir, task_id, cwd, harness, request, state, source_session_id, previous_run)
+                VALUES (3, ?, 'TASK-041', ?, 'claude', '{}', 'running', 'last', 1)""",
+                       (str(self.tasks), str(self.tasks.parent / "TASK-041")))
+            for source, target, when in (
+                ("first", "middle", "2026-12-17T17:00:01.000Z"),
+                ("middle", "last", "2026-12-19T17:00:02.000Z"),
+            ):
+                member = {"id": 1, "task": "TASK-041"}
+                if source == "first":
+                    member["executor"] = {
+                        "situation": "delivered", "new": True, "harness": "claude",
+                        "text": old_choice,
+                    }
+                    db.execute("""INSERT INTO dispatch_events (run_id, kind, occurred_at, text, request_id)
+                                  VALUES (1, 'executor_replaced', '2026-12-17T17:00:01.000234+00:00', ?, 'old')""",
+                               (old_choice,))
+                else:
+                    member["executor"] = {"situation": "standing", "new": True, "harness": "claude"}
+                db.execute("""INSERT INTO dispatch_transfers (tasks_dir, target, created, items)
+                              VALUES (?, ?, ?, ?)""",
+                           (str(self.tasks), target, when, json.dumps([
+                               {"key": "q13", "queue": 13, "source": source, "runs": [member]},
+                           ])))
+            db.execute("""INSERT INTO dispatch_events (run_id, kind, occurred_at, text, request_id)
+                          VALUES (1, 'executor_replaced', '2026-12-18T10:00:00+00:00', ?, 'standalone')""",
+                       (old_choice,))
+            immediate = "Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя."
+            db.execute("""INSERT INTO dispatch_events (run_id, kind, occurred_at, text, request_id)
+                          VALUES (3, 'executor_replaced', '2026-12-19T17:00:01.995000+00:00', ?, 'old-2')""",
+                       (immediate,))
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        by_task = {run["task_id"]: run["events"] for run in project["runs"]}
+        self.assertEqual([event["text"] for event in by_task["TASK-041"]], [
+            "Ведущий сменился: first → middle.",
+            old_choice,
+            "Ведущий сменился: middle → last.",
+        ])
+        self.assertEqual(by_task["TASK-041"][0]["executor_change"],
+                         "Для доработки выбран новый исполнитель Claude Code.")
+        self.assertEqual(by_task["TASK-041"][1]["kind"], "executor_replaced")
+        self.assertEqual(by_task["TASK-041"][-1]["executor_change"], immediate)
+        self.assertEqual(by_task["TASK-042"], [])
 
     def test_transfer_target_errors(self):
         self.enable()
@@ -5141,8 +5201,13 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.command("transfer", "--items", key, "--confirm", preview["token"], source="new")
         self.assertIsNone(self.command("queue", "status")["queue"])
         self.assertEqual(self.command("queue", "status", source="new")["queue"]["state"], "active")
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        [event] = project["queue"]["lead_transfers"]
+        self.assertEqual(event["text"], "Ведущий сменился: sender → new.")
         self.tick_queue()
         self.assertEqual(self.state()["source_session_id"], "new")
+        project = next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+        self.assertNotIn("lead_transferred", [event["kind"] for event in project["runs"][0]["events"]])
 
     def test_transfer_active_queue_rechecks_members_and_accepts_work(self):
         self.queue_board("TASK-042")
