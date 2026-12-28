@@ -1579,28 +1579,26 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(self.task_changes(), ["message.txt"])
         self.assertEqual(self.git("show", "dev:AGENTS.md"), self.rules["AGENTS.md"].strip())
 
+    def deliver_own_lines(self, take_update):
+        session, cwd = self.launch_with_rules()
+        self.edit_rules(self.tasks.parent, old="Первое", new="Из баннера")
+        self.resume_stopped(session, "banner")
+        self.edit_rules(cwd)
+        # Своя правка поверх обновления продолжению не мешает.
+        self.assertEqual(self.resume_stopped(session, "own")["state"], "running")
+        self.assertEqual(len(self.codex.sent), 3, self.state())
+        self.git(*take_update)
+        self.task("TASK-042", "development")
+        self.deliver(session)
+        changed = [line for line in self.git("diff", "-U0", "dev^", "dev").splitlines()
+                   if line[0] in "+-" and line[:3] not in ("+++", "---")]
+        self.assertEqual(changed, ["-Последнее", "+Команда из задачи"])
+
     def test_only_own_lines_of_an_updated_file_reach_the_task_commit(self):
-        for committed in (False, True):
-            with self.subTest(committed=committed):
-                if committed:
-                    self.doCleanups()
-                    self.setUp()
-                session, cwd = self.launch_with_rules()
-                self.edit_rules(self.tasks.parent, old="Первое", new="Из баннера")
-                self.resume_stopped(session, "banner")
-                self.edit_rules(cwd)
-                # Своя правка поверх обновления продолжению не мешает.
-                self.assertEqual(self.resume_stopped(session, "own")["state"], "running")
-                self.assertEqual(len(self.codex.sent), 3, self.state())
-                if committed:
-                    self.git("commit", "-am", "Новые правила")
-                else:
-                    self.git("restore", "AGENTS.md")
-                self.task("TASK-042", "development")
-                self.deliver(session)
-                changed = [line for line in self.git("diff", "-U0", "dev^", "dev").splitlines()
-                           if line[0] in "+-" and line[:3] not in ("+++", "---")]
-                self.assertEqual(changed, ["-Последнее", "+Команда из задачи"])
+        self.deliver_own_lines(("restore", "AGENTS.md"))
+
+    def test_only_own_lines_reach_the_task_commit_after_the_update_is_committed(self):
+        self.deliver_own_lines(("commit", "-am", "Новые правила"))
 
     def test_conflict_keeps_transferred_rules_out_of_the_result(self):
         session, cwd = self.launch_with_rules()
