@@ -3101,8 +3101,8 @@ class Store:
         else:
             text = f"{result}\n\n{checks}" if result else checks
         if warning:
-            heading, sep, body = text.partition("\n")
-            text = heading + "\n" + warning + sep + body
+            heading = REPORT_START if text.startswith(REPORT_START) else ""
+            text = heading + warning + "\n\n" + text.removeprefix(heading).lstrip("\n")
         return Store._event(db, run_id, "ready", text)
 
     @staticmethod
