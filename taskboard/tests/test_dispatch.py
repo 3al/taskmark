@@ -3843,9 +3843,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             for kind in ("development", "conflict"):
                 prompts.append(dispatch._prompt({**run, "harness": harness, "kind": kind}))
         for prompt in prompts:
-            self.assertIn("--from-user", prompt)
-            self.assertIn("не копию сообщения", prompt)
-            self.assertNotIn("дословн", prompt)
+            decision = prompt.partition("запиши в карточку само решение")[2].partition("Этой записи достаточно")[0]
+            self.assertIn("--from-user", decision)
+            self.assertIn("не копию сообщения", decision)
+            self.assertNotIn("дословн", decision)
+            self.assertIn("Markdown из ответа команды дословно", prompt)
+            self.assertIn("При повторе с тем же ID новой реплики нет", prompt)
 
     def test_simultaneous_replies_claim_one_slot_and_resolve_prevents_late_delivery(self):
         session = self.launch()
@@ -5214,9 +5217,10 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 'Проверим через API и компонентные тесты.')
         source = self.home / "question.md"
         source.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
-        for _ in range(2):
-            self.command("question", "TASK-042", "--text-file", str(source),
-                         "--request-id", "markdown-question", source=session)
+        command = ("dispatch", "question", "TASK-042", "--text-file", str(source),
+                   "--request-id", "markdown-question")
+        self.assertEqual(self.run_script(*command, source=session), text + "\n")
+        self.assertEqual(self.run_script(*command, source=session), "")
 
         [event] = self.command("inbox")["events"]
         self.assertEqual((event["kind"], event["text"]), ("question", text))
@@ -5225,6 +5229,36 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             for _ in range(2):
                 [entry] = read()["dialogue"]
                 self.assertEqual((entry["kind"], entry["text"]), ("question", text))
+
+        updated_text = '5. **Новый вариант**\n   - Оставляем раздел.'
+        self.assertEqual(self.run_script("dispatch", "question", "TASK-042", updated_text,
+                                         "--request-id", "clarification", source=session), updated_text + "\n")
+        self.assertEqual(self.run_script(*command, source=session), "")
+        updated = self.state()
+        self.assertEqual(updated["question"], updated_text)
+        self.assertEqual(updated["question_id"], event["question_id"])
+        self.assertNotEqual(updated["question_version"], event["id"])
+        target = {key: updated[key] for key in ("run_id", "session_id", "question_id", "question_version")}
+        with self.assertRaisesRegex(HTTPException, "вопрос уже изменился"):
+            self.send_reply({**target, "question_version": event["id"]})
+        self.send_reply(target)
+
+    def test_interruption_after_saving_question_leaves_one_answerable_question(self):
+        session = self.launch()
+        target = self.open_reply_target(session, text="Используем синий цвет?")
+        self.codex.turn(session, "first", "interrupted")
+        self.worker.tick()
+        for read in (lambda: api.api_task("TASK-042")["dispatch"],
+                     lambda: api.api_dispatch_overview()["projects"][0]["runs"][0]):
+            [entry] = read()["dialogue"]
+            self.assertEqual((entry["kind"], entry["text"]), ("question", "Используем синий цвет?"))
+
+        self.send_reply(target)
+        self.worker.tick()
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 2)
+        self.assertEqual(self.codex.sent[-1][0], session)
+        self.assertEqual(self.state()["reply_delivery"], "delivered")
 
     def test_lead_status_reads_saved_summary_and_queues_a_fresh_one_once(self):
         session = self.launch()
