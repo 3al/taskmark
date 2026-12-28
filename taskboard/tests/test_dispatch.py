@@ -3142,10 +3142,11 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         # Процесс исполнителя запущен из ведущего чата и унаследовал его ID.
         executor = {"TASKMARK_EXECUTOR": f"codex:{session}"}
         def call(*args):
-            return json.loads(self.run_script("dispatch", *args, source="sender", environment=executor))
-        call("question", "TASK-042", "Какой цвет?", "--request-id", "color")
-        self.assertEqual(self.state()["question"], "Какой цвет?")
-        self.assertEqual(call("start", "TASK-042")["route"], "local")
+            return self.run_script("dispatch", *args, source="sender", environment=executor)
+        question = "Какой цвет?"
+        self.assertEqual(call("question", "TASK-042", question, "--request-id", "color"), question + "\n")
+        self.assertEqual(self.state()["question"], question)
+        self.assertEqual(json.loads(call("start", "TASK-042"))["route"], "local")
         for args in (("return", "TASK-042", "Ещё", "--request-id", "1"), ("resume", "TASK-042", "--request-id", "2"),
                      ("refresh", "TASK-042", "--request-id", "3"), ("inbox",), ("confirm", "TASK-042", "Принято"),
                      ("accept", "TASK-042", "Принято"), ("start", "TASK-041"),
