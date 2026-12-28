@@ -1,3 +1,5 @@
+import { dispatchAttention, stopLabels } from '../dispatchAttention'
+import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -32,7 +34,7 @@ const STATES = {
   limit: ['Лимит исчерпан', 'amber'],
   limit_wait: ['Ждёт лимита', 'neutral'],
   network: ['Ждёт сети', 'amber'],
-  failed: ['Запуск или ход завершился ошибкой', 'red'],
+  ...Object.fromEntries(Object.entries(stopLabels).map(([key, label]) => [key, [label, 'red']])),
   ready: ['Готово к проверке', 'green'],
   working: ['Работает', 'blue'],
   waiting: ['Ждёт ответа', 'amber'],
@@ -42,6 +44,8 @@ const STATES = {
 
 // Место в очереди на интеграцию уточняет обычную работу, но не вопрос и не остановку
 function badgeState(run) {
+  const { stop } = dispatchAttention(run)
+  if (stop) return stop
   const state = run.display_state || run.state
   return run.integration && ['running', 'idle'].includes(state) ? `integration_${run.integration.state}` : state
 }
@@ -119,7 +123,7 @@ const PASS_MODES = { automatic: 'автоматический', confirm: 'с п�
 const inRevision = run => run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
 
 const stateOf = run => run.display_state || run.state
-const STOP_STATES = ['failed', 'return_failed', 'interrupted', 'stopped', 'reply_failed']
+const STOP_STATES = [...Object.keys(stopLabels), 'return_failed', 'interrupted', 'stopped', 'reply_failed']
 
 function showsStateWithReply(run) {
   return !['running', 'idle', 'reply_pending', 'reply_failed'].includes(badgeState(run))
@@ -162,7 +166,7 @@ const LEFTOVERS = [
 function leftover(taken) {
   const groups = LEFTOVERS.map(() => [])
   for (const run of taken) {
-    const state = run.state === 'returning' ? 'returning' : stateOf(run)
+    const state = dispatchAttention(run).stop || (run.state === 'returning' ? 'returning' : stateOf(run))
     const index = LEFTOVERS.findIndex(([, , states]) => states?.includes(state))
     groups[index < 0 ? LEFTOVERS.findIndex(([, , states]) => !states) : index].push(run.task_id)
   }
@@ -367,6 +371,34 @@ function inPassOrder(runs) {
 
 const leadOf = run => run.participants.find(person => person.role === 'lead')
 
+function WaitingList({ assignments, multiple, onSelect, onAnswer }) {
+  // Обзор обновляется каждые четыре секунды, вместе с ним и длительность ожидания.
+  const items = []
+  for (const target of assignments) {
+    const { run } = target
+    const { human, question } = dispatchAttention(run)
+    const rank = question ? 0 : human ? 1 : stateOf(run) === 'ready' ? 2 : null
+    if (rank !== null) items.push({ target, rank, since: Date.parse(run.waiting_since) || Infinity })
+  }
+  if (!items.length) return null
+  items.sort((a, b) => a.rank - b.rank || a.since - b.since)
+  return (
+    <section className="dispatcher-waiting" aria-label="Ждут вас">
+      <h4>Ждут вас: {items.length}</h4>
+      {items.map(({ target, rank, since }) => {
+        const { run, project } = target
+        const label = ['Вопрос', 'Остановка', 'На проверке'][rank]
+        const duration = Number.isFinite(since) ? elapsed(run.waiting_since).replace('меньше минуты', '< 1 мин') : ''
+        return <button type="button" key={run.run_id} title={run.title}
+                       onClick={() => rank === 0 ? onAnswer(target) : onSelect(target)}>
+          <span>{run.task_id}</span><span>{label}</span><time>{duration}</time>
+          {multiple && <small>{project}</small>}
+        </button>
+      })}
+    </section>
+  )
+}
+
 function ProjectSection({ project, grouping, transfers, onTransfer, selected, onSelect, onAnswer, onOpenTask }) {
   const { queue, runs, name } = project
   const [onlyPass, setOnlyPass] = useState(false)
@@ -405,13 +437,16 @@ function ProjectSection({ project, grouping, transfers, onTransfer, selected, on
       })}
       {separate.length > 0 && <>
         {shownPasses.length > 0 && <h5>Отдельные поручения</h5>}
-        {assignments(separate)}
+        {assignments(inPassOrder(separate))}
       </>}
     </>
   }
   return (
     <section className="dispatcher-project">
       <h4>{name}</h4>
+      {project.autonomy === false && <p className="dispatcher-disabled">
+        Автономный режим выключен. Начатые задачи завершаются, новые не запускаются.
+      </p>}
       {project.update_waiting && (
         <p className="dispatcher-mode dispatcher-update">Обновление окружения ждёт<Hint label="Об обновлении окружения">
           Работе не мешает: задачи идут на прежних файлах. Применить обновление можно в баннере на доске проекта.
@@ -521,7 +556,7 @@ function ChangeLead({ group, onSelect }) {
                       strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
     <path d="M2 5h12m-3-3 3 3-3 3M14 11H2m3-3-3 3 3 3" />
   </svg>
-  return <Hint label={'Сменить ведущего · ' + (group.name || shortId(group.id))} symbol={arrows} className="transfer-icon"
+  return <Hint label={'Сменить ведущего · ' + (group.name || shortId(group.id))} symbol={<><RoleIcon role="lead" />{arrows}</>} className="transfer-icon"
                onActivate={() => onSelect(group)}>
     Сменить ведущего для выбранных поручений и проходов
   </Hint>
@@ -531,8 +566,7 @@ function ChangeLead({ group, onSelect }) {
 function groupByLead(project, passes) {
   const groups = new Map()
   function getGroup(id) {
-    if (!groups.has(id)) groups.set(id, { key: id || 'project', id, passes: [], runs: [],
-      executors: new Set(), active: new Map(), review: 0 })
+    if (!groups.has(id)) groups.set(id, { key: id || 'project', id, passes: [], runs: [] })
     return groups.get(id)
   }
   for (const pass of passes) {
@@ -547,42 +581,40 @@ function groupByLead(project, passes) {
     const group = getGroup(lead?.session_id)
     group.name ||= lead?.name || lead?.chat_name
     group.runs.push(run)
-    const review = stateOf(run) === 'ready'
-    if (review) group.review += 1
-    for (const person of run.participants) {
-      if (person.role === 'executor' && person.session_id) {
-        group.executors.add(person.session_id)
-        if (!review) group.active.set(person.session_id, run.reply_delivery && STOP_STATES.includes(stateOf(run))
-          ? 'attention' : participantState(person, run))
-      }
-    }
   }
   return [...groups.values()]
 }
 
 function LeadPass({ pass: { composition, state, candidate, executor_label } }) {
   const progress = composition.all_tasks ? `запусков: ${composition.started}`
-    : `${composition.counts.accepted} из ${composition.members.length} принято`
+    : `принято ${composition.counts.accepted} из ${composition.members.length}`
   const status = state === 'confirming' ? ` · Ожидает подтверждения ${candidate || ''}`
     : state === 'paused' ? ' · Приостановлен' : ''
   const executor = executor_label ? ` · Исполнитель — ${executor_label}` : ''
   return <span className="dispatcher-leader-activity">Проход №{composition.id} · {progress}{status}{executor}</span>
 }
 
+const LEAD_SUMMARY = {
+  working: ['green', 'работает', 'работают', 'работают'],
+  question: ['amber', 'вопрос', 'вопроса', 'вопросов'],
+  attention: ['amber', 'требует внимания', 'требуют внимания', 'требуют внимания'],
+  stopped: ['red', 'остановка', 'остановки', 'остановок'],
+  ready: ['amber', 'на проверке', 'на проверке', 'на проверке'],
+  waiting: ['neutral', 'ждёт', 'ждут', 'ждут'],
+  idle: ['neutral', 'без активного хода', 'без активного хода', 'без активного хода'],
+}
+
 function LeadGroup({ group, project, transfer, onTransfer, children }) {
   const [open, setOpen] = useState(true)
-  const states = [...group.active.values()]
-  const working = states.filter(state => state === 'working').length
-  const waiting = states.filter(state => state === 'waiting').length
-  const idle = states.filter(state => state === 'idle').length
-  const attention = states.filter(state => state === 'attention').length
-  const activity = [
-    working && countText(working, 'работает', 'работают', 'работают'),
-    waiting && countText(waiting, 'ждёт ответа', 'ждут ответа', 'ждут ответа'),
-    idle && `${idle} без активного хода`,
-    attention && countText(attention, 'требует внимания', 'требуют внимания', 'требуют внимания'),
-    group.review && countText(group.review, 'задача на проверке', 'задачи на проверке', 'задач на проверке'),
-  ].filter(Boolean)
+  const counts = new Map()
+  for (const run of inPassOrder(group.runs)) {
+    const state = badgeState(run)
+    const key = PASS_ORDER[0].includes(state) ? 'working'
+      : state === 'question' ? 'question' : state === 'ready' ? 'ready'
+        : dispatchAttention(run).human ? 'attention'
+          : STOP_STATES.includes(state) ? 'stopped' : state === 'idle' ? 'idle' : 'waiting'
+    counts.set(key, (counts.get(key) || 0) + 1)
+  }
   const name = group.name || transfer?.name
   // Ведущий бывает в нескольких проектах, окно открывается на том, откуда его вызвали
   const target = transfer?.projects.includes(project)
@@ -594,14 +626,15 @@ function LeadGroup({ group, project, transfer, onTransfer, children }) {
         <summary>
           <strong>{name || 'Ведущий · ' + (group.id ? shortId(group.id) : project.name)}</strong>
           <span className="dispatcher-leader-count">
-            {countText(group.executors.size, 'исполнитель', 'исполнителя', 'исполнителей')}
+            {!counts.size && 'Нет поручений'}
+            {[...counts].map(([key, count]) => {
+              const [tone, ...forms] = LEAD_SUMMARY[key]
+              return <span key={key} data-tone={tone}>{countText(count, ...forms)}</span>
+            })}
           </span>
           {/* В раскрытой группе то же самое показывает шапка блока */}
           {!open && group.passes.map(pass => <LeadPass key={pass.composition.id} pass={pass} />)}
           {group.once && <LeadPass pass={group.once} />}
-          {activity.length > 0 && <span className="dispatcher-leader-activity">
-            {activity.map((label, index) => <span key={label}>{index > 0 && ' · '}<span>{label}</span></span>)}
-          </span>}
         </summary>
         <div>{children}</div>
       </details>
@@ -768,18 +801,26 @@ function Participants({ run, displayState, onAnswer }) {
         {run.participants.map(person => {
           const role = person.role === 'lead' ? 'Ведущий' : 'Исполнитель'
           let state = participantState(person, run)
-          const shownAbove = person.role === 'executor' && run.reply_delivery && STOP_STATES.includes(displayState)
+          const shownAbove = person.role === 'executor' && (dispatchAttention(run).stop ||
+            (run.reply_delivery && STOP_STATES.includes(displayState)) || displayState === 'limit')
           if (person.role === 'executor' && ['question', 'input', 'interrupted', 'stopped', 'ready'].includes(displayState)) {
             state = displayState === 'question' ? 'waiting' : displayState
           }
+          const integrating = person.role === 'executor' && badgeState(run).startsWith('integration_')
           return (
             <li key={`${person.role}:${person.session_id}`}>
               <div className="dispatcher-person-role">
                 <RoleIcon role={person.role} />
                 <strong>{role}</strong>{person.label && <span>{person.label}</span>}
               </div>
-              {!shownAbove && (person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge>
-                : <><StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />{person.detail && <p>{person.detail}</p>}</>)}
+              {integrating ? <p>{integrationText(run.integration)}</p> : !shownAbove && (
+                person.detail === 'Состояние исполнителя не подтверждено' ? <Badge>{person.detail}</Badge> : <>
+                  <StateBadge state={state} onAnswer={person.role === 'executor' && displayState === 'question' ? onAnswer : undefined} />
+                  {person.detail && <p>
+                    {person.detail_at && <><Timestamp value={person.detail_at} /> · </>}{person.detail}
+                  </p>}
+                </>
+              )}
             </li>
           )
         })}
@@ -875,6 +916,13 @@ function Dialogue({ run, project, answering, onAnswerReady }) {
   )
 }
 
+function limitReason(text) {
+  return (text || '').replace(/^Лимит исчерпан\.?\s*/, '')
+    .replace('Срок неизвестен.', 'Срок восстановления неизвестен.')
+    .replace('Лимит ещё не восстановлен.', 'Лимит ещё не восстановился.')
+    .replace(/Ожидаемое восстановление — (\d{2}\.\d{2}\.\d{4}) (\d\d:\d\d)(?::\d\d)?/, 'Восстановится $1 в $2')
+}
+
 function LimitWait({ project, run }) {
   const [pending, setPending] = useState(false)
   const [cancelled, setCancelled] = useState(false)
@@ -895,7 +943,7 @@ function LimitWait({ project, run }) {
   return (
     <div>
       {run.next_probe * 1000 > Date.now() && (
-        <p>Следующая проверка — {new Date(run.next_probe * 1000).toLocaleString('ru-RU')}.</p>
+        <p>Проверка и продолжение в {TIME.format(run.next_probe * 1000)}.</p>
       )}
       <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
         Отменить автопродолжение
@@ -913,8 +961,9 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
     if (answering) setView('dialogue')
   }, [answering])
   const state = run.display_state || run.state
-  const attention = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
-    || integrationText(run.integration)
+  const obstacle = dispatchAttention(run).stop === 'obstacle'
+  const reason = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
+  const attention = state === 'limit' ? limitReason(reason) : reason
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
   const answer = () => onAnswer({ project, run })
@@ -936,10 +985,10 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           Открыть карточку
         </button>
       </header>
-      {(attention || run.reply_delivery || state === 'ready') && (
+      {(obstacle || attention || run.integration || run.reply_delivery || state === 'ready') && (
         <div className="dispatcher-task-attention">
           <AssignmentBadges run={run} onAnswer={answer} />
-          {attention && <p>{attention}</p>}
+          {obstacle ? <Obstacle run={run} /> : attention && <p>{attention}</p>}
           {run.reply_delivery === 'failed' && <p>{REPLY_FAILED_NEXT}</p>}
           <ProbeTimes run={run} />
           {state === 'limit' && run.next_probe && run.recovery && (
@@ -1147,6 +1196,8 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
                   </div>
                   <div>
                     {transferred && <p role="status">Управление передано</p>}
+                    <WaitingList assignments={assignments} multiple={projects.length > 1}
+                                 onSelect={setSelection} onAnswer={openAnswer} />
                     {projects.map(project => (
                       <ProjectSection key={project.name} project={project} grouping={grouping} transfers={transfers}
                                       onTransfer={openTransfer} selected={selected?.run.run_id}

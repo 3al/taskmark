@@ -9,6 +9,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from backend import dispatch_display
 from backend import config, dispatch, dispatch_choice, env_fitness, registry
 from backend.board_parser import parse_board
 from backend.chat_open import run_commands
@@ -284,28 +285,32 @@ _EXECUTOR_DETAILS = {
     "place": "Ждёт, когда освободится проект",
     "ready": "Передал результат на проверку",
 }
-_WORK_ACTIONS = {
-    "work_started": "Начал работу по поручению",
-    "resumed": "Продолжил работу после остановки",
-    "returned": "Начал доработку по замечаниям",
-}
-_LEAD_ACTIONS = {
-    "returned": "Передал замечания исполнителю",
-    "recovery_question": "Открыл вопрос о продолжении",
-}
 
 
-def _last_action(run: dict, actions: dict) -> str | None:
-    return next((actions[event["kind"]] for event in reversed(run["events"]) if event["kind"] in actions), None)
-
-
-def _executor_detail(run: dict, state: str, executor: dict) -> str | None:
+def _executor_detail(run: dict, state: str, executor: dict, activity) -> str | None:
     if state in _EXECUTOR_DETAILS:
         return _EXECUTOR_DETAILS[state]
     if executor["state"] == "unknown" and executor["session_id"] and state in {"running", "reconcile", "idle"}:
         return "Состояние исполнителя не подтверждено"
-    if executor["state"] == "working":
-        return _last_action(run, _WORK_ACTIONS)
+    if executor["state"] == "working" and state == "running":
+        note = dispatch_display.current_event(run, "executor_note", (activity or {}).get("started"))
+        if note:
+            executor["detail_at"] = note["occurred_at"]
+            return note["text"]
+    return None
+
+
+def _waiting_since(run, state):
+    kinds = {"question": {"question", "recovery_question"}, "ready": {"ready"},
+             "reply_failed": {"blocked"}}.get(state)
+    for event in reversed(run["events"]):
+        kind = event["kind"]
+        if kinds is not None:
+            if kind not in kinds:
+                continue
+        elif kind not in {"blocked", "failed", "turn_silent"} and not kind.startswith("recovery_"):
+            continue
+        return event["occurred_at"]
     return None
 
 
@@ -386,6 +391,10 @@ def _event_view(event, run):
                 item["details"] = text
     elif item["important"] and role == "service" and "\n" in text:
         item.update(text=text.splitlines()[0], details=text)
+    if item["important"]:
+        for key in ("text", "details"):
+            if item.get(key):
+                item[key] = dispatch_display.error_text(item[key])
     return item
 
 
@@ -664,19 +673,25 @@ def overview() -> dict:
             for person in participants:
                 if person["state"] == "working" and (person["role"] != "executor" or state != "ready"):
                     working.add(person["session_id"])
-            lead["detail"] = _last_action(run, _LEAD_ACTIONS) if lead["state"] == "working" else None
-            executor["detail"] = _executor_detail(run, state, executor)
+            lead["detail"] = None
+            view = dispatch.snapshot(run)
+            executor["detail"] = _executor_detail(run, state, executor, view["activity"])
             stages, events = _timeline(run, state, executor["state"] == "working")
             workspace = dispatch.store.workspace(tasks_dir, run["task_id"]) if run["state"] == "ready" else None
+            phase = workspace["phase"] if workspace else None
+            view.update(dispatch._dialogue_controls(run, task, pipeline, phase, dispatch.store.read_only(run["harness"])))
+            # Принятый к доставке ответ закрывает ввод даже до завершения вопроса.
+            view.update(reply)
+            dispatch_display.show_failure(view, run)
+            if reply.get("reply_delivery") == "delivered":
+                view["reply_interrupted"] = _interrupted(run)
             assignments.append({
-                **dispatch.snapshot(run), **run_commands(run), "task_id": run["task_id"],
+                **view, **run_commands(run), "task_id": run["task_id"],
                 "title": task["meta"].get("title") or run["task_id"],
                 "display_state": state, "integration": places.get(run["task_id"]), "participants": participants, "recovery": run["recovery"],
                 "stages": stages, "events": events,
                 "dialogue": dispatch.dialogue_view(run, run["events"], run["replies"], run["messages"]),
-                **dispatch._dialogue_controls(run, task, pipeline, workspace["phase"] if workspace else None,
-                                              dispatch.store.read_only(run["harness"])),
-                **reply,
+                "waiting_since": _waiting_since(run, state),
             })
         if not autonomy and not assignments:
             continue
@@ -697,7 +712,7 @@ def overview() -> dict:
         listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
                                 [item for item in finished[path] if any(run["id"] in shown for run in item["taken"])],
                                 shown)
-        projects.append({"name": name, "tasks_dir": path, "transfer": transfers,
+        projects.append({"name": name, "autonomy": autonomy, "tasks_dir": path, "transfer": transfers,
                          "update_waiting": env_fitness.update_waiting(tasks_dir) if autonomy else None,
                          "runs": assignments, "queue": listed, "finished": passes})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
