@@ -1174,3 +1174,12 @@ test.each([
   expect(section.className.includes('amber')).toBe(attention)
   if (attention) expect(within(section).getByText(dispatch.detail)).toBeTruthy()
 })
+
+test('неудачный возврат сохраняет отчёт о сдаче', async () => {
+  const dispatch = { state: 'ready', display_state: 'return_failed',
+    report: '## Что изменилось\nСводка готова\n\n## Автопроверки\nпрошли' }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  const block = within(await screen.findByRole('region', { name: 'Готово к проверке' }))
+  expect(block.getByText('Сводка готова')).toBeTruthy()
+})
