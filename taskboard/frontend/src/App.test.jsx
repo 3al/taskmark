@@ -2048,6 +2048,25 @@ test('панель пишет о свежем действии «только ч
   expect(panel.getByText('Работает меньше минуты, последнее действие только что')).toBeTruthy()
 })
 
+test('остановка выдачи показывает среду, причины, действие и полный список файлов', async () => {
+  const { dashboard } = mockDispatcher()
+  const project = dashboard.projects[0]
+  project.environment_problems = [{
+    harness: 'Codex',
+    reasons: ['Не хватает: a, b, c, d, e.', 'Повреждены: set_status.py.'],
+    hints: ['Исправьте файл и повторите.'],
+  }]
+  const panel = await openDispatcher()
+  expect(panel.getByText('Новые задачи для Codex не запустятся')).toBeTruthy()
+  expect(panel.getByText(/Не хватает: a, b, c и ещё 2/)).toBeTruthy()
+  expect(panel.getByText('Повреждены: set_status.py.')).toBeTruthy()
+  expect(panel.getByText('Исправьте файл и повторите.')).toBeTruthy()
+  act(() => panel.getByRole('button', { name: 'Все файлы' }).focus())
+  expect(hintText()).toContain('Не хватает: a, b, c, d, e.')
+  project.environment_problems = []
+  await waitFor(() => expect(panel.queryByText(/не запустятся/)).toBeNull(), { timeout: 6000 })
+}, 10000)
+
 test('ждущее обновление окружения видно под названием проекта, пока баннер не применён', async () => {
   const { dashboard } = mockDispatcher()
   dashboard.projects[0].update_waiting = { Скрипты: ['set_status.py'], Хуки: ['claude/work-hint.py'] }

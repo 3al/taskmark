@@ -716,10 +716,10 @@ def overview() -> dict:
         transfers.update(titles=titles, leaders=leaders)
         shown = {run["run_id"]: run for run in assignments}
         listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
-                                [item for item in finished[path] if any(run["id"] in shown for run in item["taken"])],
+                                [item for item in finished.get(path, ()) if any(run["id"] in shown for run in item["taken"])],
                                 shown)
         projects.append({"name": name, "autonomy": autonomy, "tasks_dir": path, "transfer": transfers,
-                         "update_waiting": env_fitness.update_waiting(tasks_dir) if autonomy else None,
+                         **(env_fitness.update_waiting(tasks_dir) if autonomy else {"update_waiting": None}),
                          "runs": assignments, "queue": listed, "finished": passes})
     folders = [_workspace(work, registered[work["tasks_dir"]]) for work in workspaces
                if work["tasks_dir"] in registered and Path(work["cwd"]).is_dir()]

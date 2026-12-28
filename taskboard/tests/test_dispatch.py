@@ -1304,7 +1304,7 @@ class DispatchTest(unittest.TestCase):
         self.request_run(text="Возьми TASK-042")
         self.worker.tick()
         self.assertEqual(self.state()["state"], "failed")
-        for component in (*DISPATCH_SKILLS, "AGENTS.md", "Написаны для выключенного автономного режима"):
+        for component in ("AGENTS.md", "Написаны для выключенного автономного режима"):
             self.assertIn(component, self.state()["detail"])
         cwd = Path(self.state()["cwd"])
         api.api_scaffold(api.ScaffoldIn(parts=["skills", "rules"]))
@@ -1808,7 +1808,7 @@ class DispatchTest(unittest.TestCase):
         self.worker.tick()
         self.assertFalse(self.codex.sent)
         self.assertIn("start-task", self.state()["detail"])
-        self.assertIn("Проверьте баннеры на доске.", self.state()["detail"])
+        self.assertIn("Примените обновление в баннере на доске.", self.state()["detail"])
 
     def test_stale_rules_after_switch(self):
         api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True}))

@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import re
 import unittest
+from unittest.mock import patch
 
-from backend import app as api, baseline, config, dispatch, scaffold
+from backend import app as api, baseline, config, dispatch, env_fitness, scaffold
 from tests import test_dispatch, test_dispatch_claude
 
 Base = test_dispatch.DispatchTest
@@ -60,8 +61,11 @@ class Project:
         self.git("commit", "-am", "Прежние правила")
         return {path: path.read_bytes() for path in aged}
 
+    def panel(self):
+        return next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")
+
     def waiting(self):
-        return next(p for p in api.api_dispatch_overview()["projects"] if p["name"] == "проект")["update_waiting"]
+        return self.panel()["update_waiting"]
 
     def refused(self, *parts):
         self.request_run(text="Возьми TASK-042")
@@ -72,11 +76,30 @@ class Project:
             self.assertIn(part, run["detail"])
         self.assertNotIn("Попросите", run["detail"])
         self.assertIsNone(self.waiting())
+        warning, = self.panel()["environment_problems"]
+        for line in warning["reasons"] + warning["hints"]:
+            self.assertIn(line, run["detail"])
+        self.assertTrue(warning["reasons"])
         return run["detail"]
 
 
 class WaitingUpdateTest(Project, unittest.TestCase):
     setUp = Base.setUp
+
+    def previous_scenarios(self):
+        config.save_project_config(self.tasks, {"scenarios": True})
+        self.enable()
+        self.deploy()
+        scaffold.refresh_agentic(self.folder, "skills", names=["scenarios"], cfg=config.load_project_config(self.tasks))
+        old = (Path(__file__).parent / "fixtures/scenarios-9a4e36b.md").read_text("utf-8")
+        self.age("skills", "scenarios", lambda _: old)
+
+    def test_previous_scenarios_allows_start(self):
+        self.previous_scenarios()
+        self.request_run(text="TASK-042")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "running", self.state()["detail"])
+        self.assertIn("scenarios", self.waiting()["Навыки"])
 
     def test_work_goes_on_with_previous_files(self):
         self.enable()
@@ -126,8 +149,7 @@ class WaitingUpdateTest(Project, unittest.TestCase):
         self.codex.turn(run["session_id"], run["turn_id"], "completed")
 
     def test_return_goes_on_with_previous_files(self):
-        self.enable()
-        self.deploy()
+        self.previous_scenarios()
         self.request_run(text="Возьми TASK-042")
         self.worker.tick()
         run = self.state()
@@ -170,7 +192,33 @@ class WaitingUpdateTest(Project, unittest.TestCase):
         self.enable()
         self.deploy()
         self.target("skills", "start-task").unlink()
-        self.refused("Не хватает: start-task.", "Проверьте баннеры на доске.")
+        self.refused("Не хватает: start-task.", "Примените обновление в баннере на доске.")
+        api.api_scaffold(api.ScaffoldIn(parts=["skills"]))
+        self.assertFalse(self.panel()["environment_problems"])
+
+    def test_unreadable_rules_are_reported_before_start(self):
+        self.enable()
+        self.deploy()
+        (self.folder / self.rules).write_bytes(b"\xff")
+        warning, = self.panel()["environment_problems"]
+        self.assertEqual(warning["reasons"], ["Повреждены: AGENTS.md."])
+        self.assertEqual(warning["hints"], ["Исправьте файл и повторите."])
+        self.refused("Повреждены: AGENTS.md.", "Исправьте файл и повторите.")
+
+    def test_manual_repair_after_cache_expires(self):
+        self.enable()
+        self.deploy()
+        path = self.target("skills", "start-task")
+        original = path.read_bytes()
+        path.write_bytes(b"")
+        with patch.object(env_fitness, "time") as clock:
+            clock.monotonic.return_value = 100
+            warning, = self.panel()["environment_problems"]
+            self.assertIsNone(warning["harness"])
+            self.assertEqual(warning["reasons"], ["Повреждены: start-task."])
+            path.write_bytes(original)
+            clock.monotonic.return_value = 111
+            self.assertFalse(self.panel()["environment_problems"])
 
     def test_deleted_hook_records_stop_work(self):
         self.enable()
@@ -209,16 +257,42 @@ class WaitingUpdateTest(Project, unittest.TestCase):
         self.age("rules", "AGENTS.md")
         self.git("commit", "-am", "Прежние правила")
         self.enable()
-        self.refused("Написаны для выключенного автономного режима: ", "AGENTS.md", "start-task", "handoff-task",
+        self.refused("Написаны для выключенного автономного режима: ", "AGENTS.md",
                      "Примените обновление в баннере на доске и повторите.")
+
+    def test_enabled_mode_without_baseline_waits_for_rules(self):
+        self.deploy()
+        (self.tasks / ".taskboard/baseline").rename(self.tasks / ".taskboard/old")
+        self.enable()
+        self.refused("Написаны для выключенного автономного режима: AGENTS.md.")
+
+    def test_only_old_rules_harness_waits(self):
+        api.api_scaffold(api.ScaffoldIn(harnesses={"codex": True, "claude": True}))
+        self.enable()
+        api.api_scaffold(api.ScaffoldIn(parts=["rules"], names=["AGENTS.md"]))
+        self.git("add", "AGENTS.md", "CLAUDE.md")
+        self.git("commit", "-m", "Обновлены только правила Codex")
+        warning, = self.panel()["environment_problems"]
+        self.assertEqual(warning["harness"], "Claude Code")
+        self.assertEqual(warning["reasons"], ["Написаны для выключенного автономного режима: CLAUDE.md."])
+        self.request_run(text="TASK-042")
+        self.worker.tick()
+        self.assertEqual(self.state()["state"], "running", self.state()["detail"])
+
+    def test_previous_scenarios_queue_without_baseline(self):
+        self.previous_scenarios()
+        (self.tasks / ".taskboard/baseline").rename(self.tasks / ".taskboard/old")
+        self.queue_board("TASK-042")
+        self.start_queue(all_tasks=True)
+        self.tick_queue()
+        self.assertEqual(self.state()["state"], "running", self.state()["detail"])
 
     def test_needed_commands_cover_the_executor_prompt(self):
         self.enable()
         self.request_run(text="Возьми TASK-042")
         self.worker.tick()
         named = set(re.findall(r"dispatch ([a-z_]+)", self.codex.sent[0][1]))
-        self.assertTrue(named)
-        from backend import env_fitness
+        self.assertLessEqual({"checked", "prepare", "integrate", "delivered", "result"}, named)
         self.assertLessEqual(named, set(env_fitness.EXECUTOR_COMMANDS))
         script = test_dispatch.STATUS_SCRIPT.read_text("utf-8")
         self.assertEqual(env_fitness.missing_commands(script), [])
@@ -246,7 +320,9 @@ class WaitingUpdateClaudeTest(Project, unittest.TestCase):
         self.age("status_script", "set_status.py", lambda text: text.replace("TASKMARK_EXECUTOR", "OLD_NAME"))
         self.request_run(text="Возьми TASK-042", executor_harness="claude")
         run = self.until(lambda run: run["state"] == "failed")
-        self.assertIn("Скрипт set_status.py не умеет работать с исполнителем Claude Code.", run["detail"])
+        reason = "Скрипт set_status.py не умеет работать с исполнителем Claude Code."
+        self.assertIn(reason, run["detail"])
+        self.assertIn(reason, self.panel()["environment_problems"][0]["reasons"])
 
 
 del Base, Claude  # Иначе раннер ещё раз соберёт отсюда чужие тесты.

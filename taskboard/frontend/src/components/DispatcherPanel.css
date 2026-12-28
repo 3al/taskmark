@@ -761,6 +761,15 @@
   font-size: 12px;
   line-height: 1;
 }
+.dispatcher-problem {
+  margin: 4px 0 8px;
+  color: #d4d4d8;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.dispatcher-problem strong { color: var(--red); }
+.dispatcher-problem .dispatcher-hint-button { vertical-align: middle; margin-left: 3px; }
 .dispatcher-mode.dispatcher-update { color: var(--amber); }
 .dispatcher-update-files { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 .dispatcher-mode {
