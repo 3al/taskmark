@@ -86,19 +86,6 @@ function Item({ item, titles, composition, checked, onChange, expanded, onExpand
   </div>
 }
 
-export function TransferHistory({ project }) {
-  const history = project.transfer?.history
-  if (!history?.length) return null
-  return <details className="transfer-history">
-    <summary>История передач</summary>
-    {history.map(entry => <div key={entry.id}>
-      <strong>{new Date(entry.time).toLocaleString('ru-RU')}</strong>
-      <div>{entry.previous.join(', ')} → {entry.target}</div>
-      {entry.items.map(item => <Item key={item.key} item={item} />)}
-    </div>)}
-  </details>
-}
-
 export default function LeadTransfer({ group, onClose }) {
   const dialog = useRef(null)
   const body = useRef(null)

@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from backend import app as api, dispatch, scaffold
 from backend.notes import append_note
 from tests import test_dispatch, test_dispatch_claude
+from tests.slow import slow
 
 Base = test_dispatch.DispatchTest
 Claude = test_dispatch_claude.ClaudeDispatchTest
@@ -98,6 +99,12 @@ class ReplaceExecutorTest(unittest.TestCase):
         _, texts = self.shown()
         self.assertEqual(texts, ["Если вернёте на доработку, её сделает новый исполнитель Claude Code."])
         self.take_over()
+        _, events = self.feed()
+        [transfer] = [event for event in events if event["kind"] == "lead_transferred"]
+        self.assertTrue(transfer["text"].startswith("Ведущий сменился: Codex sender → Claude Code "))
+        self.assertEqual(transfer["executor_change"], "Для доработки выбран новый исполнитель Claude Code.")
+        self.assertEqual(transfer["stage"], "review-1")
+        self.assertNotIn("executor_replaced", [event["kind"] for event in events])
         self.tick_queue()
         run = self.state()
         self.assertEqual((run["state"], run["source_session_id"], run["session_id"], run["harness"]),
@@ -114,7 +121,7 @@ class ReplaceExecutorTest(unittest.TestCase):
         stages, events = self.feed()
         self.assertEqual([step["label"] for step in stages],
                          ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
-        self.assertEqual(self.texts(events, "сменился"),
+        self.assertEqual(self.texts(events, "Исполнитель сменился"),
                          ["Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя."])
         self.assertEqual(len(self.texts(events, "Поправь отступ")), 1)
         self.assertEqual(len(self.texts(events, "Проверено")), 1)
@@ -169,6 +176,11 @@ class ReplaceExecutorTest(unittest.TestCase):
         self.assertEqual(self.shown()[1], ["Работу продолжит новый исполнитель Claude Code."])
         self.take_over()
         self.assertEqual(self.state()["question"], "Какой цвет?")
+        _, events = self.feed()
+        [transfer] = [event for event in events if event["kind"] == "lead_transferred"]
+        self.assertEqual(transfer["executor_change"],
+                         "Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя.")
+        self.assertNotIn("executor_replaced", [event["kind"] for event in events])
         event, = [event for event in self.script("inbox")["events"] if event["kind"] == "question"]
         run, message = self.started()
         self.assertIn("Какой цвет?", message)
@@ -392,6 +404,7 @@ class ReplaceExecutorTest(unittest.TestCase):
         (_, message), = self.codex.sent
         self.assertIn("файлы из основной папки: AGENTS.md, CLAUDE.md", message)
 
+    @slow("сдача в настоящей рабочей копии Git, два отказа и повторный запуск с теми же замечаниями")
     def test_refused_launch_names_the_fix_and_is_repeated_with_the_same_remarks(self):
         run, cwd = self.outdate(self.deliver)
         settings = cwd / ".claude/settings.json"
@@ -421,7 +434,6 @@ class ReplaceExecutorTest(unittest.TestCase):
                          ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
         self.assertEqual(self.texts(events, "сполнител"), [
             "Исполнитель начал работу.",
-            "Если вернёте на доработку, её сделает новый исполнитель Claude Code.",
             "Исполнитель сменился: Codex → Claude Code. Рабочая папка прежняя.",
             "Повторный запуск: исполнитель Claude Code. До него работал Codex.",
             "Повторный запуск: исполнитель Claude Code. До него работал Codex.",

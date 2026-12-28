@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 
 from backend import dispatch_display
-from backend import config, dispatch, dispatch_choice, env_fitness, registry
+from backend import config, dispatch, dispatch_choice, dispatch_transfer, env_fitness, registry
 from backend.board_parser import parse_board
 from backend.chat_open import run_commands
 from backend.stall import annotate_stall, stall_of
@@ -147,7 +147,8 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
                 finished[row["tasks_dir"]].append(dict(row))
             else:
                 queues[row["tasks_dir"]] = dict(row)
-        for queue in [*queues.values(), *(item for items in finished.values() for item in items)]:
+        visible_queues = [*queues.values(), *(item for items in finished.values() for item in items)]
+        for queue in visible_queues:
             queue["pause"] = dispatch.Store._queue_pause(db, queue)
             occupant = dispatch.Store._occupant(db, Path(queue["tasks_dir"]))
             queue["occupant"] = occupant and {"run_id": occupant["id"], "task_id": occupant["task_id"]}
@@ -156,6 +157,7 @@ def _read_overview() -> tuple[list, list, dict, dict, dict]:
             queue["taken"] = [dispatch.Store._reopened(db, run) or run for run in queue["history"]]
             queue["accepted"] = {run["id"] for run in queue["taken"] if db.execute(
                 "SELECT 1 FROM dispatch_events WHERE run_id = ? AND kind = 'accepted'", (run["id"],)).fetchone()}
+        dispatch_transfer.timeline(db, runs, visible_queues)
         observations = {row["session_id"]: dict(row) for row in db.execute("""
             SELECT session_id, state, model, requested_model, reasoning_effort, chat_name, observed_at FROM dispatch_participants
         """)}
@@ -239,7 +241,7 @@ def _pass(tasks_dir: Path, pipeline, current: dict | None, tasks: list, assignme
             "composition": composition, "pause": pause, "state": state, "mode": current["mode"],
             "candidate": current["candidate"] if state in {"confirming", "approved"} else None,
             "request": current["request"], "occupant": current["occupant"], "lead": current["source_session_id"],
-            "detail": current["detail"]}
+            "detail": current["detail"], "lead_transfers": current.get("lead_transfers", [])}
 
 
 def _queue(tasks_dir: Path, cfg: dict, pipeline, current: dict | None, finished: list, assignments: dict) -> tuple[dict, list]:
@@ -518,6 +520,61 @@ def _continuous(runs: list[dict]):
             yield run, event
 
 
+def _when(event):
+    return datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))
+
+
+def _legacy_replacement(owner, event, transfer):
+    """Старые передачи не ссылались на событие замены. Сверяем запись той же операции."""
+    plan = transfer["executor"]
+    when = _when(transfer)
+    if not event["occurred_at"] or not -0.001 <= (when - _when(event)).total_seconds() <= 1:
+        return False
+    if plan.get("situation") in {"delivered", "returning"}:
+        return owner["id"] == transfer["run_id"] and event["text"] == plan.get("text")
+    return plan.get("new") and owner["previous_run"] == transfer["run_id"] and owner["harness"] == plan.get("harness")
+
+
+def _timeline_entries(runs, transfers):
+    entries = list(_continuous(runs))
+    if not transfers:
+        yield from entries
+        return
+    by_id = {owner["id"]: owner for owner in runs}
+    replacements = [(owner, event) for owner, event in entries if event["kind"] == "executor_replaced"]
+    absorbed = set()
+    projected = []
+    for transfer in transfers:
+        item = {key: value for key, value in transfer.items() if key != "executor"}
+        projected.append((by_id[item["run_id"]], item))
+        if transfer["request_id"]:
+            matches = [event for owner, event in replacements if event["request_id"] == transfer["request_id"]
+                       and transfer["run_id"] in (owner["id"], owner["previous_run"])]
+        else:
+            matches = [event for owner, event in replacements if _legacy_replacement(owner, event, transfer)]
+        if len(matches) != 1 or matches[0]["id"] in absorbed:
+            continue
+        event = matches[0]
+        absorbed.add(event["id"])
+        plan = transfer["executor"]
+        if plan["situation"] in {"delivered", "returning"}:
+            selected = "выбран новый" if plan["new"] else "оставлен прежний"
+            item["executor_change"] = f"Для доработки {selected} исполнитель {dispatch.HARNESS_NAMES[plan['harness']]}."
+        else:
+            item["executor_change"] = _event_view(event, by_id[event["run_id"]])["text"]
+    pending = iter(projected)
+    transfer = next(pending, None)
+    for owner, event in entries:
+        while transfer and event["occurred_at"] and _when(transfer[1]) <= _when(event):
+            yield transfer
+            transfer = next(pending, None)
+        if event["id"] not in absorbed:
+            yield owner, event
+    if transfer:
+        yield transfer
+        yield from pending
+
+
 def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
     # Прежние исполнители той же работы: их этапы и события начинают общую цепочку.
     runs = [*run.get("earlier", ()), run]
@@ -547,7 +604,7 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
     started = max((event["id"] for owner in runs for event in owner["events"] if event["kind"] == "returned"),
                   default=0)
     # Решение по ответу может найтись позже самого ответа, поэтому цепочку сначала собираем целиком.
-    for owner, event in list(_continuous(runs)):
+    for owner, event in _timeline_entries(runs, run.get("lead_transfers", ())):
         kind = event["kind"]
         if kind in {"return_queued", "return_added"} and event["id"] < started:
             continue  # Начатая доработка показывает те же замечания целиком.
@@ -588,7 +645,8 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
                 stage(f"revision-{event['id']}", "Доработка", when)
         elif kind == "accepted":
             stage(f"accepted-{event['id']}", "Принято", when)
-        elif kind not in {"queue_issue_paused", "queue_issue_resumed", dispatch.UNDELIVERED_MESSAGE} and (kind != "failed" or owner["turn_id"]):
+        elif kind not in {"queue_issue_paused", "queue_issue_resumed", "lead_transferred",
+                          dispatch.UNDELIVERED_MESSAGE} and (kind != "failed" or owner["turn_id"]):
             work_stage()
         if kind == "result":
             result = event["text"]
@@ -631,7 +689,6 @@ def _workspace(work: dict, project: str) -> dict:
 
 
 def overview() -> dict:
-    from backend.dispatch_transfer import transfer
     runs, workspaces, queues, finished, observations = _read_overview()
     service = dispatch.process.service()
     now = datetime.now(timezone.utc)
@@ -703,9 +760,9 @@ def overview() -> dict:
             continue
         # В выдаче для передачи могут быть поручения, скрытые фильтрами панели.
         # При выключенном режиме управление не передают.
-        transfers = transfer(tasks_dir) if autonomy else {"items": [], "history": []}
+        items = dispatch_transfer.available_items(tasks_dir) if autonomy else []
         leaders = {}
-        for item in transfers["items"]:
+        for item in items:
             source = item["source"]
             leaders[source] = observations.get(source, {}).get("chat_name")
             for member in item["runs"]:
@@ -713,7 +770,7 @@ def overview() -> dict:
                 if task_id not in titles:
                     card = parse_task(tasks_dir, task_id)
                     titles[task_id] = (card or {}).get("meta", {}).get("title") or task_id
-        transfers.update(titles=titles, leaders=leaders)
+        transfers = dict(items=items, titles=titles, leaders=leaders)
         shown = {run["run_id"]: run for run in assignments}
         listed, passes = _queue(tasks_dir, cfg, pipeline, queue,
                                 [item for item in finished.get(path, ()) if any(run["id"] in shown for run in item["taken"])],

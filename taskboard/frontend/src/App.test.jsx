@@ -934,6 +934,29 @@ test('проход по всей очереди показывает запус�
   expect(await pass.findByText('Принято 1 из 5 · запусков 2 из 4')).toBeTruthy()
 })
 
+test('передача прохода без поручений видна в пояснении в обеих группировках', async () => {
+  const { p } = mockPass()
+  const text = 'Ведущий сменился: прежний → новый.'
+  p.queue.lead_transfers = [{ id: 'lead-transfer-1', text, occurred_at: '2026-12-17T17:00:00Z' }]
+  p.transfer = { items: [], history: [{ id: 1, time: '2026-12-17T17:00:00Z', previous: ['прежний'],
+                                      target: 'новый', items: [] }] }
+  const panel = await openDispatcher()
+  const check = () => {
+    const pass = within(panel.getByRole('region', { name: 'Проход №20' }))
+    expect(panel.queryByText('История передач')).toBeNull()
+    expect(pass.queryByText(text)).toBeNull()
+    const icon = pass.getByRole('button', { name: 'О проходе' })
+    fireEvent.focus(icon)
+    const tooltip = within(screen.getByRole('tooltip'))
+    expect(tooltip.getByText(text)).toBeTruthy()
+    expect(tooltip.getByText(/17 дек\./)).toBeTruthy()
+    fireEvent.blur(icon)
+  }
+  check()
+  fireEvent.click(panel.getByRole('button', { name: 'По ведущим' }))
+  check()
+})
+
 test('проход называет согласие, занявшую проект задачу и паузу', async () => {
   const { p, changed } = mockPass({ mode: 'confirm', state: 'confirming', candidate: 'TASK-011',
     occupant: { run_id: 9, task_id: 'TASK-009' } })
@@ -1173,6 +1196,27 @@ test('новый результат появляется с источником
   const row = (await history.findByText('Сборка снова работает')).closest('li')
   expect(row.textContent).toContain('Исполнитель · Доработка')
   expect(row.textContent).toContain(':24')
+})
+
+test('смена ведущего и выбор исполнителя показаны в одной строке события', async () => {
+  const { dashboard } = mockDispatcher()
+  const text = 'Ведущий сменился: Codex прежний → Claude Code новый.'
+  const executor = 'Для доработки выбран новый исполнитель Claude Code.'
+  const run = dashboard.projects[0].runs[0]
+  run.events.push({
+    id: 'lead-transfer-1', stage: 'revision', kind: 'lead_transferred', role: 'service',
+    source: 'Диспетчер', text, executor_change: executor, occurred_at: '2026-12-27T11:11:23.346Z',
+  })
+  const dialog = await openDispatcher()
+  const history = within(dialog.getByRole('region', { name: 'События поручения' }))
+  const row = history.getByText(text).closest('li')
+  expect(row.dataset.role).toBe('service')
+  expect(within(row).getByText('Диспетчер · Доработка')).toBeTruthy()
+  expect(within(row).getByText(executor)).toBeTruthy()
+  expect(within(row).getByText(/:11/).dateTime).toBe('2026-12-27T11:11:23.346Z')
+  fireEvent.click(history.getByRole('button', { name: 'Все события поручения' }))
+  expect(history.getAllByText(text)).toHaveLength(1)
+  expect(history.getAllByText(executor)).toHaveLength(1)
 })
 
 test('после смены исполнителя в «Событиях» доступны этапы и записи прежнего', async () => {
