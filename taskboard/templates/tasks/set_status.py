@@ -4007,6 +4007,8 @@ def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
                     if "question_markdown" in reply:
                         if reply["question_markdown"] is not None:
                             print(reply["question_markdown"])
+                        else:
+                            print("Вопрос уже сохранён. Повторять реплику не нужно.", file=sys.stderr)
                         return 0
                 print(output)
     except HTTPError as exc:
