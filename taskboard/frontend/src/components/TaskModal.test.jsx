@@ -1,7 +1,7 @@
 // Окно задачи: сценарии КОГДА/ТОГДА в «Критериях приёмки» выделены блоком.
 // Подменяется только сеть (fetch): тело задачи — в том виде, в каком его
 // пишет скилл scenarios, остальные запросы окна получают пустой ответ
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import TaskModal from './TaskModal'
@@ -63,6 +63,15 @@ afterEach(() => {
 })
 
 const open = () => render(<TaskModal taskId="TASK-001" project="p" onClose={() => {}} />)
+
+async function expandSection() {
+  const toggle = await waitFor(() => {
+    const button = document.querySelector('section[aria-label] > button[aria-expanded="false"]')
+    expect(button).toBeTruthy()
+    return button
+  })
+  fireEvent.click(toggle)
+}
 
 test('сохранённая связь с готовым блокером видна в карточке', async () => {
   const stall = { blocked_by_tasks: [{
@@ -136,6 +145,7 @@ test('карточка отправляет первое сообщение и �
   })
 
   const view = open()
+  await expandSection()
   fireEvent.change(await screen.findByRole('textbox', { name: 'Сообщение исполнителю' }),
     { target: { value: 'Покажи промежуточный результат' } })
   fireEvent.click(screen.getByRole('button', { name: 'Отправить сообщение' }))
@@ -145,12 +155,14 @@ test('карточка отправляет первое сообщение и �
 
   view.unmount()
   const waiting = open()
+  await expandSection()
   expect(await screen.findByText('ожидает доставки')).toBeTruthy()
   waiting.unmount()
   const [message] = dispatch.dialogue
   dispatch = { ...dispatch, dialogue: [{ ...message, state: 'delivered' },
                                        { kind: 'reaction', id: 'r1', text: 'Понял, покажу.' }] }
   const delivered = open()
+  await expandSection()
   expect(await screen.findByText('Понял, покажу.')).toBeTruthy()
   expect(screen.queryByText(/доставлено/i)).toBeNull()
   delivered.unmount()
@@ -158,6 +170,10 @@ test('карточка отправляет первое сообщение и �
   dispatch = { ...dispatch, run_id: 8, session_id: 'replacement', dialogue: [],
                previous_dialogue: [{ ...message, state: 'failed' }] }
   open()
+  await expandSection()
+  const previous = await screen.findByText('Сообщения предыдущих поручений')
+  expect(previous.parentElement.open).toBe(false)
+  fireEvent.click(previous)
   expect(await screen.findByText('не доставлено')).toBeTruthy()
 })
 
@@ -171,6 +187,7 @@ test('карточка форматирует реплику и показыва
   }))
 
   open()
+  await expandSection()
   const thread = await screen.findByRole('list', { name: 'Диалог с исполнителем' })
   expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
   expect(thread.querySelector('li ol')?.children).toHaveLength(2)
@@ -253,6 +270,7 @@ test('приостановленное поручение показывает �
     lead_harness: 'claude', run_id: 1, detail: 'Продолжится после TASK-002.' }
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
+  await expandSection()
   await screen.findByText('Поручение приостановлено')
   expect(screen.getByText('Продолжится после TASK-002.')).toBeTruthy()
   expect(screen.getByText('Ведущий · Claude Code')).toBeTruthy()
@@ -290,7 +308,8 @@ test.each([
   }
   fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
-  expect(await screen.findByText(label)).toBeTruthy()
+  const heading = await screen.findByText(label)
+  expect(heading.closest('button').getAttribute('aria-expanded')).toBe(String(interrupted || delivery === 'failed'))
   expect(screen.getByText('Синий')).toBeTruthy()
   expect(screen.queryByText('Открытый вопрос')).toBeNull()
   expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
@@ -309,6 +328,7 @@ test('на проверке причина стоит на месте поля, 
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   const view = open()
   const dialogue = await screen.findByRole('region', { name: 'Диалог с исполнителем' })
+  await expandSection()
   expect(within(dialogue).getByRole('status').textContent).toBe(notice)
   expect(within(dialogue).queryByRole('textbox')).toBeNull()
   expect(within(dialogue).queryByRole('button', { name: 'Отправить сообщение' })).toBeNull()
@@ -316,6 +336,7 @@ test('на проверке причина стоит на месте поля, 
   view.unmount()
   dispatch = { ...dispatch, can_message: true, consultation: true, consultation_notice: null }
   open()
+  await expandSection()
   expect(await screen.findByText('Консультация · Только чтение')).toBeTruthy()
   expect(screen.getByRole('textbox', { name: 'Сообщение исполнителю' })).toBeTruthy()
   expect(screen.queryByText(notice)).toBeNull()
@@ -335,6 +356,7 @@ test('сообщение с неизвестным исходом повторя
     return { ok: true, json: async () => ({ ...serve(url), dispatch }) }
   })
   open()
+  await expandSection()
   expect(await screen.findAllByText('неизвестно, дошло ли')).toHaveLength(2)
   const button = screen.getByRole('button', { name: 'Отправить ещё раз' })
   fireEvent.focus(button)
@@ -369,6 +391,9 @@ test('на проверке отчёт и диалог сворачиваютс�
     expect(within(readyBlock).getByText(text)).toBeTruthy()
   }
   expect(within(readyBlock).queryByRole('textbox')).toBeNull()
+  const toggle = within(dialogue).getByRole('button', { name: 'Диалог с исполнителем' })
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(toggle)
   const field = within(dialogue).getByRole('textbox', { name: 'Сообщение исполнителю' })
   expect(within(dialogue).getByText('Консультация · Только чтение')).toBeTruthy()
   expect(within(readyBlock).getByText(dispatch.cwd)).toBeTruthy()
@@ -407,6 +432,7 @@ test.each([
   }))
   try {
     open()
+    await expandSection()
     const panel = await screen.findByRole('region', { name: 'Рабочая копия задачи' })
     expect(within(panel).queryByText(cwd)).toBeNull()
     expect(within(panel).getByText(/из основной папки проекта/)).toBeTruthy()
@@ -479,6 +505,12 @@ test.each([
   }
   const toggle = within(panel).getByRole('button', { name: heading })
   const toggleWork = within(workPanel).getByRole('button', { name: 'Исполнитель разбирает конфликт' })
+  expect(toggleWork.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.click(toggleWork)
+  if (run.state === 'running') {
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(toggle)
+  }
   expect(toggle.getAttribute('aria-expanded')).toBe('true')
 
   fireEvent.click(toggle)
@@ -507,6 +539,7 @@ test('карточка показывает рабочую папку и авт�
     ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   expect(await screen.findByText(workspace.cwd)).toBeTruthy()
   expect(screen.getByText('Исполнитель разбирает конфликт')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
@@ -523,6 +556,7 @@ test.each([
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   const panel = await screen.findByRole('region', { name: 'Фоновое поручение' })
   expect(within(panel).getByRole('button', { name: heading })).toBeTruthy()
   expect(within(panel).getByText(text)).toBeTruthy()
@@ -535,6 +569,7 @@ test('при остановке интеграции карточка показ
     ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   expect(await screen.findByText(workspace.detail)).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Повторить интеграцию' })).toBeNull()
 })
@@ -546,6 +581,7 @@ test('готовая версия видна в карточке без кноп
     ok: true, json: async () => ({ ...serve(url), workspace, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   expect(await screen.findByText('Рабочая версия готова к проверке')).toBeTruthy()
   expect(screen.getByText(workspace.detail)).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Принять правки' })).toBeNull()
@@ -556,6 +592,7 @@ test('при занятой папке карточка показывает в�
   const workspace = { phase: 'cleaning', detail, cwd: '/repo/task', session_id: 'accepted-session' }
   fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), workspace }) }))
   open()
+  await expandSection()
   expect(await screen.findByText(detail)).toBeTruthy()
   expect(screen.queryByText(/сессия.*ещё открыта/i)).toBeNull()
 })
@@ -573,6 +610,7 @@ test.each([
     },
   }))
   open()
+  await expandSection()
   expect(await screen.findByText(label)).toBeTruthy()
   if (detail) {
     expect(screen.getByText(detail)).toBeTruthy()
@@ -608,6 +646,7 @@ test('при подтверждённом лимите виден срок бе�
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   await screen.findByText('Лимит исчерпан')
   expect(screen.getByText(/Восстановление — 19:30/)).toBeTruthy()
   expect(screen.queryByText(/Следующая попытка/)).toBeNull()
@@ -624,6 +663,7 @@ test.each([
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   expect(await screen.findByText(heading)).toBeTruthy()
   expect(screen.getByText(detail)).toBeTruthy()
   expect(screen.queryByText('Лимит исчерпан')).toBeNull()
@@ -635,6 +675,7 @@ test('при потере связи видны сроки сверки для �
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
   open()
+  await expandSection()
   await screen.findByText('Уточняем состояние')
   expect(screen.getByText(/Последняя попытка/)).toBeTruthy()
   expect(screen.getByText(/Следующая попытка/)).toBeTruthy()
@@ -760,6 +801,7 @@ test('чат Claude Code открывает готовая команда тер
     return render(<TaskModal taskId="TASK-042" autonomyEnabled onClose={() => {}} />)
   }
   const view = show(dispatch)
+  await expandSection()
   const executor = await screen.findByRole('button', { name: 'Исполнитель · Claude Code' })
   expect(executor.title).toBe('Скопировать команду запуска исполнителя и вставить в PowerShell')
   fireEvent.click(executor)
@@ -769,6 +811,7 @@ test('чат Claude Code открывает готовая команда тер
   view.unmount()
 
   show({ ...dispatch, lead_harness: 'codex', lead_open: null })
+  await expandSection()
   const lead = await screen.findByRole('button', { name: 'Ведущий · Codex' })
   expect(lead.title).toBe('Скопировать /resume ведущего и вставить в Codex')
   fireEvent.click(lead)
@@ -782,6 +825,7 @@ test('историю Claude Code после очистки открывает к
   vi.stubGlobal('navigator', { clipboard: { writeText } })
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch: null, workspace }) }))
   open()
+  await expandSection()
   const panel = await screen.findByRole('region', { name: 'Рабочая копия задачи' })
   expect(within(panel).getByText('Чтобы открыть историю, вставьте команду в PowerShell.')).toBeTruthy()
   fireEvent.click(within(panel).getByRole('button', { name: 'Скопировать команду запуска' }))
@@ -812,6 +856,7 @@ test.each([
       acted: fields.acted === null ? null : now - (fields.acted ?? 9 * 60 + 5) } }
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
+  await expandSection()
   const panel = within(await screen.findByRole('region', { name: 'Фоновое поручение' }))
   expect(panel.getByText(line)).toBeTruthy()
   for (const label of ['Нет признаков жизни', 'Долгая команда']) {
@@ -827,6 +872,7 @@ test('карточка не наращивает время хода, когда
     activity: { started: now - 1800, acted: now - 1300, checked: now - 1200, command: null, programs: null, mark: null } }
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
+  await expandSection()
   expect(await screen.findByText('Работает 10 мин, последнее действие 1 мин назад')).toBeTruthy()
   expect(screen.getByText(/Сведения на .*диспетчер их не обновляет/)).toBeTruthy()
 })
@@ -1033,5 +1079,58 @@ test.each([
     }),
   })))
   open()
+  if (state === 'running') await expandSection()
   expect(await screen.findByText(`Исполнитель: ${executor}`)).toBeTruthy()
+})
+
+test.each(['упали', 'не запускались', '', 'прошли'])('отчёт с исходом «%s»', async outcome => {
+  const report = '## Что изменилось\nПанель\n\n## Ограничения\n\n## Не проверено\nСеть\n\n' +
+    '## Автопроверки\n' + outcome + '\n\n## Технические подробности\nVitest 12'
+  const dispatch = { state: 'ready', report, checks: 'Vitest 12' }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  open()
+  const block = within(await screen.findByRole('region', { name: 'Готово к проверке' }))
+  const steps = block.getByText('Шаги проверки не указаны')
+  const auto = block.getByText(/Автопроверки/)
+  expect(auto.className.includes('amber')).toBe(outcome !== 'прошли')
+  expect(Boolean(auto.compareDocumentPosition(steps) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(outcome !== 'прошли')
+  expect(block.queryByText('Ограничения')).toBeNull()
+  expect(block.getByText('Сеть')).toBeTruthy()
+  const details = block.getByText('Технические подробности').parentElement
+  expect(details.open).toBe(false)
+  fireEvent.click(block.getByText('Технические подробности'))
+  expect(details.open).toBe(true)
+  expect(block.getAllByText('Vitest 12')).toHaveLength(1)
+})
+
+test('открытая карточка следует за вопросом и доставкой, сохраняя выбор и черновик', async () => {
+  vi.useFakeTimers()
+  try {
+    let dispatch = { state: 'running', harness: 'codex', run_id: 7, can_message: true }
+    fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+    await act(async () => { open() })
+    const update = async changes => {
+      dispatch = { ...dispatch, ...changes }
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    }
+    const toggle = screen.getByRole('button', { name: 'Codex выполняет поручение' })
+    const expanded = value => expect(toggle.getAttribute('aria-expanded')).toBe(String(value))
+    expanded(false)
+    await update({ state: 'waiting', question: 'Какой цвет?', question_version: 1, can_reply: true })
+    expanded(true)
+    fireEvent.click(toggle)
+    await update({ detail: 'Уточнение' })
+    expanded(false)
+    await update({ question_version: 2 })
+    expanded(true)
+    await update({ reply_delivery: 'pending', can_reply: false })
+    expanded(false)
+    fireEvent.click(toggle)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Сохранить текст' } })
+    await update({ reply_delivery: 'delivered' })
+    expanded(true)
+    expect(screen.getByRole('textbox').value).toBe('Сохранить текст')
+  } finally {
+    vi.useRealTimers()
+  }
 })

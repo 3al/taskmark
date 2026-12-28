@@ -466,6 +466,9 @@ def _by_author(event: dict):
         title, _, text = text.partition("\n")
         kind = "remarks"
     elif kind == "ready":
+        if dispatch.is_report(text):
+            yield dict(event, kind="delivery", report=True)
+            return
         title, kind = "Передано на проверку.", "delivery"
     else:
         yield event
@@ -546,7 +549,14 @@ def _timeline(run: dict, state: str, working: bool) -> tuple[list, list]:
                 dated.add(stages[-1]["id"])
         elif kind == "ready":
             work_stage()
-            # Сдача объединяет итог и проверки. Сам итог уже был отдельным событием.
+            # В новом отчёте уже есть итог и проверки текущей сдачи.
+            if dispatch.is_report(event["text"]):
+                events = [item for item in events if not (
+                    item["stage"] == stages[-1]["id"] and
+                    (item["kind"], item["text"]) in {("result", result), ("checked", checks)}
+                )]
+                result = checks = None
+            # В старой сдаче итог уже был отдельным событием.
             if result and event["text"].startswith(result + "\n\n"):
                 event = dict(event, text=event["text"][len(result) + 2:])
             if checks and (event["text"] == checks or event["text"].startswith(checks + "\n")):
