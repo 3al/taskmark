@@ -1,3 +1,5 @@
+import { dispatchAttention, stopLabels } from '../dispatchAttention'
+import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { Fragment, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react'
 import BrainstormActivity from './BrainstormActivity'
@@ -195,8 +197,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   const executor = chatOpening(run.harness, run.session_id, run.executor_open)
   const hasLead = run.source_session_id && run.source_session_id !== run.session_id
   const reply = REPLY_DELIVERY[run.reply_delivery]
-  const failedReply = run.reply_delivery === 'failed'
-  const hasQuestion = Boolean(run.question && !reply)
+  const { failedReply, question: hasQuestion, human: attention, stop } = dispatchAttention(run)
   const canAnswer = hasQuestion && run.state === 'waiting' && canResume
   const recovery = run.recovery
   const canReply = run.can_reply
@@ -212,10 +213,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
-  const stopped = !recovery && !run.waits && !run.integration && !run.next_probe &&
-    (run.state === 'failed' || (run.state === 'idle' && Boolean(run.detail)))
   const heading = run.reply_interrupted ? 'Ход прервался'
-    : stopped && !failedReply && !hasQuestion ? (run.state === 'failed' ? 'Запуск остановлен' : 'Ход остановился')
+    : stop ? stopLabels[stop]
     : reply && (!recovery || failedReply) ? reply.label
     : hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
     : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
@@ -224,8 +223,6 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     : recovery ? label
     : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
     : dispatchLabel(run.state, agent) || label
-  const attention = !!(stopped || failedReply || run.reply_interrupted || hasQuestion || run.state === 'input'
-    || (!run.waits && recovery?.owner === 'human' && !reply))
   const colors = failedReply || run.reply_interrupted ? 'border-rose-400/50 bg-rose-500/10 text-rose-200'
     : attention ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
       : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
@@ -252,7 +249,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
       {run.activity && <TurnActivity activity={run.activity} />}
       {run.integration && <p className="text-zinc-200">{integrationText(run.integration)}</p>}
       {/* Причину, уже названную заголовком, не повторяем */}
-      {reason && reason.replace(/\.$/, '') !== heading && (
+      {stop === 'obstacle' ? <Obstacle run={run} /> : reason && reason.replace(/\.$/, '') !== heading && (
         <p className="whitespace-pre-wrap break-words text-zinc-400">{reason}</p>
       )}
       {failedReply ? <p className="text-zinc-200">{REPLY_FAILED_NEXT}</p>

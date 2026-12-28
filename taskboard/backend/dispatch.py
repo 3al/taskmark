@@ -17,6 +17,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, time
 from uuid import uuid4
 
+from backend import dispatch_display
 from backend import config, dispatch_activity, dispatch_choice, dispatch_git, dispatch_limits, dispatch_network
 from backend import notices, registry
 from backend.agents import (HARNESS_NAMES, Busy, Checking, Choice, ChoiceRefused, LaunchFailed, NotSent, Rejected,
@@ -575,11 +576,19 @@ class Store:
                 return None
             run = dict(row)
             if with_events:
+                # Начало следующего хода снимает препятствие, даже если само событие
+                # видно только в панели. В историю карточки эти строки не добавляем.
                 events = db.execute(f"""
-                    SELECT id, run_id, kind, text, question_id, request_id, occurred_at FROM dispatch_events
-                    WHERE run_id = ? AND kind NOT IN {PANEL_EVENTS} ORDER BY id
+                    SELECT id, run_id, kind, text, question_id, request_id, occurred_at, origin FROM dispatch_events
+                    WHERE run_id = ? AND (kind NOT IN {PANEL_EVENTS} OR kind IN {dispatch_display.TURN_BOUNDARIES})
+                    ORDER BY id
                 """, (run["id"],))
-                run["events"] = [dict(event, tasks_dir=run["tasks_dir"], task_id=task_id) for event in events]
+                run["events"] = []
+                for event in events:
+                    if event["kind"] in PANEL_EVENTS:
+                        run["turn_boundary"] = event["id"]
+                    else:
+                        run["events"].append(dict(event, tasks_dir=run["tasks_dir"], task_id=task_id))
                 # Время и место ответа в диалоге. В events ответы ведущего и Telegram не входят.
                 run["reply_events"] = [dict(event) for event in db.execute(f"""
                     SELECT id, kind, request_id, occurred_at FROM dispatch_events
@@ -3186,7 +3195,7 @@ def status(tasks_dir: Path, task_id: str) -> dict:
     work = workspace_status(tasks_dir, task_id)
     if run is None:
         return {"dispatch": None, "workspace": work}
-    events = [{key: value for key, value in event.items() if key != "request_id"}
+    events = [{key: value for key, value in event.items() if key not in {"request_id", "origin"}}
               for event in run["events"] if event["kind"] not in DIALOGUE_EVENTS]
     return {"workspace": work, "dispatch": {**snapshot(run), **{key: run[key] for key in (
         "request", "context", "constraints", "replies", "lead_action", "recovery", "next_executor",
@@ -3664,6 +3673,7 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                                    "next_step": "Откройте поручение в диспетчере."}
         run.update(controls)
         run.update(reply_delivery_view(record))
+        dispatch_display.show_failure(run, record)
         if run.get("reply_delivery") == "delivered":
             run["reply_interrupted"] = turn_interrupted(record, (record["recovery"] or {}).get("reason"))
         if active or run["state"] == "ready" or record["messages"]:

@@ -567,7 +567,7 @@ test.each([
   ['idle', { state: 'waiting', position: 2, holder: 'TASK-041' }, 'Ждёт интеграции',
     'Место в очереди на интеграцию: 2. Сейчас идёт интеграция TASK-041.'],
   ['running', { state: 'active', position: 0, holder: 'TASK-042', branch: 'release/next' }, 'Codex выполняет поручение',
-    'Идёт интеграция: объединяет правки с release/next и проверяет.'],
+    'Исполнитель объединяет правки с release/next и проверяет их.'],
 ])('карточка показывает место в очереди на интеграцию (%s)', async (state, integration, heading, text) => {
   const dispatch = { state, integration, harness: 'codex', session_id: 'session-local' }
   fetch.mockImplementation(async (url) => ({
@@ -1156,6 +1156,7 @@ test('открытая карточка следует за вопросом и 
 test.each([
   ['Запуск остановлен', { state: 'failed', detail: 'Codex не принял выбор' }, true],
   ['Ход остановился', { detail: 'Нет доступа к npm' }, true],
+  ['Есть препятствие', { obstacle: 'Нет доступа к файлу', detail: 'Нет доступа к файлу' }, true],
   ['Ход Codex завершён', { detail: null }, false],
   ['Разбор остановки', { recovery: { owner: 'lead' } }, false],
   ['Ждёт сети', { waits: { kind: 'network' } }, false],

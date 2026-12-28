@@ -593,6 +593,27 @@ class DispatchTest(unittest.TestCase):
             dispatch.Store._event(db, run, "returned", "Исправить")
         self.assertEqual(stages(), ["Запуск", "Работа", "Проверка", "Доработка", "Повторная проверка", "Принято"])
 
+    def test_obstacle_in_card_and_overview_until_resume(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        self.request_run("blocked", "Отказ: <html><style>body{color:red}</style><body>403 Forbidden</body></html>",
+                         session, request_id="obstacle")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        def current():
+            return api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertEqual(current()["obstacle"], "Отказ: 403 Forbidden")
+        self.assertEqual(dispatch.visible_state(self.tasks, "TASK-042")["obstacle"], current()["obstacle"])
+        self.assertEqual(current()["events"][-1]["text"], "Отказ: 403 Forbidden")
+        self.request_run("resume", request_id="resume-479")
+        self.worker.tick()
+        self.assertFalse(current().get("obstacle"))
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.assertEqual(current()["state"], "idle")
+        self.assertFalse(current().get("obstacle"))
+        self.assertFalse(dispatch.visible_state(self.tasks, "TASK-042").get("obstacle"))
+
     def test_progress_after_observing_resumed_turn(self):
         session = self.launch()
         self.task("TASK-042", "development")
@@ -610,6 +631,13 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual([e["kind"] for e in events], [
             "launch", "work_started", "failed", "resumed", "executor_note", "lead_note", "script_note"])
         self.assertEqual([e["source"] for e in events[-3:]], ["Исполнитель", "Ведущий", "Скрипт"])
+        person = api.api_dispatch_overview()["projects"][0]["runs"][0]["participants"][1]
+        self.assertEqual(person["detail"], "Сборка снова работает")
+        self.assertEqual(person["detail_at"], events[-3]["occurred_at"])
+        # У нового хода уже есть время запуска, но ещё нет своей заметки.
+        with patch.object(dispatch.dispatch_activity, "view", return_value={"started": 4102444800}):
+            new_turn = api.api_dispatch_overview()["projects"][0]["runs"][0]
+        self.assertIsNone(new_turn["participants"][1]["detail"])
         self.assertEqual(events[-3]["text"], "Сборка снова работает")
         self.assertTrue(all(e["occurred_at"] and e["stage"] == "work" for e in events[-4:]))
 
@@ -658,7 +686,7 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(assignment["participants"][0]["reasoning_effort"], "high")
         self.assertIsNone(assignment["participants"][1]["reasoning_effort"])
         self.assertEqual(assignment["participants"][0]["chat_name"], "План работ")
-        self.assertEqual(assignment["participants"][1]["detail"], "Начал работу по поручению")
+        self.assertIsNone(assignment["participants"][1]["detail"])
 
         self.codex.threads[lead]["model"] = "Другая модель"
         del self.codex.threads[lead]["reasoningEffort"]

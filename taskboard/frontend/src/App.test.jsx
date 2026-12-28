@@ -238,8 +238,8 @@ test.each([
   const { dashboard } = mockDispatcher()
   Object.assign(dashboard.projects[0].runs[0], { display_state: state, detail, question: null })
   const panel = await openDispatcher()
-  expect(panel.getByText(detail)).toBeTruthy()
-  expect(panel.queryByText(/Следующая проверка/)).toBeNull()
+  expect(panel.getByText(state === 'limit' ? 'Срок восстановления неизвестен.' : detail)).toBeTruthy()
+  expect(panel.queryByText(/Проверка и продолжение/)).toBeNull()
   expect(panel.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
 })
 
@@ -253,9 +253,9 @@ test('лимит после ответа показывает только ак�
       role: 'service', source: 'Диспетчер', text: 'Лимит исчерпан. Восстановление — 03:00.',
       details: 'Usage limit reached.' }] })
   const panel = await openDispatcher()
-  expect(panel.getByText(/Лимит ещё не восстановлен/)).toBeTruthy()
+  expect(panel.getByText(/Лимит ещё не восстановился/)).toBeTruthy()
   expect(panel.queryByText(/Ждём восстановления лимита/)).toBeNull()
-  expect(panel.getByText(/Следующая проверка/).textContent).toContain(new Date(2000000000000).toLocaleString('ru-RU'))
+  expect(panel.getByText(/Проверка и продолжение/).textContent).toContain(new Date(2000000000000).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }))
   expect(panel.getByRole('button', { name: 'Отменить автопродолжение' })).toBeTruthy()
   const details = panel.getByText('Usage limit reached.').closest('details')
   expect(details.open).toBe(false)
@@ -280,7 +280,7 @@ test('ожидание лимита можно отменить в поруче�
   })
   const panel = await openDispatcher()
   expect(panel.getByText(/Недельный лимит/)).toBeTruthy()
-  expect(panel.getByText(/Следующая проверка/)).toBeTruthy()
+  expect(panel.getByText(/Проверка и продолжение/)).toBeTruthy()
   fireEvent.click(panel.getByRole('button', { name: 'Отменить автопродолжение' }))
   await panel.findByText(/Автопродолжение отменено/)
   expect(sent).toEqual({ run_id: 7, event_id: 33 })
@@ -484,8 +484,8 @@ test('проход без поручений доступен в обычной 
   fireEvent.click(panel.getByText('По ведущим'))
   expect(panel.queryByText('Другие передачи')).toBeNull()
   expect(within(panel.getByRole('region', { name: 'Проход №13' })).getByText(/Следующая TASK-383/)).toBeTruthy()
-  fireEvent.click(panel.getByText('0 исполнителей'))
-  expect(await panel.findByText('Проход №13 · 0 из 1 принято · Ожидает подтверждения TASK-383')).toBeTruthy()
+  fireEvent.click(panel.getByText('Нет поручений'))
+  expect(await panel.findByText('Проход №13 · принято 0 из 1 · Ожидает подтверждения TASK-383')).toBeTruthy()
   fireEvent.click(panel.getByRole('button', { name: /Сменить ведущего/ }))
   expect(screen.getByRole('dialog', { name: 'Сменить ведущего' })).toBeTruthy()
 })
@@ -567,8 +567,8 @@ test('диспетчер обновляет живую очередь и объ�
   expect(dialog.getByText('Режим: автоматическая очередь')).toBeTruthy()
   fireEvent.click(dialog.getByRole('button', { name: 'По ведущим' }))
   expect(dialog.getByText('План работ')).toBeTruthy()
-  expect(dialog.getByText(/2 исполнителя/)).toBeTruthy()
-  expect(dialog.getByText('1 задача на проверке')).toBeTruthy()
+  expect(dialog.queryByText(/2 исполнителя/)).toBeNull()
+  expect(dialog.getByText('1 на проверке')).toBeTruthy()
   expect(dialog.queryByText(/Неизвестно 1/)).toBeNull()
   expect(dialog.getByRole('button', { name: /Другой этап работы/ })).toBeTruthy()
   expect(dialog.getByText('1 агент работает')).toBeTruthy()
@@ -739,7 +739,7 @@ test('проход и диспетчер показывают состояние
   expect(panel.queryByText('сверяем доставку')).toBeNull()
   expect(panel.queryByRole('img', { name: 'Доставлено' })).toBeNull()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ ожидает доставки' })).toBeTruthy()
-  expect(panel.queryByText(/1 ждёт ответа/)).toBeNull()
+  expect(panel.queryByText(/1 вопрос/)).toBeNull()
   expect(asks()).toBeNull()
 
   Object.assign(run, { display_state: 'running', reply_delivery: 'delivered' })
@@ -751,7 +751,7 @@ test('проход и диспетчер показывают состояние
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ передан' })).toBeTruthy()
   expect(asks()).toBeNull()
 
-  Object.assign(run, { display_state: 'interrupted', reply_delivery: 'delivered', detail: 'Связь прервалась.' })
+  Object.assign(run, { display_state: 'interrupted', reply_delivery: 'delivered', reply_interrupted: true, detail: 'Связь прервалась.' })
   await act(async () => changed())
   expect(await bar.findByRole('button', { name: 'TASK-007: Ход прервался · Ответ передан' })).toBeTruthy()
   expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
@@ -760,10 +760,12 @@ test('проход и диспетчер показывают состояние
   expect(panel.getByText('Ход прервался · Ответ передан')).toBeTruthy()
   fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
 
-  Object.assign(run, { display_state: 'reply_failed', reply_delivery: 'failed', detail: 'Исполнитель не открыл чат.' })
+  Object.assign(run, { display_state: 'reply_failed', reply_delivery: 'failed', reply_interrupted: false, detail: 'Исполнитель не открыл чат.' })
   reply.state = 'failed'
   await act(async () => changed())
   expect(await panel.findByText('Откройте чат исполнителя и отправьте ответ там.')).toBeTruthy()
+  const pending = within(panel.getByRole('region', { name: 'Ждут вас' }))
+  expect(pending.getByRole('button', { name: /TASK-007.*Остановка/ })).toBeTruthy()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ не доставлен' })).toBeTruthy()
   expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
   expect(asks()).toBeNull()
@@ -775,7 +777,7 @@ test('проход и диспетчер показывают состояние
   fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
   expect(panel.getByText('Codex отклонил ответ')).toBeTruthy()
   expect(panel.getAllByRole('button', { name: 'Нужен ваш ответ' }).length).toBeGreaterThan(0)
-  expect(panel.getByText(/1 ждёт ответа/)).toBeTruthy()
+  expect(panel.getByText(/1 вопрос/)).toBeTruthy()
 })
 
 test.each(['По задачам', 'По ведущим'])('%s: в проходе сверху работа, затем ожидание и сданные, выбор сохраняется', async (grouping) => {
@@ -873,9 +875,9 @@ test('по ведущим: проект, его ведущие с проходо
 
   // Строка прохода под именем нужна, только когда блока не видно
   expect(group.open).toBe(true)
-  expect(first.queryByText(/Проход №20 · 1 из 5 принято/)).toBeNull()
+  expect(first.queryByText(/Проход №20 · принято 1 из 5/)).toBeNull()
   fireEvent.click(first.getByText('План работ'))
-  expect(await first.findByText('Проход №20 · 1 из 5 принято')).toBeTruthy()
+  expect(await first.findByText('Проход №20 · принято 1 из 5')).toBeTruthy()
 
   fireEvent.click(within(section('Второй')).getByRole('button', { name: 'Сменить ведущего · План работ' }))
   const dialog = within(screen.getByRole('dialog', { name: 'Сменить ведущего' }))
@@ -1834,7 +1836,7 @@ test('панель диспетчера называет место в очер�
   expect(panel.getAllByText('Идёт интеграция').length).toBeGreaterThan(0)
   expect(panel.getByText('Место в очереди на интеграцию: 1. Сейчас идёт интеграция TASK-009.')).toBeTruthy()
   fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
-  expect(panel.getByText('Идёт интеграция: объединяет правки с release/next и проверяет.')).toBeTruthy()
+  expect(panel.getByText('Исполнитель объединяет правки с release/next и проверяет их.')).toBeTruthy()
 })
 
 test('метка остановки поручения исчезает независимо от меток задачи', async () => {
@@ -2058,3 +2060,62 @@ test('ждущее обновление окружения видно под н�
   dashboard.projects[0].update_waiting = null
   await waitFor(() => expect(panel.queryByText('Обновление окружения ждёт')).toBeNull(), { timeout: 6000 })
 }, 10000)
+
+test('Ждут вас — вопрос, препятствие и сдачи по времени, без автоматического ожидания', async () => {
+  const { dashboard } = mockDispatcher()
+  const p = dashboard.projects[0]
+  const [question, ready] = p.runs
+  question.display_state = 'question'
+  p.autonomy = false
+  Object.assign(ready, { waiting_since: '2026-01-02T03:04:00Z' })
+  p.runs.unshift({ ...ready, task_id: 'TASK-010', run_id: 10, waiting_since: '2026-01-03T03:04:00Z' },
+    { ...ready, task_id: 'TASK-011', run_id: 11, state: 'idle', display_state: 'idle', obstacle: 'Нет доступа' },
+    { ...ready, task_id: 'TASK-012', run_id: 12, state: 'idle', display_state: 'limit', recovery: { reason: 'limit' } })
+  const panel = await openDispatcher()
+  const list = within(panel.getByRole('region', { name: 'Ждут вас' }))
+  expect(list.getByText('Ждут вас: 4')).toBeTruthy()
+  expect(list.getAllByRole('button').map(el => el.textContent.slice(0, 8))).toEqual(['TASK-007', 'TASK-011', 'TASK-009', 'TASK-010'])
+  expect(panel.getByText(/Автономный режим выключен/)).toBeTruthy()
+  fireEvent.click(list.getByRole('button', { name: /TASK-011/ }))
+  expect(panel.getByText('Нет доступа')).toBeTruthy()
+  expect(panel.getByText('Нужно ваше решение')).toBeTruthy()
+  const first = list.getByRole('button', { name: /TASK-007/, description: 'Проверить руководство' })
+  expect(first.title).toBe('Проверить руководство')
+  fireEvent.click(first)
+  await waitFor(() => expect(document.activeElement.tagName).toBe('TEXTAREA'))
+})
+
+test.each(['По задачам', 'По ведущим'])('%s: отдельные поручения меняют порядок без потери выбора', async grouping => {
+  const { dashboard, changed } = mockDispatcher()
+  const p = dashboard.projects[0]
+  const [work, ready] = p.runs
+  Object.assign(work, { question: null, display_state: 'running' })
+  const waiting = { ...work, run_id: 14, task_id: 'TASK-014', title: 'Ждущая задача', display_state: 'returning' }
+  p.runs = [ready, waiting, work]
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText(grouping))
+  const rows = () => panel.getAllByRole('button', { name: /Ждущая задача|Проверить руководство|Другой этап работы/ })
+  expect(rows()[0].getAttribute('aria-pressed')).toBe('false')
+  fireEvent.click(rows()[0])
+  waiting.display_state = 'running'
+  work.display_state = 'returning'
+  await act(async () => changed())
+  await waitFor(() => expect(rows()[1].getAttribute('aria-pressed')).toBe('true'))
+  expect(panel.getByRole('heading', { name: 'Проверить руководство' })).toBeTruthy()
+})
+
+test('Остановку разбирает ведущий, затем ожидание проверки заканчивается', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const p = dashboard.projects[0]
+  const run = p.runs[0]
+  Object.assign(run, { question: null, state: 'idle', obstacle: 'Нет доступа\nОшибка 403', recovery: { owner: 'lead' } })
+  const panel = await openDispatcher()
+  expect(panel.getByText('Разбирается ведущий')).toBeTruthy()
+  expect(panel.getByText('Ошибка 403').closest('details').open).toBe(false)
+  expect(panel.getByText('Ждут вас: 1')).toBeTruthy()
+  p.runs.pop()
+  Object.assign(run, { state: 'running', recovery: null, obstacle: null })
+  await act(async () => changed())
+  await waitFor(() => expect(panel.queryByRole('region', { name: 'Ждут вас' })).toBeNull())
+  expect(panel.queryByText('Нет доступа')).toBeNull()
+})
