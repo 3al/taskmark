@@ -1155,6 +1155,8 @@ test('открытая карточка следует за вопросом и 
 
 test.each([
   ['Запуск остановлен', { state: 'failed', detail: 'Codex не принял выбор' }, true],
+  ['Запуск остановлен', { state: 'failed', detail: '403 Forbidden: Access denied',
+    last_probe: 1000, next_probe: null }, true],
   ['Ход остановился', { detail: 'Нет доступа к npm' }, true],
   ['Есть препятствие', { obstacle: 'Нет доступа к файлу', detail: 'Нет доступа к файлу' }, true],
   ['Ход Codex завершён', { detail: null }, false],

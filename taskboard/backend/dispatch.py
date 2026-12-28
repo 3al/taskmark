@@ -37,7 +37,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 24
+SCHEMA = 25
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -529,6 +529,20 @@ class Store:
             # Пустой выбор следует за ведущим, в том числе при передаче прохода.
             if "executor_harness" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_queues)")}:
                 db.execute("ALTER TABLE dispatch_queues ADD COLUMN executor_harness TEXT NOT NULL DEFAULT ''")
+        if version < 25:
+            # Запуск может завершить сверка, замена исполнителя или смена этапа карточки.
+            db.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS dispatch_clear_finished_probe
+                AFTER UPDATE OF state, next_probe ON dispatch_runs
+                WHEN NEW.{FINISHED} AND (NEW.next_probe IS NOT NULL OR NEW.probe_step <> 0 OR NEW.limit_scope IS NOT NULL)
+                BEGIN
+                    UPDATE dispatch_runs SET next_probe = NULL, probe_step = 0, limit_scope = NULL WHERE id = NEW.id;
+                END
+            """)
+            db.execute(f"""
+                UPDATE dispatch_runs SET next_probe = NULL, probe_step = 0, limit_scope = NULL
+                WHERE {FINISHED} AND (next_probe IS NOT NULL OR probe_step <> 0 OR limit_scope IS NOT NULL)
+            """)
         # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
         db.execute(f"""
             CREATE TRIGGER dispatch_expire_messages
@@ -3216,6 +3230,8 @@ def lead_payload(event: dict) -> dict:
             if TASK_ID.fullmatch(event["task_id"]) else None)
     payload = {key: event[key] for key in
                ("id", "run_id", "kind", "text", "tasks_dir", "task_id", "cwd", "session_id")}
+    if event["kind"] in {"failed", "blocked", "recovery_limit", *STOPPED_EVENTS}:
+        payload["text"] = dispatch_display.error_text(payload["text"])
     payload["card"] = str(card) if card else None
     if event["queue_id"] is not None:
         payload["queue_id"] = event["queue_id"]
