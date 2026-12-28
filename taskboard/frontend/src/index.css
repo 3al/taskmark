@@ -142,6 +142,58 @@ select option {
 .dispatch-entry-text > :first-child { margin-top: 0; }
 .dispatch-entry-text > :last-child { margin-bottom: 0; }
 
+.dispatch-dialogue-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #3f3f46;
+  background: #141417;
+}
+.dispatch-dialogue-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  padding: 4px 8px;
+  border: 1px solid #3f3f46;
+  border-radius: 6px;
+  color: #e4e4e7;
+  white-space: nowrap;
+}
+.dispatch-dialogue-toggle:is(:focus-visible, :hover) { background: #27272a; }
+.dispatch-section-action { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.dispatch-section-action-slot:not(:empty) { padding: 5px 8px 5px 0; }
+
+.task-dialogue-host:has(.dispatch-dialogue-expanded) { height: 85dvh; max-height: 85dvh; }
+.dispatch-dialogue-host .dispatcher-thread.dispatch-dialogue-expanded {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+}
+/* Соседние ветви закрыты диалогом. Их размеры сохраняются для возврата. */
+:is(.dispatch-dialogue-host, .dispatch-dialogue-host *):has(.dispatch-dialogue-expanded)
+  > :not(.dispatch-dialogue-expanded, :has(.dispatch-dialogue-expanded)) { visibility: hidden; }
+.dispatch-dialogue-expanded > :not(.dispatch-dialogue-conversation) { flex: none; }
+.dispatch-dialogue-expanded .dispatch-dialogue-conversation {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.dispatch-dialogue-expanded .dispatch-dialogue-entries { max-height: none; overflow: visible; }
+.dispatch-dialogue-expanded form { max-height: 55%; overflow-y: auto; }
+
+@media (max-width: 650px) {
+  .dispatch-dialogue-toggle[aria-expanded='false'] > span { display: none; }
+}
+
 /* Комментарии: цветом выделена только подпись роли, текст у всех одинаковый и приглушён */
 .md-body ul.notes { @apply list-none pl-0; }
 .md-body ul.notes > li:not([class]) { @apply list-disc ml-5; }

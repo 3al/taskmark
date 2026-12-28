@@ -733,7 +733,22 @@
   background: #08080a;
   font: 13px/1.5 Consolas, monospace;
 }
-.dispatcher-dialogue-header { padding: 7px 12px; border-bottom: 1px solid #303036; background: #141417; }
+.dispatcher-dialogue-header {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  padding: 7px 12px;
+  border-bottom: 1px solid #303036;
+  background: #141417;
+}
+.dispatcher-dialogue-chats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-family: system-ui, sans-serif;
+}
+.dispatcher-dialogue-action { flex: none; }
 .dispatcher-dialogue-header label { display: flex; align-items: center; gap: 5px; }
 .dispatcher-dialogue select { padding: 3px 5px; }
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
@@ -743,12 +758,17 @@
    прокручивается к полю, и закреплённая дата уходит вместе с верхом списка */
 .dispatcher-dialogue:has(.dispatcher-thread) { display: flex; flex-direction: column; }
 .dispatcher-dialogue-header { flex: none; }
-.dispatcher-dialogue .dispatcher-thread:not(:has(> details)) { display: flex; flex-direction: column; min-height: 0; overflow: visible; }
-.dispatcher-dialogue .dispatcher-thread:has(> details) { flex: none; }
-.dispatcher-dialogue .dispatcher-thread > ol { flex: 0 1 auto; min-height: 5.5rem; }
-.dispatcher-dialogue .dispatcher-thread > form { flex: none; }
+.dispatcher-dialogue .dispatch-dialogue-slot:not(:has(details)),
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded, :has(details)),
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded, :has(details)) .dispatch-dialogue-conversation {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded) .dispatch-dialogue-entries { min-height: 5.5rem; }
+.dispatcher-dialogue .dispatcher-thread > :is(form, [role='status']) { flex: none; }
 /* В невысоком окне прокручивается страница поручения, а дата, реплика и поле остаются вместе */
-.dispatcher-inspector:has(.dispatcher-thread > ol) { min-height: 24rem; }
+.dispatcher-inspector:has(.dispatch-dialogue-entries) { min-height: 24rem; }
 .dispatcher-dialogue p[role="alert"] { color: var(--red); }
 
 .dispatcher-hint-button {

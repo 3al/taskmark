@@ -300,6 +300,69 @@ test('при выключенной автономности на вопрос �
   expect(screen.getByRole('button', { name: 'Ответить на вопрос' })).toBeTruthy()
 })
 
+test('диалог карточки сворачивается по Esc с сохранением черновика', async () => {
+  const dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'exec',
+    can_reply: true, can_message: true, question: 'Подходит синий?', question_version: 11,
+    dialogue: [{ kind: 'question', id: 11, text: 'Подходит синий?' }] }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  const close = vi.fn()
+  render(<TaskModal taskId="TASK-001" project="p" onClose={close} />)
+  const expand = await screen.findByRole('button', { name: 'Развернуть диалог' })
+  fireEvent.click(expand)
+  const dialog = within(screen.getByRole('dialog', { name: 'Развёрнутый диалог' }))
+  const collapse = dialog.getByRole('button', { name: 'Свернуть' })
+  expect(document.activeElement).toBe(collapse)
+  expect(dialog.getByText('TASK-001')).toBeTruthy()
+  expect(dialog.getByText('Задача')).toBeTruthy()
+  const input = dialog.getByRole('textbox')
+  input.focus()
+  fireEvent.change(input, { target: { value: 'Синий подходит' } })
+  const menu = dialog.getByRole('button', { name: 'Действия с сообщением' })
+  fireEvent.click(menu)
+  fireEvent.keyDown(menu, { key: 'Escape' })
+  expect(dialog.queryByRole('button', { name: 'Отправить без закрытия вопроса' })).toBeNull()
+  expect(document.activeElement).toBe(menu)
+  input.focus()
+  fireEvent.keyDown(input, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: 'Развёрнутый диалог' })).toBeNull()
+  expect(screen.getByRole('textbox', { name: 'Сообщение исполнителю' }).value).toBe('Синий подходит')
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Развернуть диалог' }))
+  expect(close).not.toHaveBeenCalled()
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(close).toHaveBeenCalledOnce()
+})
+
+test('раскрытая переписка карточки остаётся открытой после закрытия вопроса и при консультации', async () => {
+  let dispatch = { state: 'waiting', harness: 'codex', run_id: 7, session_id: 'exec',
+    can_reply: true, can_message: true, question: 'Подходит синий?', question_version: 11,
+    dialogue: [{ kind: 'question', id: 11, text: 'Подходит синий?' }] }
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    open()
+    await act(async () => {})
+    fireEvent.click(screen.getByRole('button', { name: 'Развернуть диалог' }))
+    const dialog = within(screen.getByRole('dialog', { name: 'Развёрнутый диалог' }))
+    fireEvent.change(dialog.getByRole('textbox'), { target: { value: 'Черновик' } })
+    dispatch = { ...dispatch, state: 'running', can_reply: false, question: null }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(dialog.getByRole('button', { name: 'Отправить сообщение' })).toBeTruthy()
+    expect(dialog.getByRole('textbox').value).toBe('Черновик')
+    dispatch = { ...dispatch, state: 'ready', consultation: true }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(dialog.getByText('Консультация · Только чтение')).toBeTruthy()
+    expect(dialog.getByRole('textbox').value).toBe('Черновик')
+    fireEvent.change(dialog.getByRole('textbox'), { target: { value: '' } })
+    dispatch = { ...dispatch, can_message: false, consultation: false, consultation_notice: 'Консультация недоступна' }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(dialog.getByText('Консультация недоступна')).toBeTruthy()
+    expect(dialog.queryByRole('textbox')).toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Развёрнутый диалог' })).toBeTruthy()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 test.each([
   ['pending', false, 'Ответ ожидает доставки'],
   ['delivered', false, 'Ответ передан'],
