@@ -1,3 +1,4 @@
+import ReadyReport from './ReadyReport'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import ProbeTimes from './ProbeTimes'
@@ -818,7 +819,7 @@ function History({ run, stage, onShowAll }) {
                   {event.run_id && event.run_id !== run.run_id && <> · <RunNumber id={event.run_id} /></>}
                 </small>
                 {event.important && <strong>Препятствие</strong>}
-                <span>{event.text}</span>
+                {event.report ? <ReadyReport text={event.text} /> : <span>{event.text}</span>}
                 {event.decision && <p className="dispatcher-decision">Решение: {event.decision}</p>}
                 {event.action && <p>{event.action}</p>}
                 {event.details && <details><summary>Подробности</summary>{event.details}</details>}

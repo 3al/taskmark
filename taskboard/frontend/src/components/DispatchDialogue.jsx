@@ -23,7 +23,7 @@ const MESSAGE_LABELS = {
 
 const UNDELIVERED = ['failed', 'superseded']
 
-const dialogueMarkdown = {
+export const dialogueMarkdown = {
   ...mdComponents,
   a: ({ href, children }) => (
     /^https?:\/\//i.test(href || '')
@@ -215,7 +215,7 @@ function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend
   )
 }
 
-export default function DispatchDialogue({ taskId, project, run, showHeader = true }) {
+export default function DispatchDialogue({ taskId, project, run, showHeader = true, collapsePrevious = false }) {
   const [accepted, setAccepted] = useState([])
   const agent = harnessName(run.harness)
   const history = run.dialogue || []
@@ -234,7 +234,7 @@ export default function DispatchDialogue({ taskId, project, run, showHeader = tr
         <span className="break-all text-zinc-400">{run.session_id}</span>
       </div>}
       {previous.length > 0 && (
-        <details className="border-b border-zinc-700" open>
+        <details className="border-b border-zinc-700" open={!collapsePrevious}>
           <summary className="cursor-pointer px-3 py-2 text-zinc-400">Сообщения предыдущих поручений</summary>
           <DialogueEntries entries={previous} agent={agent} label="Диалог предыдущих поручений" />
         </details>

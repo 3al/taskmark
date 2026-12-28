@@ -205,6 +205,14 @@ def _queue_access(tasks_dir: Path, executor: str) -> str:
     return ""
 
 
+REPORT_START = "## Что изменилось\n"
+REPORT_DETAILS = "\n\n## Технические подробности\n"
+
+
+def is_report(text: str) -> bool:
+    return text.startswith(REPORT_START) and REPORT_DETAILS in text
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = path
@@ -3035,7 +3043,25 @@ class Store:
             AND id > COALESCE((SELECT MAX(id) FROM dispatch_events WHERE run_id = ? AND kind = 'ready'), 0)
             ORDER BY id DESC LIMIT 1
         """, (run_id, run_id)).fetchone()
-        return Store._event(db, run_id, "ready", f"{summary['text']}\n\n{checks}" if summary else checks)
+        result = summary["text"] if summary else ""
+        if result.startswith(REPORT_START):
+            # delivered уже добавил инструкцию в checks ради старых клиентов.
+            work = db.execute("""
+                SELECT w.detail, w.integration_commit FROM dispatch_workspaces w
+                JOIN dispatch_runs r ON r.tasks_dir = w.tasks_dir AND r.task_id = w.task_id
+                WHERE r.id = ? AND w.phase IN ('delivered', 'confirmed')
+            """, (run_id,)).fetchone()
+            if work and work["detail"]:
+                steps = work["detail"]
+                checks = checks.removesuffix("\n" + steps)
+                if steps not in result.partition("\n## Как проверить\n")[2]:
+                    result += "\n\n## Как проверить\n" + steps
+                if work["integration_commit"]:
+                    checks += "\nКоммит: " + work["integration_commit"]
+            text = result + REPORT_DETAILS + checks
+        else:
+            text = f"{result}\n\n{checks}" if result else checks
+        return Store._event(db, run_id, "ready", text)
 
     @staticmethod
     def _transfer_own_work(db, run_id: int) -> None:
@@ -3619,7 +3645,10 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                 # отчёт может содержать только проверки без отдельного итога.
                 deliveries = [event for event in record["events"] if event["kind"] in {"result", "ready"}]
                 if len(deliveries) >= 2 and deliveries[-1]["kind"] == "ready" and deliveries[-2]["kind"] == "result":
-                    run["result"] = deliveries[-2]["text"]
+                    if is_report(deliveries[-1]["text"]):
+                        run["report"] = deliveries[-1]["text"]
+                    else:
+                        run["result"] = deliveries[-2]["text"]
         active = run["state"] not in FINISHED_STATES
         run["integration"] = store.integrations(tasks_dir.resolve()).get(task_id)
         if record["kind"] != "local":
@@ -4341,6 +4370,12 @@ def _prompt(run: dict) -> str:
         f"После успешных проверок перед сдачей запиши их результат через `py {command} checked {task_id} \"проверки\"`. "
         f"Перед сменой статуса на Testing запиши короткий итог для ведущего через "
         f"`py {command} result {task_id} \"что сделано и что осталось проверить\"`. "
+        "В result используй --text-file с Markdown. Начни с отдельной строки «## Что изменилось», "
+        "далее при наличии «## Ограничения», «## Не проверено», обязательно «## Автопроверки» "
+        "(следующая строка начинается с «прошли», «упали», «не запускались» или «исход неизвестен»). "
+        "Шаги с ожидаемыми результатами и ссылками передай один раз в delivered, "
+        "без рабочей копии — в result под «## Как проверить». "
+        "Технические подробности оставь в checked. "
         "На macOS/Linux используй python3, на Windows при отсутствии py используй python. "
         "Приёмку выполняет человек. После сдачи остановись.\n\n"
         f"Поручение пользователя: {run['request']}"

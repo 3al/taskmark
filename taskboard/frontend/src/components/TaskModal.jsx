@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
+import ReadyReport from './ReadyReport'
+import { Fragment, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react'
 import BrainstormActivity from './BrainstormActivity'
 import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
@@ -144,8 +145,13 @@ const dispatchLabel = (state, agent) => ({
   failed: 'Запуск остановлен',
 }[state])
 
-function DispatchSection({ label, heading, status, colors, keepMounted = false, children }) {
-  const [expanded, setExpanded] = useState(true)
+function DispatchSection({ label, heading, status, colors, keepMounted = false, attention = false, stateKey = heading, children }) {
+  const content = useRef(null)
+  const [expanded, setExpanded] = useState(attention)
+  useLayoutEffect(() => {
+    if (attention) setExpanded(true)
+    else if (!content.current?.querySelector('textarea')?.value) setExpanded(false)
+  }, [stateKey, attention])
   const contentId = useId()
   return (
     <section aria-label={label} className={`min-w-0 rounded-lg border text-sm ${colors}`}>
@@ -165,7 +171,7 @@ function DispatchSection({ label, heading, status, colors, keepMounted = false, 
           {status && <span className="text-xs font-normal text-zinc-400">{status}</span>}
         </span>
       </button>
-      <div id={contentId} hidden={!expanded} className="space-y-1.5 px-3 pb-2.5">
+      <div ref={content} id={contentId} hidden={!expanded} className="space-y-1.5 px-3 pb-2.5">
         {(expanded || keepMounted) && children}
       </div>
     </section>
@@ -179,7 +185,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     return (
       <DispatchSection label="Сообщения исполнителю" heading="Сообщения исполнителю"
                        colors="border-zinc-700 bg-zinc-800/50 text-zinc-100">
-        <DispatchDialogue key={run.run_id} run={run} showHeader={false} />
+        <DispatchDialogue collapsePrevious key={run.run_id} run={run} showHeader={false} />
       </DispatchSection>
     )
   }
@@ -215,21 +221,24 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
     : recovery ? label
     : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
     : dispatchLabel(run.state, agent) || label
+  const attention = !!(failedReply || run.reply_interrupted || hasQuestion || run.state === 'input'
+    || (!run.waits && recovery?.owner === 'human' && !reply))
   const colors = failedReply || run.reply_interrupted ? 'border-rose-400/50 bg-rose-500/10 text-rose-200'
-    : hasQuestion || recovery ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
+    : attention ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
       : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
   const reason = run.reply_detail || run.detail || recovery?.text
   const dialogueLabel = 'Диалог с исполнителем'
+  const report = isReady && run.report
   const details = (
     <>
       {run.executor && <p className="break-words text-zinc-300">Исполнитель: {run.executor}</p>}
-      {isReady && run.result && (
+      {!report && isReady && run.result && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{run.result}</p>
       )}
-      {isReady && checks && (
+      {!report && isReady && checks && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{checks}</p>
       )}
-      {instructions && (
+      {!report && instructions && (
         <p className="whitespace-pre-wrap break-words text-zinc-200">{instructions}</p>
       )}
       {reviewWorkspace?.phase === 'confirmed' && (
@@ -267,18 +276,20 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
   return (
     <>
       {isReady && (
-        <DispatchSection key="review" label={dispatchLabel('ready')} heading={dispatchLabel('ready')}
+        <DispatchSection attention key="review" label={dispatchLabel('ready')} heading={dispatchLabel('ready')}
                          colors="border-emerald-400/50 bg-emerald-500/10 text-emerald-200">
-          {details}
+          {report ? <ReadyReport text={report}>{details}</ReadyReport> : details}
         </DispatchSection>
       )}
       {(!isReady || hasDialogue) && (
         <DispatchSection key="dialogue" label={isReady ? dialogueLabel : label}
-                         heading={isReady ? dialogueLabel : heading} colors={colors} keepMounted={hasDialogue}
+                         heading={isReady ? dialogueLabel : heading} colors={colors}
+                         attention={!isReady && attention}
+                         stateKey={JSON.stringify([run.run_id, run.state, heading, run.question_version, run.question, run.recovery?.id])} keepMounted={hasDialogue}
                          status={reply && heading !== reply.label ? reply.label
                            : hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
           {hasDialogue
-            ? <DispatchDialogue key={run.run_id} taskId={taskId} project={project} run={run} />
+            ? <DispatchDialogue collapsePrevious key={run.run_id} taskId={taskId} project={project} run={run} />
             : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
           {!isReady && details}
         </DispatchSection>
@@ -288,7 +299,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, project }) {
 }
 
 const WORKSPACE_LABELS = {
-  working: 'Рабочая папка задачи',
+  working: 'Рабочая копия задачи',
   ready: 'Правки на проверке',
   accepted: 'Правки приняты',
   applying: 'Правки вносятся в интеграционную ветку',

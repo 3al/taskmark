@@ -4779,6 +4779,17 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.task("TASK-042", "testing")
         return session
 
+    def test_ready_report_includes_delivery_once_and_saved_commit(self):
+        session = self.delivered_for_probe()
+        self.request_run("result", "## Что изменилось\nПоследняя доработка", session)
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        text = self.state()["report"]
+        self.assertIn("## Как проверить\nРабочая версия", text)
+        self.assertEqual(text.count("Рабочая версия"), 1)
+        self.assertIn("## Технические подробности\nПроверено", text)
+        self.assertIn(self.git("rev-parse", "dev"), text)
+
     def test_probe_rejects_stale_delivery_and_wrong_address(self):
         session = self.delivered_for_probe()
         self.codex.turn(session, "first", "completed")
@@ -4840,6 +4851,22 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(result["events"][0]["text"], result["checks"])
         dispatch.Worker(dispatch.Store(self.path), {"codex": CodexAgent(self.codex)}).tick()
         self.assertEqual(self.request_run("status")["dispatch"]["events"], result["events"])
+
+    def test_ready_report_is_shared_by_card_lead_and_events(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        report = "## Что изменилось\nПанель\n\n## Как проверить\n1. Откройте панель — видны проекты."
+        self.request_run("result", report, session)
+        self.request_run("checked", "Vitest 12", session)
+        self.task("TASK-042", "testing")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        text = self.request_run("status")["dispatch"]["result"]["text"]
+        self.assertEqual(text, report + "\n\n## Технические подробности\nVitest 12")
+        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["report"], text)
+        events = api.api_dispatch_overview()["projects"][0]["runs"][0]["events"]
+        self.assertEqual([e["text"] for e in events if "Откройте панель" in e["text"]], [text])
+        self.assertEqual(sum("Vitest 12" in e["text"] for e in events), 1)
 
     def test_ready_card_shows_saved_result_and_checks_separately(self):
         session = self.launch()
