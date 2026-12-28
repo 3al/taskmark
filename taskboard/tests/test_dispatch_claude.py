@@ -673,9 +673,10 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.task("TASK-042", "development")
         self.until(lambda run: self.attempts() == 2 and run["waits"])
         (self.fake / "offline").unlink()
-        self.request_run("resume", request_id="hurry")
+        self.request_run("resume", "Уточнение после сбоя", request_id="hurry")
         self.until(lambda run: len(self.transcript()) == 1 and run["state"] == "idle" and not run["waits"])
         self.assertIn("Возьми TASK-042", self.transcript()[0]["text"])
+        self.assertIn("Уточнение после сбоя", self.transcript()[0]["text"])
 
     def test_queue_keeps_the_place_and_stop_ends_retries(self):
         self.lead()

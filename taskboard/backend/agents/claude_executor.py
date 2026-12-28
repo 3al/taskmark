@@ -224,7 +224,12 @@ class ClaudeExecutor:
                 cause = f"Claude Code не запустился. {cause}".strip()
             elif state.denied:
                 cause = f"Отказано в разрешении: {', '.join(state.denied)}."
+            unsent = ""
+            if state.stage == "not_started" and state.reason in {"network", "choice", "limit"}:
+                saved = read_json(folder / "messages" / mid / "message.json")
+                unsent = saved["text"].removesuffix(RULES_SUFFIX)
             found.append((moment, (state.model, state.requested), ClaudeTurn(
+                unsent=unsent,
                 id=mid, state="running" if state.stage in RUNNING else _TURN_STATES[state.stage],
                 limit=state.reason == "limit", network=state.reason == "network", cause=cause, declined=bool(state.denied),
                 choice=choice, begun=bool(state.model or state.stage == "done"),
