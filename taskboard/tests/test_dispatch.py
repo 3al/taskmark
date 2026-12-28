@@ -3945,6 +3945,56 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertIsNone(self.state()["next_probe"])
             self.assertEqual(len(self.codex.sent), 1)
 
+    def test_failed_turn_after_probe_stops_and_notifies_the_lead(self):
+        session = self.launch()
+        self.task("TASK-042", "development")
+        thread = self.codex.threads.pop(session)
+        with patch.object(dispatch, "time", return_value=1000) as clock:
+            self.worker.tick()
+            self.assertEqual((self.state()["state"], self.state()["next_probe"]), ("reconcile", 1005))
+            self.codex.threads[session] = thread
+            self.codex.turn(session, "first", "failed")
+            thread["turns"][-1]["error"] = {"message": (
+                "403 Forbidden: <html><style>body{display:none}</style>"
+                "<body><h1>Access denied</h1><script>hidden()</script></body></html>"
+            )}
+            clock.return_value = 1005
+            self.worker.tick()
+
+        [failed] = [e for e in self.command("inbox")["events"] if e["kind"] == "failed"]
+        self.assertIn("403 Forbidden: Access denied", failed["text"])
+        self.assertNotIn("<", failed["text"])
+        self.assertNotIn("hidden()", failed["text"])
+        for view in (self.state(), self.limit_view(), api.api_dispatch_state("TASK-042")["dispatch"]):
+            self.assertEqual(view["state"], "failed")
+            self.assertIsNone(view["next_probe"])
+            self.assertIsNone(view["waits"])
+
+    def test_upgrade_clears_probes_only_for_finished_runs(self):
+        self.launch()
+        self.task("TASK-042", "development")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TRIGGER IF EXISTS dispatch_clear_finished_probe")
+            self.become_old(db, 24)
+            db.execute("""
+                UPDATE dispatch_runs SET state = 'failed', detail = '403 Forbidden', next_probe = 1200
+                WHERE task_id = 'TASK-042'
+            """)
+            for number, state in enumerate(("failed", "paused", "closed", "ready", "idle", "reconcile"), start=1):
+                db.execute("""
+                    INSERT INTO dispatch_runs (id, tasks_dir, task_id, cwd, harness, request, state, next_probe, probe_step)
+                    VALUES (?, ?, ?, ?, 'codex', '', ?, 1200, 2)
+                """, (number + 10, str(self.tasks), f"TASK-{number:03}",
+                      str(self.tasks.parent / f"old-{number}"), state))
+
+        for view in (self.limit_view(), api.api_dispatch_state("TASK-042")["dispatch"]):
+            self.assertEqual((view["state"], view["detail"], view["next_probe"]), ("failed", "403 Forbidden", None))
+        with dispatch.store.connection() as db:
+            probes = {row["state"]: (row["next_probe"], row["probe_step"]) for row in db.execute(
+                "SELECT state, next_probe, probe_step FROM dispatch_runs WHERE id > 10")}
+        self.assertEqual(probes, dict.fromkeys(("failed", "paused", "closed", "ready"), (None, 0))
+                         | dict.fromkeys(("idle", "reconcile"), (1200, 2)))
+
     def fail_limit(self, reset=1200):
         session = self.launch()
         self.codex.turn(session, "first", "failed")

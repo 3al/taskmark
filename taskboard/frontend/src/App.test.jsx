@@ -2196,6 +2196,8 @@ test.each([
   ['ожидает доработки', { state: 'returning' }, null],
   ['пауза', { state: 'suspended' }, null],
   ['неудачный запуск', { state: 'failed', detail: 'Не запущено' }, 'Остановка'],
+  ['403 после сверки', { state: 'failed', detail: '403 Forbidden: Access denied',
+    last_probe: 1000, next_probe: null }, 'Остановка'],
   ['запрос разрешения', { state: 'input', recovery: { owner: 'human', reason: 'approval' } }, 'Остановка'],
 ])('Ждут вас — состояние: %s', async (_, fields, label) => {
   const { dashboard } = mockDispatcher()
