@@ -4874,9 +4874,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
         self.assertEqual(self.state()["state"], "ready")
-        report = self.state()["report"]
-        self.assertIn(self.git("rev-parse", "HEAD")[:7], report)
-        self.assertIn("message.txt", report)
+        commit = self.git("rev-parse", "HEAD")
+        ready, = [e for e in self.request_run("status")["dispatch"]["events"] if e["kind"] == "ready"]
+        self.assertEqual(ready["text"], (
+            f"## Что изменилось\nКоммит {commit[:7]} также изменил message.txt. Перепроверьте эти файлы.\n\n"
+            "Текст\n\n## Как проверить\nРабочая версия\n\n## Технические подробности\n"
+            "Проверено\nКоммит: " + self.git("rev-parse", "HEAD~2")))
         cwd = Path(self.state()["cwd"])
         self.request_run("confirm", "Проверено")
         self.task("TASK-042", "done")
@@ -4884,6 +4887,18 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.worker.tick()
         self.assertFalse(cwd.exists())
         self.assertEqual(self.git("show", "HEAD:message.txt"), "Ещё")
+
+    def test_warning_before_plain_report(self):
+        session = self.delivered_for_probe()
+        self.request_run("result", "Длинная мысль\nпродолжается здесь.", session)
+        (self.tasks.parent / "message.txt").write_text("Ещё", encoding="utf-8")
+        self.git("commit", "-am", "Пересечение")
+        self.codex.turn(session, "first", "completed")
+        self.worker.tick()
+        ready, = [e for e in self.request_run("status")["dispatch"]["events"] if e["kind"] == "ready"]
+        self.assertEqual(ready["text"], (
+            f"Коммит {self.git('rev-parse', 'HEAD')[:7]} также изменил message.txt. Перепроверьте эти файлы.\n\n"
+            "Длинная мысль\nпродолжается здесь.\n\nПроверено\nРабочая версия"))
 
     def test_delivery_warning_ignores_dist(self):
         name = "taskboard/frontend/dist/index.html"

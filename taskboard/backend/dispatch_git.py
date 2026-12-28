@@ -633,7 +633,7 @@ def overlap_warning(work: dict, tip: str) -> str:
             if common:
                 listing = ", ".join(common[:3])[:180].replace("\n", " ")
                 more = "…" if len(common) > 3 or len(listing) == 180 else ""
-                return f"Коммит {revision[:7]} также изменил {listing}{more}."
+                return f"Коммит {revision[:7]} также изменил {listing}{more}. Перепроверьте эти файлы."
     except WorkspaceError:
         return "Не удалось сверить файлы последующих коммитов."
     return ""
