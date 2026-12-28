@@ -6,12 +6,12 @@ import { harnessName } from '../harness'
 import { mdComponents } from '../markdown'
 import { moment } from '../when'
 
-// Доставка — обычный исход, о ней не сообщаем: видны только ожидание и сбой
 const replyLabels = (agent) => ({
   queued: `принято, ждём свободного хода ${agent}`,
   verifying: 'сверяем доставку',
   failed: `${agent} отклонил ответ`,
   superseded: 'вопрос изменился до доставки',
+  unknown: 'неизвестно, дошло ли',
 })
 
 const MESSAGE_LABELS = {
@@ -178,8 +178,11 @@ function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend
     <ol ref={log} aria-label={label} aria-live="polite" className="max-h-64 overflow-y-auto pb-1">
       {entries.map((entry) => {
         const author = entryAuthor(entry)
-        const summarized = entry.kind === 'reply' && entry.question_version === summarizedReply
-        const state = summarized ? null : (entry.kind === 'message' ? MESSAGE_LABELS : replyLabels(agent))[entry.state]
+        const reply = entry.kind === 'reply'
+        const message = entry.kind === 'message'
+        const delivered = (reply || message) && entry.state === 'delivered'
+        const summarized = reply && entry.question_version === summarizedReply && entry.state !== 'unknown'
+        const state = message ? MESSAGE_LABELS[entry.state] : reply && !summarized && replyLabels(agent)[entry.state]
         const at = moment(entry.occurred_at)
         // Реплика без времени остаётся в текущем дне: своего у неё нет
         const newDay = at && at.day !== day
@@ -189,8 +192,13 @@ function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend
             {newDay && <li className="day-divider">{at.day}</li>}
             <li className={`thread-entry ${author.role}`}>
               <div className="flex flex-wrap items-baseline gap-x-2">
-                <span className="role-name">{author.label}</span>
-                {at && <time className="entry-time" dateTime={at.iso} title={at.full}>{at.time}</time>}
+                <span className="inline-flex items-baseline gap-x-2">
+                  <span className="role-name">{author.label}</span>
+                  {at && <time className="entry-time" dateTime={at.iso} title={at.full}>{at.time}</time>}
+                  {delivered && (
+                    <span className="entry-mark text-zinc-400" role="img" aria-label="Доставлено" title="Доставлено">✓</span>
+                  )}
+                </span>
                 {entry.source === 'telegram' && <span className="entry-mark text-zinc-400">Из Telegram</span>}
                 {entry.kind === 'question' && entry.id === openQuestion && (
                   <span className="entry-mark text-amber-300">вопрос</span>

@@ -164,6 +164,9 @@ test('карточка отправляет первое сообщение и �
   const delivered = open()
   await expandSection()
   expect(await screen.findByText('Понял, покажу.')).toBeTruthy()
+  const deliveredRow = screen.getByText('Покажи промежуточный результат').closest('.thread-entry')
+  expect(within(deliveredRow).getByRole('img', { name: 'Доставлено' }).title).toBe('Доставлено')
+  expect(within(screen.getByText('Понял, покажу.').closest('.thread-entry')).queryByRole('img')).toBeNull()
   expect(screen.queryByText(/доставлено/i)).toBeNull()
   delivered.unmount()
 
@@ -180,8 +183,13 @@ test('карточка отправляет первое сообщение и �
 test('карточка форматирует реплику и показывает локальную ссылку как подпись', async () => {
   const text = '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
     '1. **Общий диалог.**\n2. Сохранены ответы.\n\n<img src="file:///C:/test.png" onerror="alert(1)">'
+  const question = '**Согласуете обновлённые сценарии?**\n\nПункты 1–4 без изменений.\n\n' +
+    '5. **Проход без активных поручений**\n   - Новые поручения добавляются в ту же группу.'
   const dispatch = { state: 'running', harness: 'codex', run_id: 7, session_id: 'executor',
-                     can_message: true, dialogue: [{ kind: 'agent', id: 'markdown', text }] }
+                     can_message: true, dialogue: [
+                       { kind: 'question', id: 'question', text: question },
+                       { kind: 'agent', id: 'markdown', text },
+                     ] }
   fetch.mockImplementation(async (url) => ({
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
@@ -190,7 +198,10 @@ test('карточка форматирует реплику и показыва
   await expandSection()
   const thread = await screen.findByRole('list', { name: 'Диалог с исполнителем' })
   expect(within(thread).getByText('Общий диалог.').tagName).toBe('STRONG')
-  expect(thread.querySelector('li ol')?.children).toHaveLength(2)
+  expect(thread.querySelector('ol[start="5"] strong').textContent).toBe('Проход без активных поручений')
+  expect(thread.querySelector('ol[start="5"] ul').textContent).toContain('Новые поручения')
+  expect(within(thread).getByText('Пункты 1–4 без изменений.').tagName).toBe('P')
+  expect(within(thread).getByText('Общий диалог.').closest('ol')?.children).toHaveLength(2)
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
   expect(thread.textContent).not.toContain('D:/taskboard')
   expect(thread.querySelector('img')).toBeNull()
@@ -310,7 +321,14 @@ test.each([
   open()
   const heading = await screen.findByText(label)
   expect(heading.closest('button').getAttribute('aria-expanded')).toBe(String(interrupted || delivery === 'failed'))
-  expect(screen.getByText('Синий')).toBeTruthy()
+  if (heading.closest('button').getAttribute('aria-expanded') === 'false') fireEvent.click(heading)
+  const reply = within(screen.getByText('Синий').closest('.thread-entry'))
+  if (delivery === 'delivered') {
+    expect(reply.getByRole('img', { name: 'Доставлено' }).textContent).toBe('✓')
+  } else {
+    expect(reply.queryByRole('img', { name: 'Доставлено' })).toBeNull()
+    expect(reply.queryByText(/ждём свободного хода|отклонил ответ/)).toBeNull()
+  }
   expect(screen.queryByText('Открытый вопрос')).toBeNull()
   expect(screen.queryByRole('button', { name: 'Ответить на вопрос' })).toBeNull()
   if (interrupted) expect(screen.getByText('Ответ передан')).toBeTruthy()
@@ -932,7 +950,7 @@ test('у реплик видны время, день и пометка толь
   open()
   const thread = await screen.findByRole('list', { name: 'Диалог с исполнителем' })
   const rows = [...thread.children].map((li) => (li.className === 'day-divider' ? li : li.firstElementChild).textContent)
-  expect(rows).toEqual(['4 марта', 'Исполнитель23:50', 'Ведущий23:58', 'Выне доставлено', '5 марта',
+  expect(rows).toEqual(['4 марта', 'Исполнитель23:50', 'Ведущий23:58✓', 'Выне доставлено', '5 марта',
                         'Вы00:10ожидает доставки', 'Исполнитель00:12вопрос'])
   expect(within(thread).getByText('23:50').title).toContain(`4 марта ${year}`)
 
