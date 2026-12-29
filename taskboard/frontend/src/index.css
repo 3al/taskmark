@@ -139,8 +139,22 @@ select option {
 /* Сохраняем переносы внутри абзацев. Переносы между элементами Markdown схлопываются. */
 .dispatch-entry-text p { white-space: pre-wrap; }
 .dispatch-entry-text a { text-decoration: underline; }
-.dispatch-entry-text > :first-child { margin-top: 0; }
+/* Заголовок внутри записи не крупнее её текста, чтобы не спорить с названием этапа */
+.md-body.dispatch-entry-text :is(h1, h2, h3, h4, h5, h6) {
+  margin: 10px 0 3px; font-size: inherit; font-weight: 700; letter-spacing: normal; text-transform: none;
+}
+.md-body.dispatch-entry-text > :is(h1, h2, h3) { margin-top: 16px; color: #fafafa; }
+.md-body.dispatch-entry-text > :first-child { margin-top: 0; }
 .dispatch-entry-text > :last-child { margin-bottom: 0; }
+/* Широкая таблица прокручивается сама. Лента разрешает рвать слова где угодно, в ячейках это сжало бы колонки до буквы */
+.entry-table { width: max-content; max-width: 100%; margin-block: 6px; overflow-x: auto; overflow-wrap: break-word; }
+.entry-table table { margin: 0; border-collapse: collapse; }
+.entry-table :is(th, td) { min-width: 7em; padding: 3px 8px; border: 1px solid #3f3f46; font-size: inherit; text-align: start; vertical-align: top; }
+.entry-table th { background: #ffffff0d; font-weight: 600; }
+/* Место под кнопку держит отступ пути, поэтому она не уходит на отдельную строку */
+.entry-file { position: relative; }
+.entry-file-path { padding-inline-end: 20px; color: #a9a9b3; }
+.entry-file > button { position: absolute; margin: 2px 0 0 -18px; }
 
 .dispatch-dialogue-heading {
   display: flex;

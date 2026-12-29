@@ -28,7 +28,12 @@ function readingAnchor(scroller) {
     }
   }
   if (range && block.contains(range.startContainer)) {
-    return { block, range, gap: range.getBoundingClientRect().top - top }
+    // На пустой строке кода у точки нет размеров, их даёт сам перенос строки
+    if (!range.getBoundingClientRect().height && range.startOffset < range.startContainer.length) {
+      range.setEnd(range.startContainer, range.startOffset + 1)
+    }
+    const point = range.getBoundingClientRect()
+    if (point.height) return { block, range, gap: point.top - top }
   }
   return { block, gap: rect.top - top }
 }
