@@ -16,13 +16,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend import registry  # noqa: E402
 from backend.config import DEFAULTS, PROJECT_KEYS  # noqa: E402
-from backend.stall import stall_of  # noqa: E402
+from backend.stall import set_blocked_by, stall_of  # noqa: E402
 from backend.task_parser import find_task_file, parse_frontmatter  # noqa: E402
 from backend.tasks_delete import delete_plan, delete_task  # noqa: E402
+from tests.test_tab_project import call  # noqa: E402
 
 SRC = Path(__file__).resolve().parent.parent / "frontend" / "src"
 CARD = SRC / "components" / "TaskCard.jsx"
@@ -144,14 +147,45 @@ class DeleteWithLinksTest(DeleteCase):
                          "у соседа остался блокер-призрак")
 
 
-class DeleteApiTest(unittest.TestCase):
-    """Эндпоинт и кнопка: удаление живёт за галочкой и подтверждением."""
+class DeleteApiTest(DeleteCase):
+    """Запросы доски удаляют файл, строку и ссылки на обоих концах."""
 
-    def test_endpoint_exists(self) -> None:
-        text = APP_PY.read_text(encoding="utf-8")
-        self.assertIn('@app.delete("/api/tasks/{task_id}")', text,
-                      "нет эндпоинта удаления задачи")
-        self.assertIn("delete_plan", text, "план удаления не отдаётся UI")
+    def setUp(self) -> None:
+        super().setUp()
+        active = patch.object(registry, "get_active", return_value={"tasks_dir": str(self.tasks)})
+        active.start()
+        self.addCleanup(active.stop)
+
+    def test_delete_is_disabled_until_enabled_for_project(self) -> None:
+        status, response = call("DELETE", "/api/tasks/TASK-001")
+        self.assertEqual(status, 400, response)
+        self.assertIsNotNone(find_task_file(self.tasks, "TASK-001"))
+        self.assertEqual(self.board(), BOARD)
+
+    def test_delete_updates_board_and_neighbours(self) -> None:
+        (self.tasks / ".taskboard.json").write_text('{"delete_tasks": true}', encoding="utf-8")
+        # Удаляемая задача сама ждёт третью. Вторая ждёт обе задачи.
+        set_blocked_by(self.tasks, "TASK-001", ["TASK-003"])
+        set_blocked_by(self.tasks, "TASK-002", ["TASK-001", "TASK-003"])
+
+        status, plan = call("GET", "/api/tasks/TASK-001/delete-plan")
+        self.assertEqual(status, 200, plan)
+        self.assertEqual(plan["blocks"], ["TASK-002"])
+        self.assertEqual(self.board(), BOARD)
+
+        status, result = call("DELETE", "/api/tasks/TASK-001")
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["board"])
+        self.assertEqual(result["unblocked"], ["TASK-002"])
+        self.assertIsNone(find_task_file(self.tasks, "TASK-001"))
+        self.assertEqual(self.board().splitlines(), [
+            line for line in BOARD.splitlines() if not line.startswith("- TASK-001 ")
+        ])
+        self.assertEqual(stall_of(self.meta("TASK-002"))["blocked_by"], ["TASK-003"])
+        self.assertEqual(stall_of(self.meta("TASK-003"))["blocks"], ["TASK-002"])
+
+
+class DeleteCardTest(unittest.TestCase):
 
     def test_card_asks_before_deleting(self) -> None:
         text = CARD.read_text(encoding="utf-8")

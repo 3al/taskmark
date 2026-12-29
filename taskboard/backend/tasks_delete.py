@@ -59,15 +59,19 @@ def delete_task(tasks_dir: Path, cfg: dict, task_id: str) -> dict:
     if path is None:
         return {"ok": False, "error": f"Задача не найдена: {task_id}"}
 
+    links = stall_of(_meta(path))
     # Кого держала удаляемая задача — им пометку снимаем
     unblocked: list[str] = []
-    for dependant in stall_of(_meta(path))["blocks"]:
+    for dependant in links["blocks"]:
         other = find_task_file(tasks_dir, dependant)
         if other is None:
             continue
         rest = [b for b in stall_of(_meta(other))["blocked_by"] if b != task_id]
         if set_blocked_by(tasks_dir, dependant, rest).get("ok"):
             unblocked.append(dependant)
+
+    if links["blocked_by"]:
+        set_blocked_by(tasks_dir, task_id, [])
 
     entry_removed = _drop_entry(tasks_dir / cfg.get("board_file", "board.md"), task_id)
 
