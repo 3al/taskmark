@@ -3900,6 +3900,8 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
     parser.add_argument("--run-id", type=int, help="запуск, которому адресован ответ")
     parser.add_argument("--event-id", type=int, help="прочитанное событие ведущего чата")
     parser.add_argument("--executor-session-id", default="", help="сессия исполнителя, которой адресован ответ")
+    parser.add_argument("--interrupted", action="store_true",
+                        help="добавить к входящим сводку поручений: прошлый ход чата оборвался")
     parser.add_argument("--local", action="store_true", help="выполнить задачу в текущем чате")
     parser.add_argument("--harness", choices=("codex", "claude", "opencode"),
                         help="среда, из которой запрошен запуск задачи")
@@ -3953,7 +3955,7 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                "question_id": args.question_id, "question_version": args.question_version,
                "request_id": args.request_id, "run_id": args.run_id, "event_id": args.event_id,
                "executor_session_id": args.executor_session_id,
-               "local": args.local, "executor_harness": args.executor,
+               "local": args.local, "interrupted": args.interrupted, "executor_harness": args.executor,
                "new_executor": args.new_executor, "no_other_chat": args.no_other_chat,
                "from_release": args.from_release, "context": args.context, "constraints": args.constraints,
                "allowed_task_id": args.only_task, "model": args.model, "effort": args.effort}
@@ -3996,7 +3998,8 @@ def _dispatch_http(tasks_dir: Path, route: str, payload: dict, *,
                       data=json.dumps({**payload, "tasks_dir": str(tasks_dir)}).encode("utf-8"), method="POST",
                       headers={"Content-Type": "application/json", "X-Taskmark-Dispatch": "local"})
     try:
-        timeout = {"prepare": 90, "integrate": 90, "delivered": 90, "inbox": 2}.get(payload["operation"], 5)
+        timeout = {"prepare": 90, "integrate": 90, "delivered": 90,
+                   "inbox": 5 if payload.get("interrupted") else 2}.get(payload["operation"], 5)
         with urlopen(request, timeout=timeout) as response:
             if result is not None:
                 result.update(json.load(response))
