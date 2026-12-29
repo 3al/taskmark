@@ -4857,7 +4857,9 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             clock.return_value += 30
             restarted.tick()
             self.assertIn("19:30", self.request_run("status")["dispatch"]["detail"])
-            self.assertIsNone(self.state()["next_probe"])
+            card = self.state()
+            self.assertEqual(card["next_probe"], 2841)
+            self.assertIsNone(card["limit_until"])
             self.assertEqual(len(self.codex.sent), 1)
 
     def test_probe_does_not_replace_newer_turn(self):
