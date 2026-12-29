@@ -322,29 +322,6 @@ def _waiting_since(run, state):
     return None
 
 
-def _state(run: dict, reply_delivery: str | None) -> str:
-    if run["question"] and not reply_delivery:
-        return "question"
-    if reply_delivery == "failed":
-        return "reply_failed"
-    reason = (run["recovery"] or {}).get("reason")
-    if waits := dispatch.dispatch_limits.waits(run):
-        return "limit_wait" if waits["kind"] == "limit" else waits["kind"]
-    if _interrupted(run):
-        return "interrupted"
-    if reason == "stopped":
-        return "stopped"
-    if reason == "limit":
-        return "limit"
-    if reason in {"approval", "input"}:
-        return "input"
-    if reply_delivery == "pending":
-        return "reply_pending"
-    if run["state"] == "ready" and run["return_state"] == "failed":
-        return "return_failed"
-    return run["state"]
-
-
 def _interrupted(run: dict) -> bool:
     return dispatch.turn_interrupted(run, (run["recovery"] or {}).get("reason"))
 
@@ -699,6 +676,7 @@ def overview() -> dict:
         cutoff = max(recent, service["started_at"] or recent)
     projects = []
     working = set()
+    limits = {}
     by_project = defaultdict(list)
     for run in runs:
         by_project[run["tasks_dir"]].append(run)
@@ -730,7 +708,7 @@ def overview() -> dict:
                 executor["label"] = dispatch_choice.label(run, observations.get(run["session_id"]))
             participants = [lead, executor]
             reply = dispatch.reply_delivery_view(run)
-            state = _state(run, reply.get("reply_delivery"))
+            state = dispatch.display_state(run, reply.get("reply_delivery"))
             if reply and (executor["state"] == "waiting" or state in {"reply_failed", "interrupted", "stopped"}):
                 executor["state"] = "idle"
             for person in participants:
@@ -738,6 +716,15 @@ def overview() -> dict:
                     working.add(person["session_id"])
             lead["detail"] = None
             view = dispatch.snapshot(run)
+            if state == "limit_wait":
+                harness = run["harness"]
+                if harness not in limits:
+                    limits[harness] = dispatch.store.limit_hold(harness)
+                hold = limits[harness]
+                if hold and hold["known"] and not hold["probing"]:
+                    view["waits"]["until"] = hold["until"]
+            if state == "limit" and "Срок неизвестен" not in (run["detail"] or ""):
+                view["limit_until"] = run["next_probe"]
             executor["detail"] = _executor_detail(run, state, executor, view["activity"])
             stages, events = _timeline(run, state, executor["state"] == "working")
             workspace = dispatch.store.workspace(tasks_dir, run["task_id"]) if run["state"] == "ready" else None

@@ -166,6 +166,30 @@ select option {
 .dispatch-section-action { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
 .dispatch-section-action-slot:not(:empty) { padding: 5px 8px 5px 0; }
 
+:root {
+  --dispatch-blue: #7dd3fc;
+  --dispatch-blue-fill: #142a38;
+  --dispatch-green: #6ee7b7;
+  --dispatch-green-fill: #123025;
+  --dispatch-red: #fda4af;
+  --dispatch-red-fill: #502732;
+  --dispatch-red-outline: #fb7185;
+  --dispatch-amber: #fcd34d;
+  --dispatch-amber-fill: #33291c;
+  --dispatch-neutral: #a1a1aa;
+  --dispatch-neutral-fill: #222228;
+}
+
+.dispatch-tone[data-tone='blue'] { --tone: var(--dispatch-blue); --tone-fill: var(--dispatch-blue-fill); }
+.dispatch-tone[data-tone='green'] { --tone: var(--dispatch-green); --tone-fill: var(--dispatch-green-fill); }
+.dispatch-tone[data-tone='red'] { --tone: var(--dispatch-red); --tone-fill: var(--dispatch-red-fill); }
+.dispatch-tone[data-tone='red-outline'] { --tone: var(--dispatch-red); --tone-line: var(--dispatch-red-outline); }
+.dispatch-tone[data-tone='amber'] { --tone: var(--dispatch-amber); --tone-fill: var(--dispatch-amber-fill); }
+.dispatch-tone[data-tone='neutral'] { --tone: var(--dispatch-neutral); --tone-fill: var(--dispatch-neutral-fill); }
+.dispatch-tone[data-tone] { color: var(--tone); }
+.dispatch-tone.dispatch-surface { background: var(--tone-fill, transparent); }
+.dispatch-tone[data-tone='red-outline'].dispatch-surface { box-shadow: inset 0 0 0 1px var(--tone-line); }
+
 .task-dialogue-host:has(.dispatch-dialogue-expanded) { height: 85dvh; max-height: 85dvh; }
 .dispatch-dialogue-host .dispatcher-thread.dispatch-dialogue-expanded {
   position: absolute;

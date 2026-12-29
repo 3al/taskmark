@@ -1,4 +1,5 @@
-import { dispatchAttention, stopLabels } from '../dispatchAttention'
+import { dispatchAttention } from '../dispatchAttention'
+import { assignmentLabel, badgeState, inRevision, stateLabel, STOP_STATES } from '../dispatchPresentation'
 import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
@@ -10,45 +11,12 @@ import LeadTransfer, { shortId } from './LeadTransfer'
 import Hint from './Hint'
 import CopyButton, { useCopy } from './CopyButton.jsx'
 import { PauseMark } from './TaskCard'
-import { INTEGRATION_LABELS, integrationText } from '../integration'
+import { integrationText } from '../integration'
 import { chatOpening, harnessName } from '../harness'
 import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
 import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
-
-const STATES = {
-  queued: ['В очереди на запуск', 'neutral'],
-  starting: ['Запускается', 'blue'],
-  running: ['В работе', 'blue'],
-  idle: ['Ждёт следующего шага', 'neutral'],
-  suspended: ['Приостановлено', 'neutral'],
-  returning: ['Ожидает доработки', 'amber'],
-  return_failed: ['Доработка не началась', 'red'],
-  unknown: ['Состояние неизвестно', 'neutral'],
-  reconcile: ['Уточняем состояние', 'amber'],
-  question: ['Нужен ваш ответ', 'amber'],
-  input: ['Ждёт ввода', 'amber'],
-  interrupted: ['Ход прервался', 'red'],
-  stopped: ['Ход остановлен', 'amber'],
-  limit: ['Лимит исчерпан', 'amber'],
-  limit_wait: ['Ждёт лимита', 'neutral'],
-  network: ['Ждёт сети', 'amber'],
-  ...Object.fromEntries(Object.entries(stopLabels).map(([key, label]) => [key, [label, 'red']])),
-  ready: ['Готово к проверке', 'green'],
-  working: ['Работает', 'blue'],
-  waiting: ['Ждёт ответа', 'amber'],
-  integration_active: [INTEGRATION_LABELS.active, 'blue'],
-  integration_waiting: [INTEGRATION_LABELS.waiting, 'neutral'],
-}
-
-// Место в очереди на интеграцию уточняет обычную работу, но не вопрос и не остановку
-function badgeState(run) {
-  const { stop } = dispatchAttention(run)
-  if (stop) return stop
-  const state = run.display_state || run.state
-  return run.integration && ['running', 'idle'].includes(state) ? `integration_${run.integration.state}` : state
-}
 
 const QUEUE_MODES = {
   once: ['Режим: отдельные поручения',
@@ -95,45 +63,34 @@ function Timestamp({ value, date = false }) {
 }
 
 function Badge({ tone = 'neutral', children }) {
-  return <span className={`dispatcher-badge dispatcher-badge--${tone}`}>{children}</span>
+  return <span className={`dispatcher-badge dispatcher-badge--${tone} dispatch-tone dispatch-surface`} data-tone={tone}>{children}</span>
 }
 
-function AnswerButton({ className, onAnswer, children }) {
+function AnswerButton({ className, tone, onAnswer, children }) {
   return (
-    <button type="button" className={`${className} dispatcher-badge-action`}
+    <button type="button" className={`${className} dispatcher-badge-action${tone ? ' dispatch-tone dispatch-surface' : ''}`} data-tone={tone}
             title="Открыть диалог и ответить" onClick={onAnswer}>{children}</button>
   )
 }
 
-// Состояние словами. Ждущее проект поручение называет задачу, которая его занимает
-function stateLabel(state, waits) {
-  return state === 'place' && waits ? [`Ждёт ${waits.task_id}`, 'neutral'] : STATES[state] || STATES.unknown
-}
-
 // С onAnswer плашка открытого вопроса становится кнопкой перехода к ответу
 function StateBadge({ state, waits, revision = false, onAnswer }) {
-  const [label, tone] = stateLabel(state, waits)
+  const { label, tone } = stateLabel(revision && state === 'running' ? 'revision' : state, waits)
   if (['question', 'waiting'].includes(state) && onAnswer) {
-    return <AnswerButton className={`dispatcher-badge dispatcher-badge--${tone}`} onAnswer={onAnswer}>{label}</AnswerButton>
+    return <AnswerButton tone={tone} className={`dispatcher-badge dispatcher-badge--${tone}`} onAnswer={onAnswer}>{label}</AnswerButton>
   }
-  return <Badge tone={tone}>{revision && state === 'running' ? 'На доработке' : label}</Badge>
+  return <Badge tone={tone}>{label}</Badge>
 }
 
 const PASS_MODES = { automatic: 'автоматический', confirm: 'с подтверждением' }
-const inRevision = run => run.stages.some(step => step.id.startsWith('revision-') && step.status !== 'done')
-
 const stateOf = run => run.display_state || run.state
-const STOP_STATES = [...Object.keys(stopLabels), 'return_failed', 'interrupted', 'stopped', 'reply_failed']
 
 function showsStateWithReply(run) {
-  return !['running', 'idle', 'reply_pending', 'reply_failed'].includes(badgeState(run))
+  return !['running', 'revision', 'idle', 'reply_pending', 'reply_failed'].includes(badgeState(run))
 }
 
 function replyBadge(run) {
-  const reply = REPLY_DELIVERY[run.reply_delivery]
-  if (!reply || !showsStateWithReply(run)) return reply
-  const [label, tone] = stateLabel(badgeState(run), run.waits)
-  return { label: `${label} · ${reply.label}`, tone }
+  return run.reply_delivery ? assignmentLabel(run) : null
 }
 
 function participantState(person, run) {
@@ -152,26 +109,18 @@ function AssignmentBadges({ run, onAnswer }) {
   </>
 }
 
-// Что осталось в законченной выдаче: один и несколько номеров, состояния поручений
-const LEFTOVERS = [
-  ['Нужен ваш ответ', 'Нужен ваш ответ', ['question', 'waiting', 'input']],
-  ['Остановлена', 'Остановлены', STOP_STATES],
-  ['Ждёт доработки', 'Ждут доработки', ['returning']],
-  ['В работе', 'В работе', ['running', 'starting', 'reconcile']],
-  ['Ждёт доставки ответа', 'Ждут доставки ответа', ['reply_pending']],
-  ['Ждёт продолжения', 'Ждут продолжения', null],
-  ['На проверке', 'На проверке', ['ready']],
-]
-
+// Итог выдачи использует те же подписи, что и плашки поручений.
 function leftover(taken) {
-  const groups = LEFTOVERS.map(() => [])
-  for (const run of taken) {
-    const state = dispatchAttention(run).stop || (run.state === 'returning' ? 'returning' : stateOf(run))
-    const index = LEFTOVERS.findIndex(([, , states]) => states?.includes(state))
-    groups[index < 0 ? LEFTOVERS.findIndex(([, , states]) => !states) : index].push(run.task_id)
+  const groups = new Map()
+  for (const run of inPassOrder(taken)) {
+    const { label, tone } = assignmentLabel(run)
+    const group = groups.get(label) || { tone, ids: [] }
+    group.ids.push(run.task_id)
+    groups.set(label, group)
   }
-  return groups.flatMap((ids, index) => ids.length
-    ? [`${LEFTOVERS[index][ids.length > 1 ? 1 : 0]} ${ids.join(', ')}`] : []).join('. ')
+  return [...groups].map(([label, { tone, ids }], index) => (
+    <span key={label}>{index > 0 && '. '}<span className="dispatch-tone" data-tone={tone}>{label}</span> {ids.join(', ')}</span>
+  ))
 }
 
 function moment(seconds) {
@@ -197,8 +146,8 @@ function passStatus({ state, detail, candidate, occupant, pause }, runs, taken) 
   const limit = pause && limitText(pause)
   if (state === 'finished') {
     return taken.every(run => stateOf(run) === 'ready')
-      ? { warn: true, text: 'Все задачи сданы, ждут вашей проверки' }
-      : { text: `Выдача закончена. ${leftover(taken)}` }
+      ? { text: <span className="dispatch-tone" data-tone={stateLabel('ready').tone}>Все задачи готовы к проверке</span> }
+      : { text: <>Выдача закончена. {leftover(taken)}</> }
   }
   if (state === 'paused') {
     const reason = detail?.replace(/^Выдача приостановлена\.\s*/, '')
@@ -239,8 +188,6 @@ function PassTasks({ label, className, tasks, onOpen }) {
   )
 }
 
-const PASS_STEPS = { ready: 'На проверке', question: 'Ждёт вас', input: 'Ждёт вас' }
-
 // Деления полосы: принятые, сданные, остальные взятые, затем не взятые
 function passSteps(members, taken) {
   const runs = new Map(taken.map(run => [run.task_id, run]))
@@ -248,12 +195,7 @@ function passSteps(members, taken) {
     const run = runs.get(id)
     if (state === 'accepted') return { id, order: 0, tone: 'accepted', label: 'Принята' }
     if (!run) return { id, order: 3, label: state === 'waiting' ? 'Не взята' : detail }
-    const reply = replyBadge(run)
-    if (reply) return { id, order: 2, ...reply }
-    const badge = badgeState(run)
-    const [name, tone] = stateLabel(badge, run.waits)
-    return { id, order: tone === 'green' ? 1 : 2, tone,
-      label: PASS_STEPS[badge] || (badge === 'running' && inRevision(run) ? 'На доработке' : name) }
+    return { id, order: badgeState(run) === 'ready' ? 1 : 2, ...assignmentLabel(run) }
   })
   return steps.sort((a, b) => a.order - b.order)
 }
@@ -291,7 +233,7 @@ function QueuePass({ pass, runs, onOpen, onShowQueue, children }) {
         {!all_tasks && (
           <div role="group" aria-label="Состояния задач прохода" className="dispatcher-pass-bar">
             {passSteps(members, pass.taken).map(step => (
-              <Hint key={step.id} compact label={`${step.id}: ${step.label}`} symbol={<i data-tone={step.tone} />}>
+              <Hint key={step.id} compact label={`${step.id}: ${step.label}`} symbol={<i className={step.tone ? 'dispatch-tone' : undefined} data-tone={step.tone} />}>
                 {step.id} · {step.label}
               </Hint>
             ))}
@@ -361,8 +303,8 @@ function projectPasses({ queue, finished = [], runs }) {
 
 // Порядок в блоке прохода: работа, вопросы к человеку, сбои, прочее ожидание, сданные
 const PASS_ORDER = [
-  ['running', 'starting', 'integration_active'],
-  ['question', 'input'],
+  ['running', 'revision', 'starting', 'integration_active'],
+  ['question', 'input', 'limit_manual'],
   STOP_STATES,
 ]
 
@@ -397,11 +339,11 @@ function WaitingList({ assignments, multiple, onSelect, onAnswer }) {
       <h4>Ждут вас: {items.length}</h4>
       {items.map(({ target, rank, since }) => {
         const { run, project } = target
-        const label = ['Вопрос', 'Остановка', 'На проверке'][rank]
+        const { label, tone } = assignmentLabel(run)
         const duration = Number.isFinite(since) ? elapsed(run.waiting_since).replace('меньше минуты', '< 1 мин') : ''
         return <button type="button" key={run.run_id} title={run.title}
                        onClick={() => rank === 0 ? onAnswer(target) : onSelect(target)}>
-          <span>{run.task_id}</span><span>{label}</span><time>{duration}</time>
+          <span>{run.task_id}</span><span className="dispatch-tone" data-tone={tone}>{label}</span><time>{duration}</time>
           {multiple && <small>{project}</small>}
         </button>
       })}
@@ -626,14 +568,35 @@ function LeadPass({ pass: { composition, state, candidate, executor_label } }) {
   return <span className="dispatcher-leader-activity">Проход №{composition.id} · {progress}{status}{executor}</span>
 }
 
-const LEAD_SUMMARY = {
-  working: ['green', 'работает', 'работают', 'работают'],
-  question: ['amber', 'вопрос', 'вопроса', 'вопросов'],
-  attention: ['amber', 'требует внимания', 'требуют внимания', 'требуют внимания'],
-  stopped: ['red', 'остановка', 'остановки', 'остановок'],
-  ready: ['amber', 'на проверке', 'на проверке', 'на проверке'],
-  waiting: ['neutral', 'ждёт', 'ждут', 'ждут'],
-  idle: ['neutral', 'без активного хода', 'без активного хода', 'без активного хода'],
+const SUMMARY_FORMS = {
+  blue: ['работает', 'работают', 'работают'],
+  green: ['готово к проверке', 'готовы к проверке', 'готовы к проверке'],
+  question: ['вопрос', 'вопроса', 'вопросов'],
+  amber: ['требует внимания', 'требуют внимания', 'требуют внимания'],
+  red: ['остановка', 'остановки', 'остановок'],
+  'red-outline': ['стоит', 'стоят', 'стоят'],
+  neutral: ['ждёт', 'ждут', 'ждут'],
+}
+
+function calendarDay(date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000
+}
+
+function deadline(seconds) {
+  const date = new Date(seconds * 1000)
+  const time = TIME.format(date)
+  const days = calendarDay(date) - calendarDay(new Date(Date.now()))
+  if (!days) return `в ${time}`
+  if (days === 1) return `завтра в ${time}`
+  const day = date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })
+  const offset = days > 1 ? `, через ${countText(days, 'день', 'дня', 'дней')}` : ''
+  return `${day} в ${time}${offset}`
+}
+
+function stopDescription(state, run) {
+  if (state === 'network') return { reason: 'нет сети', when: run.next_probe ? `повтор ${deadline(run.next_probe)}` : '' }
+  const until = state === 'limit_wait' ? run.waits?.until : run.limit_until
+  return { reason: 'лимит исчерпан', when: until ? `вернётся ${deadline(until)}` : '' }
 }
 
 function LeadGroup({ group, project, transfer, onTransfer, children }) {
@@ -641,11 +604,13 @@ function LeadGroup({ group, project, transfer, onTransfer, children }) {
   const counts = new Map()
   for (const run of inPassOrder(group.runs)) {
     const state = badgeState(run)
-    const key = PASS_ORDER[0].includes(state) ? 'working'
-      : state === 'question' ? 'question' : state === 'ready' ? 'ready'
-        : dispatchAttention(run).human ? 'attention'
-          : STOP_STATES.includes(state) ? 'stopped' : state === 'idle' ? 'idle' : 'waiting'
-    counts.set(key, (counts.get(key) || 0) + 1)
+    const { tone } = assignmentLabel(run)
+    const category = tone === 'amber' && ['question', 'waiting'].includes(state) ? 'question' : tone
+    const { reason, when } = tone === 'red-outline' ? stopDescription(state, run) : {}
+    const key = JSON.stringify([category, reason, when])
+    const item = counts.get(key) || { category, tone, reason, when, count: 0 }
+    item.count++
+    counts.set(key, item)
   }
   const name = group.name || transfer?.name
   // Ведущий бывает в нескольких проектах, окно открывается на том, откуда его вызвали
@@ -659,10 +624,12 @@ function LeadGroup({ group, project, transfer, onTransfer, children }) {
           <strong>{name || 'Ведущий · ' + (group.id ? shortId(group.id) : project.name)}</strong>
           <span className="dispatcher-leader-count">
             {!counts.size && 'Нет поручений'}
-            {[...counts].map(([key, count]) => {
-              const [tone, ...forms] = LEAD_SUMMARY[key]
-              return <span key={key} data-tone={tone}>{countText(count, ...forms)}</span>
-            })}
+            {[...counts].map(([key, { category, tone, reason, when, count }]) => (
+              <span key={key} className="dispatch-tone" data-tone={tone}>
+                <span>{countText(count, ...SUMMARY_FORMS[category])}{reason && `: ${reason}`}</span>
+                {when && <span className="dispatcher-leader-stop-time">{when}</span>}
+              </span>
+            ))}
           </span>
           {/* В раскрытой группе то же самое показывает шапка блока */}
           {!open && group.passes.map(pass => <LeadPass key={pass.composition.id} pass={pass} />)}
@@ -771,8 +738,8 @@ function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }
     const current = step.status === 'working' || step.status === 'pending'
     const answer = !step.qualifier && current && state === 'question'
     const qualifier = step.qualifier || (step.status === 'interrupted' && !replyDelivery ? STAGE_STATES.interrupted
-      : answer ? STATES.waiting[0]
-        : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? STATES[state][0] : null)
+      : answer ? stateLabel('waiting').label
+        : current && ['input', 'stopped', 'reconcile', 'ready'].includes(state) ? stateLabel(state).label : null)
     return { ...step, qualifier, answer }
   })
   const [expanded, setExpanded] = useState(false)
@@ -981,7 +948,7 @@ function LimitWait({ project, run }) {
   return (
     <div>
       {run.next_probe * 1000 > Date.now() && (
-        <p>Проверка и продолжение в {TIME.format(run.next_probe * 1000)}.</p>
+        <p>Проверка и продолжение {deadline(run.next_probe)}.</p>
       )}
       <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
         Отменить автопродолжение
@@ -1023,7 +990,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           Открыть карточку
         </button>
       </header>
-      {(obstacle || attention || run.integration || run.reply_delivery || state === 'ready') && (
+      {(obstacle || attention || run.integration || run.reply_delivery || ['ready', 'limit'].includes(state)) && (
         <div className="dispatcher-task-attention">
           <AssignmentBadges run={run} onAnswer={answer} />
           {obstacle ? <Obstacle run={run} /> : attention && <p>{attention}</p>}

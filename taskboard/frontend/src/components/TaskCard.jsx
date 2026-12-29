@@ -4,8 +4,7 @@ import { statusStyle } from '../statuses'
 import { taskType } from '../taskTypes'
 import { taskSize } from '../taskSizes'
 import { highlight } from '../highlight'
-import { INTEGRATION_LABELS } from '../integration'
-import { REPLY_DELIVERY } from '../replyDelivery'
+import { assignmentLabel } from '../dispatchPresentation'
 
 // Карточка задачи: draggable + droppable (дроп на карточку = вставка на её позицию)
 // Полоска простоя у левого края карточки. Работа у неё периферийная — «в этой
@@ -138,51 +137,22 @@ function stripeKind(task) {
 }
 
 function DispatchBadge({ task }) {
-  const reply = REPLY_DELIVERY[task.dispatch_reply_delivery]
-  if (reply) {
-    const stopped = task.dispatch_reply_interrupted || task.dispatch_recovery
-    const colors = stopped || reply.tone === 'red' ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
-      : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-    const stopLabel = task.dispatch_reply_interrupted ? 'Ход прервался' : 'Ход остановился'
-    return (
-      <span className={`mt-1 inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs font-medium ${colors}`}>
-        {stopped && `${stopLabel} · `}{reply.label}
-      </span>
-    )
-  }
-  if (task.dispatch_question || task.dispatch_recovery) {
-    return (
-      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-xs font-medium text-amber-200">
-        <span aria-hidden="true">{task.dispatch_question ? '?' : '!'}</span>
-        {task.dispatch_question ? 'Есть вопрос' : 'Ход остановился'}
-      </span>
-    )
-  }
-  if (task.dispatch_ready) {
-    return (
-      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-xs font-medium text-emerald-200">
-        <span aria-hidden="true">✓</span> Готово к проверке
-      </span>
-    )
-  }
-  if (task.dispatch_integration) {
-    return (
-      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
-        <span className={`size-1.5 rounded-full ${task.dispatch_integration === 'active' ? 'bg-current' : 'border border-current'}`}
-              aria-hidden="true" />
-        {INTEGRATION_LABELS[task.dispatch_integration]}
-      </span>
-    )
-  }
-  if (task.dispatch_running) {
-    return (
-      <span className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-xs font-medium text-sky-200">
-        <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-        Агент работает
-      </span>
-    )
-  }
-  return null
+  const integration = task.dispatch_integration && { state: task.dispatch_integration }
+  // Доска может получить сохранённый ответ сервера с прежними признаками.
+  const legacyState = task.dispatch_question ? 'question'
+    : task.dispatch_recovery ? 'halted'
+    : task.dispatch_ready ? 'ready'
+    : task.dispatch_running || integration || task.dispatch_reply_delivery ? 'running' : null
+  const run = task.dispatch_marker || (legacyState && {
+    state: legacyState, reply_delivery: task.dispatch_reply_delivery,
+    reply_interrupted: task.dispatch_reply_interrupted,
+  })
+  if (!run) return null
+  const { label, tone } = assignmentLabel({ ...run, integration })
+  return (
+    <span className="dispatch-tone dispatch-surface mt-1 inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium"
+          data-tone={tone}>{label}</span>
+  )
 }
 
 export default function TaskCard({ task, status, onOpen, indicatorAllowed = true,

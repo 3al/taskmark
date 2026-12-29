@@ -605,7 +605,7 @@ test('диспетчер обновляет живую очередь и объ�
   fireEvent.click(dialog.getByRole('button', { name: 'По ведущим' }))
   expect(dialog.getByText('План работ')).toBeTruthy()
   expect(dialog.queryByText(/2 исполнителя/)).toBeNull()
-  expect(dialog.getByText('1 на проверке')).toBeTruthy()
+  expect(dialog.getByText('1 готово к проверке')).toBeTruthy()
   expect(dialog.queryByText(/Неизвестно 1/)).toBeNull()
   expect(dialog.getByRole('button', { name: /Другой этап работы/ })).toBeTruthy()
   expect(dialog.getByText('1 агент работает')).toBeTruthy()
@@ -750,11 +750,11 @@ test('деления полосы называют состояние задач
   const bar = within(panel.getByRole('group', { name: 'Состояния задач прохода' }))
   const steps = bar.getAllByRole('button')
   expect(steps.map(step => step.getAttribute('aria-label'))).toEqual([
-    'TASK-003: Принята', 'TASK-009: На проверке', 'TASK-007: Лимит исчерпан',
+    'TASK-003: Принята', 'TASK-009: Готово к проверке', 'TASK-007: Лимит исчерпан',
     'TASK-012: Не взята', 'TASK-011: Не взята', 'TASK-004: Cancelled',
   ])
   fireEvent.pointerEnter(steps[1], mouse)
-  expect(hintText()).toBe('TASK-009 · На проверке')
+  expect(hintText()).toBe('TASK-009 · Готово к проверке')
   fireEvent.pointerLeave(steps[1], mouse)
   act(() => steps[2].focus())
   expect(hintText()).toBe('TASK-007 · Лимит исчерпан')
@@ -791,10 +791,10 @@ test('проход и диспетчер показывают состояние
   Object.assign(run, { display_state: 'interrupted', reply_delivery: 'delivered', reply_interrupted: true, detail: 'Связь прервалась.' })
   await act(async () => changed())
   expect(await bar.findByRole('button', { name: 'TASK-007: Ход прервался · Ответ передан' })).toBeTruthy()
-  expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
+  expect(panel.getByText(/1 остановка/)).toBeTruthy()
   expect(asks()).toBeNull()
   fireEvent.click(panel.getByRole('button', { name: /Другой этап работы/ }))
-  expect(panel.getByText('Ход прервался · Ответ передан')).toBeTruthy()
+  expect(panel.getByText('Ход прервался · Ответ передан', { selector: '.dispatcher-badge' }).dataset.tone).toBe('red')
   fireEvent.click(panel.getByRole('button', { name: /Проверить руководство/ }))
 
   Object.assign(run, { display_state: 'reply_failed', reply_delivery: 'failed', reply_interrupted: false, detail: 'Исполнитель не открыл чат.' })
@@ -802,15 +802,15 @@ test('проход и диспетчер показывают состояние
   await act(async () => changed())
   expect(await panel.findByText('Откройте чат исполнителя и отправьте ответ там.')).toBeTruthy()
   const pending = within(panel.getByRole('region', { name: 'Ждут вас' }))
-  expect(pending.getByRole('button', { name: /TASK-007.*Остановка/ })).toBeTruthy()
+  expect(pending.getByRole('button', { name: /TASK-007.*Ответ не доставлен/ })).toBeTruthy()
   expect(bar.getByRole('button', { name: 'TASK-007: Ответ не доставлен' })).toBeTruthy()
-  expect(panel.getByText(/1 требует внимания/)).toBeTruthy()
+  expect(panel.getByText(/1 остановка/)).toBeTruthy()
   expect(asks()).toBeNull()
 
   Object.assign(run, { display_state: 'question', reply_delivery: null, can_reply: true, question_version: 13 })
   run.participants[1].state = 'idle'
   await act(async () => changed())
-  expect(await bar.findByRole('button', { name: 'TASK-007: Ждёт вас' })).toBeTruthy()
+  expect(await bar.findByRole('button', { name: 'TASK-007: Нужен ваш ответ' })).toBeTruthy()
   fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
   expect(panel.getByText('Codex отклонил ответ')).toBeTruthy()
   expect(panel.getAllByRole('button', { name: 'Нужен ваш ответ' }).length).toBeGreaterThan(0)
@@ -857,7 +857,7 @@ test('законченный проход остаётся до приёмки �
   const names = () => panel.queryAllByRole('region', { name: /^Проход №/ }).map(item => item.getAttribute('aria-label'))
   expect(names()).toEqual(['Проход №20', 'Проход №19'])
   const old = within(panel.getByRole('region', { name: 'Проход №19' }))
-  expect(old.getByText('Все задачи сданы, ждут вашей проверки')).toBeTruthy()
+  expect(old.getByText('Все задачи готовы к проверке')).toBeTruthy()
   expect(old.getByText('Принято 1 из 2')).toBeTruthy()
   expect(old.getByRole('button', { name: /Другой этап работы/ })).toBeTruthy()
   expect(old.queryByRole('button', { name: /To Do/ })).toBeNull()
@@ -867,11 +867,10 @@ test('законченный проход остаётся до приёмки �
   p.queue = { total: 1, available: 1, stalled: 0, state: 'idle', tasks: [{ id: 'TASK-020', title: 'Чужая первая' }] }
   Object.assign(p.runs[1], { state: 'running', display_state: 'running' })
   await act(async () => changed())
-  expect(await old.findByText('Выдача закончена. В работе TASK-009')).toBeTruthy()
+  expect(await old.findByText('В работе', { selector: 'header .dispatch-tone' })).toBeTruthy()
   Object.assign(p.runs[1], { state: 'returning', display_state: 'limit_wait' })
   await act(async () => changed())
-  expect(await old.findByText('Выдача закончена. Ждёт доработки TASK-009')).toBeTruthy()
-  expect(old.getByText('Ждёт лимита')).toBeTruthy()
+  expect(await old.findByText('Ждёт лимита', { selector: 'header .dispatch-tone' })).toBeTruthy()
   expect(panel.queryByText(/Проход завершён/)).toBeNull()
   expect(names()).toEqual(['Проход №19'])
   expect(panel.queryByRole('button', { name: 'Только задачи прохода' })).toBeNull()
@@ -1509,7 +1508,7 @@ test('без поля ответа плашка открывает перепи�
   expect(thread().getByText('Да')).toBeTruthy()
   expect(dialog.queryByRole('textbox')).toBeNull()
   expect(document.activeElement).toBe(dialog.getByRole('region', { name: 'Диалог' }))
-  expect(dialog.getByText('Готово к проверке').closest('button')).toBeNull()
+  expect(dialog.getByText('Готово к проверке', { selector: '.dispatcher-badge' }).closest('button')).toBeNull()
 })
 
 // Текущий этап ждёт ответа, перед ним — заданное число пройденных
@@ -1858,14 +1857,14 @@ test('на открытой доске метка поручения сменя�
     },
   })
   await act(async () => { render(<App />) })
-  const dispatchLabels = /^(Есть вопрос|Агент работает|Готово к проверке|Ход остановился)$/
-  const visibleLabels = () => boardArea().queryAllByText(dispatchLabels).map(mark => mark.textContent.trim())
-  expect(visibleLabels()).toEqual(['Агент работает'])
+  const dispatchLabels = /^(Нужен ваш ответ|В работе|Готово к проверке|Ход остановился)$/
+  const visibleLabels = () => boardArea().queryAllByText(dispatchLabels, { selector: '.dispatch-tone' }).map(mark => mark.textContent.trim())
+  expect(visibleLabels()).toEqual(['В работе'])
 
   dispatch = { dispatch_running: true, dispatch_question: true }
   await act(async () => changed())
   expect(visibleLabels()).toHaveLength(1)
-  expect(boardArea().getByText('Есть вопрос')).toBeTruthy()
+  expect(boardArea().getByText('Нужен ваш ответ')).toBeTruthy()
 
   dispatch = { dispatch_running: true, dispatch_reply_delivery: 'delivered' }
   await act(async () => changed())
@@ -1878,7 +1877,7 @@ test('на открытой доске метка поручения сменя�
 
   dispatch = { dispatch_running: true }
   await act(async () => changed())
-  expect(visibleLabels()).toEqual(['Агент работает'])
+  expect(visibleLabels()).toEqual(['В работе'])
 
   status = 'testing'
   dispatch = { dispatch_ready: true }
@@ -1900,9 +1899,9 @@ test('превью показывает, у кого идёт интеграци
     }),
   })
   await act(async () => { render(<App />) })
-  const labels = /^(Есть вопрос|Агент работает|Идёт интеграция|Ждёт интеграции)$/
-  expect(boardArea().getAllByText(labels).map(mark => mark.textContent.trim().replace(/^\?/, '')))
-    .toEqual(['Идёт интеграция', 'Ждёт интеграции', 'Есть вопрос'])
+  const labels = /^(Нужен ваш ответ|В работе|Идёт интеграция|Ждёт интеграции)$/
+  expect(boardArea().getAllByText(labels, { selector: '.dispatch-tone' }).map(mark => mark.textContent))
+    .toEqual(['Идёт интеграция', 'Ждёт интеграции', 'Нужен ваш ответ'])
 })
 
 test('панель диспетчера называет место в очереди и объясняет, что происходит при интеграции', async () => {
@@ -1938,13 +1937,13 @@ test('метка остановки поручения исчезает неза
     },
   })
   await act(async () => { render(<App />) })
-  const dispatchLabels = /^(Есть вопрос|Агент работает|Готово к проверке|Ход остановился)$/
-  expect(boardArea().queryAllByText(dispatchLabels)).toHaveLength(1)
+  const dispatchLabels = /^(Нужен ваш ответ|В работе|Готово к проверке|Ход остановился)$/
+  expect(boardArea().queryAllByText(dispatchLabels, { selector: '.dispatch-tone' })).toHaveLength(1)
   expect(boardArea().getByText('Ход остановился')).toBeTruthy()
 
   dispatch = {}
   await act(async () => changed())
-  expect(boardArea().queryAllByText(dispatchLabels)).toHaveLength(0)
+  expect(boardArea().queryAllByText(dispatchLabels, { selector: '.dispatch-tone' })).toHaveLength(0)
   expect(boardArea().getByTitle('Ждёт: TASK-013')).toBeTruthy()
   expect(boardArea().getByTitle('Пауза: Ждём публикации')).toBeTruthy()
 })
@@ -2003,15 +2002,15 @@ test('метка выполнения поручения обновляется 
   })
   await act(async () => { render(<App />) })
   expect(boardArea().getByText('Поручение')).toBeTruthy()
-  expect(boardArea().queryByText('Агент работает')).toBeNull()
+  expect(boardArea().queryByText('В работе', { selector: '.dispatch-tone' })).toBeNull()
   running = true
   await act(async () => changed())
   const task = boardArea().getByRole('button', { name: /Поручение/ })
-  expect(within(task).getByText('Агент работает')).toBeTruthy()
-  expect(boardArea().getAllByText('Агент работает')).toHaveLength(1)
+  expect(within(task).getByText('В работе', { selector: '.dispatch-tone' })).toBeTruthy()
+  expect(boardArea().getAllByText('В работе', { selector: '.dispatch-tone' })).toHaveLength(1)
   running = false
   await act(async () => changed())
-  expect(boardArea().queryByText('Агент работает')).toBeNull()
+  expect(boardArea().queryByText('В работе', { selector: '.dispatch-tone' })).toBeNull()
 })
 
 test('готовность появляется на превью без перезагрузки и исчезает после проверки', async () => {
@@ -2185,6 +2184,115 @@ test('Ждут вас — вопрос, препятствие и сдачи п�
   await waitFor(() => expect(document.activeElement.tagName).toBe('TEXTAREA'))
 })
 
+test('все состояния совпадают по цвету на плашке, в сводке и в списке «Ждут вас»', async () => {
+  const { dashboard } = mockDispatcher()
+  const project = dashboard.projects[0]
+  const [sample] = project.runs
+  const cases = [
+    ['queued', 'В очереди на запуск', 'neutral', '1 ждёт'],
+    ['starting', 'Запускается', 'blue', '1 работает'],
+    ['running', 'В работе', 'blue', '1 работает'],
+    ['running', 'На доработке', 'blue', '1 работает', false, { revision: true }],
+    ['idle', 'Ждёт следующего шага', 'neutral', '1 ждёт'],
+    ['suspended', 'Приостановлено', 'neutral', '1 ждёт'],
+    ['returning', 'Ожидает доработки', 'neutral', '1 ждёт'],
+    ['return_failed', 'Доработка не началась', 'red', '1 остановка', true, { state: 'ready' }],
+    ['unknown', 'Состояние неизвестно', 'neutral', '1 ждёт'],
+    ['reconcile', 'Уточняем состояние', 'neutral', '1 ждёт'],
+    ['reconcile', 'Уточняем состояние', 'neutral', '1 ждёт', false, { next_probe: 2000000000 }],
+    ['question', 'Нужен ваш ответ', 'amber', '1 вопрос', true, { question: 'Продолжать?' }],
+    ['input', 'Ждёт ввода', 'amber', '1 требует внимания', true],
+    ['interrupted', 'Ход прервался', 'red', '1 остановка', true, { recovery: { owner: 'human' } }],
+    ['stopped', 'Ход остановлен', 'amber', '1 требует внимания', true, { recovery: { owner: 'human' } }],
+    ['limit', 'Лимит исчерпан', 'red-outline', '1 стоит: лимит исчерпан', false, { recovery: { owner: 'dispatcher' } }],
+    ['limit', 'Лимит · ждёт вас', 'amber', '1 требует внимания', true, { recovery: { owner: 'human' } }],
+    ['limit_wait', 'Ждёт лимита', 'red-outline', '1 стоит: лимит исчерпан'],
+    ['network', 'Ждёт сети', 'red-outline', '1 стоит: нет сети'],
+    ['obstacle', 'Есть препятствие', 'red', '1 остановка', true, { state: 'idle', obstacle: 'Нет доступа' }],
+    ['failed', 'Запуск остановлен', 'red', '1 остановка', true],
+    ['halted', 'Ход остановился', 'red', '1 остановка', true, { state: 'idle', detail: 'Работа не запустилась' }],
+    ['reply_failed', 'Ответ не доставлен', 'red', '1 остановка', true, { reply_delivery: 'failed' }],
+    ['ready', 'Готово к проверке', 'green', '1 готово к проверке', true],
+    ['working', 'В работе', 'blue', '1 работает'],
+    ['waiting', 'Ждёт ответа', 'amber', '1 вопрос', true, { question: 'Продолжать?' }],
+    ['running', 'Идёт интеграция', 'blue', '1 работает', false, { integration: { state: 'active' } }],
+    ['running', 'Ждёт интеграции', 'neutral', '1 ждёт', false, { integration: { state: 'waiting' } }],
+    ['place', 'Ждёт TASK-007', 'neutral', '1 ждёт', false, { waits: { kind: 'place', task_id: 'TASK-007' } }],
+    ['reply_pending', 'Ответ ожидает доставки', 'neutral', '1 ждёт', false, { reply_delivery: 'pending' }],
+    ['running', 'Ответ передан', 'blue', '1 работает', false, { reply_delivery: 'delivered' }],
+  ]
+  project.runs = cases.map(([state, , , , , fields], index) => ({
+    ...sample, run_id: 100 + index, task_id: `TASK-${100 + index}`, title: `Работа №${index + 1}`,
+    state, display_state: state, question: null, can_reply: false, ...fields,
+    participants: [{ ...sample.participants[0], session_id: `lead-${index}`, name: `Ведущий №${index + 1}` }],
+  }))
+
+  const panel = await openDispatcher()
+  fireEvent.click(panel.getByText('По ведущим'))
+  const waiting = within(panel.getByRole('region', { name: 'Ждут вас' }))
+  for (const [index, [, label, tone, count, inWaiting]] of cases.entries()) {
+    const run = project.runs[index]
+    const row = panel.getByRole('button', { name: new RegExp(run.task_id), pressed: index === 0 })
+      .closest('.dispatcher-assignment')
+    const badge = within(row).getByText(label)
+    expect(badge.dataset.tone, run.title).toBe(tone)
+    const summary = row.closest('.dispatcher-leader').querySelector('.dispatcher-leader-count')
+    expect(within(summary).getByText(count).closest('[data-tone]').dataset.tone, run.title).toBe(tone)
+    const entry = waiting.queryByRole('button', { name: new RegExp(run.task_id) })
+    if (inWaiting) expect(within(entry).getByText(label).dataset.tone, run.title).toBe(tone)
+    else expect(entry, run.title).toBeNull()
+  }
+})
+
+test('сводка объединяет простой по причине и сроку, отмена лимита требует действия', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const project = dashboard.projects[0]
+  const [sample] = project.runs
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 31, 23, 50).getTime())
+  const today = new Date(2026, 11, 31, 23, 59, 41).getTime() / 1000
+  const after = days => new Date(2026, 11, 31 + days, 0, 10, 59).getTime() / 1000
+  const limit = { state: 'idle', question: null, display_state: 'limit', recovery: { owner: 'dispatcher' } }
+  project.runs = [
+    { ...limit, limit_until: today, next_probe: today },
+    { ...limit, display_state: 'limit_wait', waits: { kind: 'limit', until: today } },
+    ...[1, 2, 5, 21].map(days => ({ ...limit, limit_until: after(days), next_probe: after(days) })),
+    { ...limit, limit_until: null, next_probe: today },
+    { ...limit, display_state: 'network', recovery: null, next_probe: today },
+  ].map((fields, index) => ({ ...sample, run_id: 100 + index, task_id: `TASK-${100 + index}`, ...fields }))
+
+  try {
+    const panel = await openDispatcher()
+    fireEvent.click(panel.getByText('По ведущим'))
+    const summary = within(panel.getByText('План работ').closest('summary'))
+    const rows = () => summary.queryAllByText(/стоит:|стоят:/).map(label => {
+      const group = label.closest('[data-tone]')
+      expect(group.dataset.tone).toBe('red-outline')
+      return [label.textContent, group.querySelector('.dispatcher-leader-stop-time')?.textContent]
+    })
+    expect(rows()).toEqual([
+      ['2 стоят: лимит исчерпан', 'вернётся в 23:59'],
+      ['1 стоит: лимит исчерпан', 'вернётся завтра в 00:10'],
+      ['1 стоит: лимит исчерпан', 'вернётся 02.01 в 00:10, через 2 дня'],
+      ['1 стоит: лимит исчерпан', 'вернётся 05.01 в 00:10, через 5 дней'],
+      ['1 стоит: лимит исчерпан', 'вернётся 21.01 в 00:10, через 21 день'],
+      ['1 стоит: лимит исчерпан', undefined],
+      ['1 стоит: нет сети', 'повтор в 23:59'],
+    ])
+    fireEvent.click(panel.getByRole('button', { name: /TASK-105/, pressed: false }))
+    expect(within(panel.getByRole('article')).getByText('Проверка и продолжение 21.01 в 00:10, через 21 день.')).toBeTruthy()
+
+    expect(panel.queryByRole('region', { name: 'Ждут вас' })).toBeNull()
+    Object.assign(project.runs[0], { recovery: { owner: 'human' }, limit_until: null, next_probe: null })
+    await act(async () => changed())
+    const waiting = within(await panel.findByRole('region', { name: 'Ждут вас' }))
+    expect(waiting.getByText('Лимит · ждёт вас').dataset.tone).toBe('amber')
+    expect(summary.getByText('1 требует внимания').closest('[data-tone]').dataset.tone).toBe('amber')
+    expect(rows()[0]).toEqual(['1 стоит: лимит исчерпан', 'вернётся в 23:59'])
+  } finally {
+    vi.restoreAllMocks()
+  }
+})
+
 test.each(['По задачам', 'По ведущим'])('%s: отдельные поручения меняют порядок без потери выбора', async grouping => {
   const { dashboard, changed } = mockDispatcher()
   const p = dashboard.projects[0]
@@ -2221,21 +2329,21 @@ test('Остановку разбирает ведущий, затем ожид�
 })
 
 test.each([
-  ['сдача', { state: 'ready' }, 'На проверке'],
-  ['неудачный возврат', { state: 'ready', display_state: 'return_failed' }, 'Остановка'],
-  ['вопрос', { question: 'Продолжать?', display_state: 'question' }, 'Вопрос'],
-  ['ответ не доставлен', { question: 'Продолжать?', reply_delivery: 'failed', display_state: 'reply_failed' }, 'Остановка'],
+  ['сдача', { state: 'ready' }, 'Готово к проверке'],
+  ['неудачный возврат', { state: 'ready', display_state: 'return_failed' }, 'Доработка не началась'],
+  ['вопрос', { question: 'Продолжать?', display_state: 'question' }, 'Нужен ваш ответ'],
+  ['ответ не доставлен', { question: 'Продолжать?', reply_delivery: 'failed', display_state: 'reply_failed' }, 'Ответ не доставлен'],
   ['прерывание с ведущим', { display_state: 'interrupted', recovery: { owner: 'lead' } }, null],
-  ['прерывание без ведущего', { display_state: 'interrupted', recovery: { owner: 'human' } }, 'Остановка'],
+  ['прерывание без ведущего', { display_state: 'interrupted', recovery: { owner: 'human' } }, 'Ход прервался'],
   ['лимит', { display_state: 'limit', recovery: { owner: 'dispatcher', reason: 'limit' } }, null],
   ['сеть', { display_state: 'network', waits: { kind: 'network' } }, null],
   ['очередь интеграции', { integration: { state: 'waiting', position: 2 } }, null],
   ['ожидает доработки', { state: 'returning' }, null],
   ['пауза', { state: 'suspended' }, null],
-  ['неудачный запуск', { state: 'failed', detail: 'Не запущено' }, 'Остановка'],
+  ['неудачный запуск', { state: 'failed', detail: 'Не запущено' }, 'Запуск остановлен'],
   ['403 после сверки', { state: 'failed', detail: '403 Forbidden: Access denied',
-    last_probe: 1000, next_probe: null }, 'Остановка'],
-  ['запрос разрешения', { state: 'input', recovery: { owner: 'human', reason: 'approval' } }, 'Остановка'],
+    last_probe: 1000, next_probe: null }, 'Запуск остановлен'],
+  ['запрос разрешения', { state: 'input', recovery: { owner: 'human', reason: 'approval' } }, 'Ждёт ввода'],
 ])('Ждут вас — состояние: %s', async (_, fields, label) => {
   const { dashboard } = mockDispatcher()
   const p = dashboard.projects[0]
@@ -2246,8 +2354,8 @@ test.each([
   expect(within(list).getByText(label)).toBeTruthy()
   if (fields.display_state === 'return_failed') {
     fireEvent.click(panel.getByText('По ведущим'))
-    expect(panel.getByText('1 требует внимания')).toBeTruthy()
-    expect(panel.queryByText('1 на проверке')).toBeNull()
+    expect(panel.getByText('1 остановка')).toBeTruthy()
+    expect(panel.queryByText('1 готово к проверке')).toBeNull()
   }
 })
 
