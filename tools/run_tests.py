@@ -19,6 +19,9 @@
 - тест, собранный дважды: об этом прогон сообщает сразу и тесты не запускает;
 - прогон набора дольше бюджета.
 
+Фоновый прогон о долгом тесте и превышении бюджета только предупреждает: он идёт с
+низким приоритетом на занятой машине.
+
 Причины провала повторяются в самом конце вывода.
 
 Соседние процессы замедляют друг друга, поэтому тест дольше порога в конце
@@ -502,14 +505,15 @@ def check(args, state: Run, root: Path, shared: Path | None) -> int:
     if over:
         print(f"Перемеряю в одиночку: {len(over)}", flush=True)
         confirmed, state.total = [], 0
-        for name in sorted(over, key=state.times.get, reverse=True):
+        for number, name in enumerate(sorted(over, key=state.times.get, reverse=True), 1):
             again: dict[str, float] = {}
             state.execute([[name]], 1, again)
             state.times[name] = min(state.times[name], again.get(name, state.times[name]))
             if state.times[name] > args.slow:
                 confirmed.append(name)
-            if len(confirmed) == CONFIRM:
-                break  # исход уже ясен, остальные покажет следующий прогон
+            if len(confirmed) == CONFIRM and number < len(over):
+                print(f"Остальные не перемерены: {len(over) - number}", flush=True)
+                break  # этих достаточно, остальные покажет следующий прогон
         over = confirmed
     late = not args.names and elapsed > args.budget
     if commit and state.links:
@@ -529,7 +533,7 @@ def check(args, state: Run, root: Path, shared: Path | None) -> int:
         print(f"\nПредупреждение: полный набор занял {elapsed:.0f} с, ориентир {args.budget:g} с.")
         late = False
     report(args, state, tests, over, late, elapsed)
-    return int(bool(state.failures or over or late))
+    return int(bool(state.failures or late or over and not args.background))
 
 
 def clean_commit(root: Path, background: bool) -> str | None:
@@ -611,7 +615,7 @@ def report(args, state: Run, tests: dict, over: list, late: bool, elapsed: float
         for reason, count in Counter(state.skips.values()).most_common():
             print(f"  {count:4}  {reason}")
     if over:
-        print(f"\nДОЛГИЕ ТЕСТЫ: {len(over)}, порог {args.slow:g} с")
+        print(f"\n{'Предупреждение, долгие тесты' if args.background else 'ДОЛГИЕ ТЕСТЫ'}: {len(over)}, порог {args.slow:g} с")
         for name in over:
             print(f"  {state.times[name]:6.2f} с  {name}")
         print('  Удешевите подготовку. Если цена неустранима, пометьте тест: @slow("почему он дорог"),\n'
@@ -627,15 +631,15 @@ def report(args, state: Run, tests: dict, over: list, late: bool, elapsed: float
     if args.timings:
         args.timings.write_text(json.dumps(state.times, ensure_ascii=False, indent=1), encoding="utf-8")
     failed = len({name for name, _ in state.failures})
-    bad = state.failures or over or late
+    slow = [] if args.background else over
+    bad = state.failures or slow or late
     print(f"\n{'ПРОГОН ПРОВАЛЕН' if bad else 'ПРОГОН УСПЕШЕН'}: тестов {len(state.times)}, упало {failed}, "
           f"пропущено {len(state.skips)}, долгих {len(over)}. "
           f"Время {elapsed:.0f} с, сумма по тестам {sum(state.times.values()):.0f} с.")
     if bad:
         reasons = {name: gist(text) for name, text in reversed(state.failures)}
         lines = causes("Упали", [f"{name}: {why}" for name, why in reasons.items()]) if reasons else []
-        if over:
-            lines += [f"Тест дольше {args.slow:g} с: {name}, {state.times[name]:.2f} с" for name in over]
+        lines += [f"Тест дольше {args.slow:g} с: {name}, {state.times[name]:.2f} с" for name in slow]
         if late:
             top = sorted(state.times, key=state.times.get, reverse=True)[:3]
             lines += [f"Прогон занял {elapsed:.0f} с, бюджет {args.budget:g} с. Самые дорогие тесты:",
@@ -659,6 +663,30 @@ def project_python() -> Path | None:
         pass
     inner = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     return next((path for root in roots if (path := root / "taskboard/.venv" / inner).is_file()), None)
+
+
+def use_direct_git() -> None:
+    """Запускать в тестах сам Git, а не посредника из `Git\\cmd`: тот поднимает его вторым процессом, 28 мс вместо 17.
+
+    Прямого Git нет или нашёлся не весь — PATH остаётся прежним.
+    """
+    found = shutil.which("git") if os.name == "nt" else None
+    if found is None:
+        return
+    try:
+        # Ответ вида <Git>/mingw64/libexec/git-core, имя средней папки зависит от сборки
+        done = subprocess.run([found, "--exec-path"], stdin=subprocess.DEVNULL, capture_output=True,
+                              encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    system = Path(done.stdout.strip()).parent.parent
+    # Папку usr/bin посредник добавляет сам, без неё не работает `git push`
+    direct, helpers = system / "bin", system.parent / "usr/bin"
+    if done.returncode or not (direct / "git.exe").is_file() or not helpers.is_dir() or Path(found).parent == direct:
+        return
+    folders = os.environ["PATH"].split(os.pathsep)
+    place = next((at for at, folder in enumerate(folders) if folder and Path(folder) == Path(found).parent), 0)
+    os.environ["PATH"] = os.pathsep.join([*folders[:place], str(direct), *folders[place:], str(helpers)])
 
 
 def main() -> int:
@@ -685,6 +713,7 @@ def main() -> int:
         if python is None or Path(sys.executable).resolve() == python.resolve():
             parser.error("нет окружения taskboard/.venv, один раз запустите taskboard.py")
         return subprocess.call([str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    use_direct_git()
     with tempfile.TemporaryDirectory(prefix="taskmark-run-", ignore_cleanup_errors=True) as scratch:
         # Кэш Python в рабочей копии мешал бы её уборке после приёмки
         os.environ["PYTHONPYCACHEPREFIX"] = str(Path(scratch) / "pycache")
