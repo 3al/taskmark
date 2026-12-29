@@ -92,6 +92,7 @@ test('Сборка обновилась один раз на вкладку до
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   setTabProject(null)
   window.history.replaceState(null, '', window.location.pathname)
@@ -244,32 +245,53 @@ test.each([
   expect(panel.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
 })
 
-test('лимит после ответа показывает только актуальную проверку и подробности события', async () => {
+test.each([
+  [0, 'в 18:17'],
+  [1, 'завтра в 18:17'],
+  [4, '02.01 в 18:17, через 4 дня'],
+])('ожидание лимита называет известный срок один раз (%i дней)', async (days, when) => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects[0].runs[0]
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 29, 16, 0).getTime())
+  const until = new Date(2026, 11, 29 + days, 18, 17).getTime() / 1000
   Object.assign(run, { state: 'idle', display_state: 'limit', question: null,
-    detail: 'Лимит ещё не восстановлен. Ожидаемое восстановление — 05:20.',
-    last_probe: 1000, next_probe: 2000000000, recovery: { id: 414, reason: 'limit' },
+    detail: 'Лимит ещё не восстановлен. Ожидаемое восстановление — 29.12.2026 18:17:00.',
+    limit_until: until, last_probe: 1000, next_probe: until, recovery: { id: 414, reason: 'limit' },
     events: [{ id: 414, stage: 'revision', kind: 'recovery_limit', important: true,
       role: 'service', source: 'Диспетчер', text: 'Лимит исчерпан. Восстановление — 03:00.',
       details: 'Usage limit reached.' }] })
   const panel = await openDispatcher()
-  expect(panel.getByText(/Лимит ещё не восстановился/)).toBeTruthy()
-  expect(panel.queryByText(/Ждём восстановления лимита/)).toBeNull()
-  expect(panel.getByText(/Проверка и продолжение/).textContent).toContain(new Date(2000000000000).toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' }))
-  expect(panel.getByRole('button', { name: 'Отменить автопродолжение' })).toBeTruthy()
+  const assignment = within(panel.getByRole('article'))
+  const text = assignment.getByText(`Лимит вернётся ${when}, затем работа продолжится сама.`)
+  expect(assignment.getAllByText(/18:17/)).toEqual([text])
+  expect(text.nextElementSibling).toBe(assignment.getByRole('button', { name: 'Отменить автопродолжение' }))
   const details = panel.getByText('Usage limit reached.').closest('details')
   expect(details.open).toBe(false)
   fireEvent.click(panel.getByText('Подробности'))
   expect(details.open).toBe(true)
 })
 
-test('ожидание лимита можно отменить в поручении диспетчера', async () => {
+test('ожидание лимита с неизвестным сроком называет следующую проверку', async () => {
   const { dashboard } = mockDispatcher()
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 29, 17, 0).getTime())
+  Object.assign(dashboard.projects[0].runs[0], {
+    question: null, display_state: 'limit', state: 'idle', detail: 'Лимит исчерпан. Срок неизвестен.',
+    next_probe: new Date(2026, 11, 29, 17, 30).getTime() / 1000,
+    recovery: { id: 33, reason: 'limit', owner: 'dispatcher' },
+  })
+  const panel = await openDispatcher()
+  const assignment = within(panel.getByRole('article'))
+  const text = assignment.getByText('Когда вернётся лимит, неизвестно. Следующая проверка в 17:30.')
+  expect(assignment.getAllByText(/17:30/)).toEqual([text])
+  expect(text.nextElementSibling).toBe(assignment.getByRole('button', { name: 'Отменить автопродолжение' }))
+})
+
+test('ожидание лимита можно отменить в поручении диспетчера', async () => {
+  const { dashboard, changed } = mockDispatcher()
   const run = dashboard.projects[0].runs[0]
   Object.assign(run, { state: 'idle', display_state: 'limit', question: null,
-    detail: 'Лимит исчерпан. Недельный лимит', next_probe: 2000000000,
-    recovery: { id: 33, reason: 'limit' } })
+    detail: 'Лимит исчерпан. Ожидаемое восстановление — 29.12.2026 18:17:00.',
+    limit_until: 2000000000, next_probe: 2000000000, recovery: { id: 33, reason: 'limit', owner: 'dispatcher' } })
   const fallback = fetch.getMockImplementation()
   let sent
   fetch.mockImplementation(async (url, options) => {
@@ -280,11 +302,36 @@ test('ожидание лимита можно отменить в поруче�
     return fallback(url, options)
   })
   const panel = await openDispatcher()
-  expect(panel.getByText(/Недельный лимит/)).toBeTruthy()
-  expect(panel.getByText(/Проверка и продолжение/)).toBeTruthy()
-  fireEvent.click(panel.getByRole('button', { name: 'Отменить автопродолжение' }))
-  await panel.findByText(/Автопродолжение отменено/)
+  const assignment = within(panel.getByRole('article'))
+  expect(assignment.getByText(/^Лимит вернётся/)).toBeTruthy()
+  fireEvent.click(assignment.getByRole('button', { name: 'Отменить автопродолжение' }))
+  const manual = 'Автопродолжение отменено. Попросите ведущего продолжить задачу.'
+  await assignment.findByText(manual)
   expect(sent).toEqual({ run_id: 7, event_id: 33 })
+  Object.assign(run, {
+    detail: run.detail + ' Автопродолжение отменено.', limit_until: null, next_probe: null,
+    recovery: { ...run.recovery, owner: 'human' },
+  })
+  await act(async () => changed())
+  expect(assignment.getAllByText(manual)).toHaveLength(1)
+  expect(assignment.getByText('Лимит · ждёт вас', { selector: 'header *' })).toBeTruthy()
+  expect(assignment.queryByText(/18:17|Лимит вернётся|Следующая проверка/)).toBeNull()
+  expect(assignment.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
+})
+
+test('при ожидании сети причина и время следующей попытки в одном предложении', async () => {
+  const { dashboard } = mockDispatcher()
+  vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 29, 17, 0).getTime())
+  Object.assign(dashboard.projects[0].runs[0], {
+    question: null, display_state: 'network', state: 'idle', waits: { kind: 'network' },
+    detail: 'Claude Code не запустился. Ошибка прокси: 502 Bad Gateway. Следующая попытка в 17:30.',
+    next_probe: new Date(2026, 11, 29, 17, 30).getTime() / 1000,
+  })
+  const panel = await openDispatcher()
+  const assignment = within(panel.getByRole('article'))
+  const text = assignment.getByText('После сбоя сети запуск повторится в 17:30.')
+  expect(assignment.getAllByText(/17:30/)).toEqual([text])
+  expect(assignment.queryByRole('button', { name: 'Отменить автопродолжение' })).toBeNull()
 })
 
 test('панель показывает ожидание доработки и причину неудавшегося возврата', async () => {
@@ -2635,7 +2682,7 @@ test('сводка объединяет простой по причине и с
       ['1 стоит: нет сети', 'повтор в 23:59'],
     ])
     fireEvent.click(panel.getByRole('button', { name: /TASK-105/, pressed: false }))
-    expect(within(panel.getByRole('article')).getByText('Проверка и продолжение 21.01 в 00:10, через 21 день.')).toBeTruthy()
+    expect(within(panel.getByRole('article')).getByText('Лимит вернётся 21.01 в 00:10, через 21 день, затем работа продолжится сама.')).toBeTruthy()
 
     expect(panel.queryByRole('region', { name: 'Ждут вас' })).toBeNull()
     Object.assign(project.runs[0], { recovery: { owner: 'human' }, limit_until: null, next_probe: null })

@@ -3815,15 +3815,12 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
             run["executor"] = store.executor_label(record)
         if active:
             run["recovery"] = record["recovery"]
-            if (record["recovery"] or {}).get("reason") == "limit" and not run["waits"]:
-                # Срок и управление ожиданием относятся только к панели диспетчера.
-                run.update(detail="Лимит исчерпан.", next_probe=None, last_probe=None)
-                run["recovery"] = {**record["recovery"], "text": run["detail"],
-                                   "next_step": "Откройте поручение в диспетчере."}
         run.update(controls)
         run.update(reply_delivery_view(record))
         if run["state"] != "closed":
             run["display_state"] = display_state(record, run.get("reply_delivery"))
+        if run.get("display_state") == "limit":
+            run["limit_until"] = dispatch_limits.known_until(record)
         if run.get("display_state") == "running":
             with store.connection() as db:
                 run["revision"] = store._return_begun(db, record)

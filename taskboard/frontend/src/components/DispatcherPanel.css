@@ -510,6 +510,12 @@
 .dispatcher-task-attention:empty { display: none; }
 .dispatcher-task-attention summary { cursor: pointer; }
 .dispatcher-task-attention p { flex: 1 1 150px; max-height: 4.35em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dispatcher-task-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+.dispatcher-task-wait > p { flex: 0 1 auto; }
+.dispatcher-task-wait > [role="alert"] { flex-basis: 100%; }
+@media (max-width: 650px) {
+  .dispatcher-task-wait > p { flex-basis: 100%; }
+}
 
 .dispatcher-block { margin-top: 20px; }
 .dispatcher-progress { container-type: inline-size; }

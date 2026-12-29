@@ -782,6 +782,41 @@ test('при подтверждённом лимите виден срок бе�
 })
 
 test.each([
+  ['известный срок', { limit_until: true }, 'Лимит вернётся в 17:30, затем работа продолжится сама.'],
+  ['неизвестный срок', { limit_until: false }, 'Когда вернётся лимит, неизвестно. Следующая проверка в 17:30.'],
+  ['лимит отменён', { cancelled: true }, 'Автопродолжение отменено. Попросите ведущего продолжить задачу.'],
+  ['сбой сети', { network: true }, 'После сбоя сети запуск повторится в 17:30.'],
+])('в блоке поручения в карточке одно пояснение ожидания: %s', async (_, mode, expected) => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(new Date(2026, 11, 29, 17, 0).getTime())
+  try {
+    const due = new Date(2026, 11, 29, 17, 30).getTime() / 1000
+    const detail = mode.limit_until || mode.cancelled
+      ? 'Лимит исчерпан. Ожидаемое восстановление — 29.12.2026 17:30:00.'
+      : 'Лимит исчерпан. Срок неизвестен.'
+    const dispatch = mode.network ? {
+      state: 'idle', display_state: 'network', harness: 'claude', waits: { kind: 'network' }, next_probe: due,
+      detail: 'Не удалось подключиться. Следующая попытка в 17:30.',
+    } : {
+      state: 'idle', display_state: 'limit', harness: 'codex',
+      next_probe: mode.cancelled ? null : due, limit_until: mode.limit_until ? due : null,
+      detail: detail + (mode.cancelled ? ' Автопродолжение отменено.' : ''),
+      recovery: { reason: 'limit', owner: mode.cancelled ? 'human' : 'dispatcher',
+        next_step: 'После восстановления лимита диспетчер продолжит поручение.' },
+    }
+    fetch.mockImplementation(async url => ({
+      ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
+    }))
+    open()
+    if (!mode.cancelled) await expandSection()
+    const text = await screen.findByText(expected)
+    expect(screen.queryAllByText(/17:30/)).toEqual(mode.cancelled ? [] : [text])
+    expect(screen.queryByText(dispatch.recovery?.next_step || /Не удалось подключиться/)).toBeNull()
+  } finally {
+    now.mockRestore()
+  }
+})
+
+test.each([
   ['Ждёт лимита', { kind: 'limit' }, 'Доработка начнётся после восстановления лимита Claude Code, ожидается 25.12.2026 22:50.'],
   ['Ждёт сети', { kind: 'network' }, 'Claude Code не запустился. Ошибка прокси: 502 Bad Gateway. Следующая попытка в 23:07.'],
   ['Ждёт TASK-414', { kind: 'place', task_id: 'TASK-414' }, 'Продолжится после TASK-414.'],
