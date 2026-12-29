@@ -70,17 +70,52 @@ class Input:
 
 
 MODEL = "claude-test"
+EFFORT = ""
+JOURNAL = None  # Переписка в профиле среды. Уровень и полный расход ответа есть только в ней.
+SPENT = []  # Расход ответов, по которым ещё не было итога.
+
+
+def respond(*content, **extra):
+    message = {"role": "assistant", "id": f"msg-{time.time_ns()}", "model": MODEL, "content": list(content),
+               "usage": {"input_tokens": 2, "cache_read_input_tokens": 100, "output_tokens": 40}}
+    SPENT.append(message["usage"])
+    late = (JOURNAL.parents[2] / "late").exists()  # Журнал среда дописывает не сразу.
+    with (JOURNAL.with_suffix(".late") if late else JOURNAL).open("a", encoding="utf-8") as journal:
+        journal.write(json.dumps({"type": "assistant", "isSidechain": False, "timestamp": now(), "message": message,
+                                  **({"effort": EFFORT} if EFFORT else {})}, ensure_ascii=False) + "\n")
+    emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", timestamp=now(),
+         message={**message, "usage": {**message["usage"], "output_tokens": 1}}, **extra)
+
+
+def conclude(home, transcript, history, **fields):
+    """Итог: расход с прошлого итога и счётчик всей сессии."""
+    names = {"input_tokens": "inputTokens", "cache_read_input_tokens": "cacheReadInputTokens",
+             "output_tokens": "outputTokens"}
+    usage = {name: sum(item[name] for item in SPENT) for name in names}
+    models = {MODEL: {new: usage[name] for name, new in names.items()}}
+    if (home / "helper").exists():
+        models["claude-haiku-5-5"] = {"inputTokens": 7, "outputTokens": 9}
+    history[-1].setdefault("spent", []).append(models)
+    total = {}
+    for spent in (one for item in history for one in item.get("spent", ())):
+        for model, numbers in spent.items():
+            known = total.setdefault(model, {"contextWindow": 200000})
+            for name, value in numbers.items():
+                known[name] = known.get(name, 0) + value
+    save(transcript, history)  # До итога: после него тест уже читает файл.
+    changed = json.loads((home / "changed").read_text("utf-8")) if (home / "changed").exists() else {}
+    emit(**{"type": "result", "subtype": "success", "written_at": now(), "modelUsage": total,
+            "usage": {**usage, "iterations": SPENT[-1:]}, "model_usage_since_last_result": models,
+            "subagent_stats": {"spawned": int("claude-haiku-5-5" in models)}, **fields, **changed})
+    SPENT.clear()
 
 
 def say(text, **extra):
-    emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", message={
-        "role": "assistant", "model": MODEL, "content": [{"type": "text", "text": text}]}, **extra)
+    respond({"type": "text", "text": text}, **extra)
 
 
 def tool(uid, command, name="Bash"):
-    emit(type="assistant", parent_tool_use_id=None, uuid=f"{time.time_ns()}", timestamp=now(), message={
-        "role": "assistant", "model": "claude-test",
-        "content": [{"type": "tool_use", "id": uid, "name": name, "input": {"command": command}}]})
+    respond({"type": "tool_use", "id": uid, "name": name, "input": {"command": command}})
 
 
 def tool_result(uid):
@@ -90,7 +125,7 @@ def tool_result(uid):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    global MODEL
+    global MODEL, EFFORT, JOURNAL
     args = sys.argv[1:]
     home = Path(os.environ["FAKE_CLAUDE_HOME"])
     asked = args[args.index("--model") + 1] if "--model" in args else ""
@@ -128,6 +163,10 @@ def main():
     if resume != transcript.exists():
         sys.exit("No conversation found" if resume else "Session ID is already in use")
     history = json.loads(transcript.read_text("utf-8")) if resume else []
+    JOURNAL = home / "projects/copy" / f"{session}.jsonl"
+    JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+    EFFORT = (args[args.index("--effort") + 1] if "--effort" in args
+              else (home / "effort").read_text("utf-8") if (home / "effort").exists() else "")
 
     def replay():
         emit(type="user", message=message["message"], session_id=session, uuid=uid, isReplay=True)
@@ -141,11 +180,16 @@ def main():
         return
     lifecycle("queued")
     lifecycle("started")
-    emit(type="system", subtype="init", session_id=session, model=requested, cwd=os.getcwd(), tools=tools)
+    emit(type="system", subtype="init", session_id=session, model=requested, cwd=os.getcwd(), tools=tools,
+         claude_code_version="2.1.354", memory_paths={"auto": str(JOURNAL.with_name("memory"))})
     history.append({"uuid": uid, "text": text, "cwd": os.getcwd(), "args": args, "env": dict(os.environ)})
     save(transcript, history)
     replay()
     sys.stdout.write("посторонняя строка\n")
+    for used in (.1, .25):
+        window = {"utilization": used, "resetsAt": 4102444800, "status": "allowed"}
+        emit(type="rate_limit_event", rate_limit_info=json.loads((home / "limits").read_text("utf-8"))
+             if (home / "limits").exists() else {"status": "allowed", "unifiedWindows": {"five_hour": window}})
     if asked and ("no-such" in asked or (home / "withdrawn").exists() and (home / "withdrawn").read_text() == asked):
         answer = f"There's an issue with the selected model ({asked})."
         emit(type="assistant", error="model_not_found", parent_tool_use_id=None, message={
@@ -224,10 +268,8 @@ def main():
         if (home / "helper").exists():  # Вложенный агент работает на своей модели.
             emit(type="assistant", parent_tool_use_id="agent-1", message={
                 "role": "assistant", "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "нашёл"}]})
-        emit(type="assistant", message={"role": "assistant", "model": MODEL,
-                                        "content": [{"type": "text", "text": answer}]})
-    emit(type="result", subtype="success", is_error=error, session_id=session, result=answer,
-         permission_denials=denied)
+        say(answer)
+    conclude(home, transcript, history, is_error=error, session_id=session, result=answer, permission_denials=denied)
     lifecycle("completed")
     # Как и настоящая среда: сообщение, не успевшее в ход, начинает следующий в том же процессе.
     while not later.closed or later.waiting:
@@ -235,7 +277,7 @@ def main():
             later.take(history)
             save(transcript, history)
             say("ответ на опоздавшее")
-            emit(type="result", subtype="success", is_error=False, session_id=session, result="ответ на опоздавшее")
+            conclude(home, transcript, history, is_error=False, session_id=session, result="ответ на опоздавшее")
         time.sleep(.01)
 
 

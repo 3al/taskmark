@@ -7,7 +7,7 @@ ID сообщения вычисляется из сессии и текста. 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import time
@@ -18,6 +18,8 @@ from backend.agents import (Activity, Address, Checking, Choice, LaunchFailed, M
                             Snapshot, Turn, Unavailable, consultation_input, message_origin)
 from backend.agents.agent_process import locked, read_json, write_json
 from backend.agents.claude import RUNNING, Added, Claude
+from backend.agents import claude_usage
+from backend.agents.journal import TurnUsage
 
 RULES_SUFFIX = (
     "\n\n"
@@ -128,6 +130,7 @@ class ClaudeExecutor:
     def __init__(self, agent: Claude | None = None):
         self.agent = agent or Claude()
         self._awake: set[str] = set()  # Закрытые чаты, которые разрешено продолжить в фоне.
+        self._journals = claude_usage.Journals()
 
     @staticmethod
     def trusted(root: Path) -> bool:
@@ -211,7 +214,7 @@ class ClaudeExecutor:
             except (OSError, TimeoutError):
                 pass  # Чат как раз открывается или пишет. Следующий опрос повторит сверку.
         base = self.agent.snapshot(address)
-        found, model, requested = [], None, None
+        found = []
         for mid, state in base.messages.items():
             attempts = sorted((folder / "messages" / mid).glob("[0-9]*"))
             try:
@@ -228,7 +231,7 @@ class ClaudeExecutor:
             if state.stage == "not_started" and state.reason in {"network", "choice", "limit"}:
                 saved = read_json(folder / "messages" / mid / "message.json")
                 unsent = saved["text"].removesuffix(RULES_SUFFIX)
-            found.append((moment, (state.model, state.requested), ClaudeTurn(
+            found.append((moment, (state.model, state.requested, None), ClaudeTurn(
                 unsent=unsent,
                 id=mid, state="running" if state.stage in RUNNING else _TURN_STATES[state.stage],
                 limit=state.reason == "limit", network=state.reason == "network", cause=cause, declined=bool(state.denied),
@@ -242,16 +245,24 @@ class ClaudeExecutor:
             state = item.get("state") or ("running" if chat.get("busy") and chat.get("turn") == path.stem
                                           else "interrupted")
             answer = item.get("answer") or ""
-            found.append((item.get("started", 0), (item.get("model"), None), ClaudeTurn(
+            found.append((item.get("started", 0), (item.get("model"), None, item.get("effort") or None), ClaudeTurn(
                 id=path.stem, state=state, answered=bool(answer), answer=answer)))
         found.sort(key=lambda item: item[0])
-        for _, names, _ in found:
-            model, requested = names if names[0] else (model, requested)
+        model = requested = effort = None
+        named = next((index for index in reversed(range(len(found))) if found[index][1][0]), None)
+        if named is not None:
+            moment, (model, requested, effort), turn = found[named]
+            if turn.id in base.messages:  # Уровень фонового хода называет только журнал переписки.
+                answer = self._journals.last(address.session, folder)
+                if answer and answer.at >= moment:
+                    effort = answer.effort
+                elif answer and turn.state == "running":
+                    found[named] = moment, found[named][1], replace(turn, named=False)
         return ClaudeSnapshot(state=base.state, messages=base.messages, chat_open=bool(chat),
                               loaded=not lead or bool(chat) or base.active or address.session in self._awake,
                               session=address.session, cwd=address.cwd.resolve(),
                               turns=tuple(turn for _, _, turn in found) if turns else (),
-                              status=base.state, model=(model, None), requested=requested)
+                              status=base.state, model=(model, effort), requested=requested)
 
     def activity(self, session: str, snapshot: ClaudeSnapshot) -> Activity:
         """Ход открытого чата виден только по началу: остальное показывает само окно."""
@@ -272,6 +283,16 @@ class ClaudeExecutor:
 
     def model(self, session: str, snapshot: ClaudeSnapshot | None = None) -> tuple[str | None, str | None]:
         return snapshot.model if snapshot else (None, None)
+
+    def usage(self, session: str) -> list[TurnUsage] | None:
+        """Законченные ходы сессии с расходом. None: файлов сессии нет."""
+        return claude_usage.turns(self.agent, self._journals, self._address(session).session)
+
+    def usage_mark(self, session: str) -> str:
+        """Меняется, когда в сессии появились новые сведения о расходе."""
+        folder = self.agent.root / str(UUID(session))
+        files = [*folder.glob("messages/*/[0-9]*/*.json*"), *folder.glob("chat/turns/*.json")]
+        return f"{len(files)}:{sum(path.stat().st_size for path in files)}" if files else ""
 
     def check_choice(self, session: str, choice: Choice) -> None:
         """Списка моделей и уровней у среды нет. Отказ она называет в начале самого хода."""

@@ -29,6 +29,7 @@ class ClaudeAgentTest(unittest.TestCase):
         self.cwd.mkdir()
         env = patch.dict(os.environ, {"FAKE_CLAUDE_HOME": str(self.home), "TASKMARK_AGENTS_DIR": str(self.root)})
         env.start()
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)  # Настоящие журналы запустившего тесты не читаются.
         self.addCleanup(env.stop)
         self.addCleanup(self.finish)
         self.claude = self.adapter()
