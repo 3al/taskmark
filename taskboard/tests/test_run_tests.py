@@ -17,6 +17,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parent
 SCRIPT = TESTS.parents[1] / "tools/run_tests.py"
@@ -175,6 +176,42 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("СОБРАНЫ ДВАЖДЫ: 1", output)
         self.assertNotIn("Тестов: ", output, "прогон остановлен до запуска тестов")
         self.assertIn("test_first.First.test_it", self.ending(output))
+
+    def path_in_tests(self, path: str) -> str:
+        """PATH, который достался тестам, когда прогон запустили с таким."""
+        self.module("path", """
+            import os
+            from pathlib import Path
+            class Folders(unittest.TestCase):
+                def test_path(self): Path(__file__).with_name("path.txt").write_text(os.environ["PATH"], "utf-8")
+            """)
+        with patch.dict(os.environ, {"PATH": path}):
+            self.run_tests("test_path", code=0)
+        return (self.top / "tests/path.txt").read_text("utf-8")
+
+    @unittest.skipUnless(os.name == "nt", "посредник перед Git есть только в Windows")
+    def test_git_is_started_without_the_wrapper(self) -> None:
+        root = self.top / "Мой Git"
+        for folder in ("cmd", "clangarm64/bin", "clangarm64/libexec/git-core", "usr/bin"):
+            (root / folder).mkdir(parents=True)
+        wrapper, direct, helpers = str(root / "cmd"), str(root / "clangarm64/bin"), str(root / "usr/bin")
+        (root / "cmd/git.cmd").write_text('@echo off\nchcp 65001 >nul\necho %~dp0../clangarm64/libexec/git-core\n', "utf-8")
+        before, after = r"C:\Windows\System32", r"C:\Windows"
+        path = os.pathsep.join([before, wrapper, after])
+
+        self.assertEqual(self.path_in_tests(path), path, "самого Git в папке нет")
+        (root / "clangarm64/bin/git.exe").touch()
+        entries = self.path_in_tests(path).split(os.pathsep)
+        self.assertEqual([os.path.normpath(entry) for entry in entries], [before, direct, wrapper, after, helpers])
+        (root / "usr/bin").rmdir()
+        self.assertEqual(self.path_in_tests(path), path, "без usr/bin не работает git push")
+
+    def test_path_stays_the_same_when_there_is_nothing_to_replace(self) -> None:
+        paths = [os.path.dirname(sys.executable)]
+        if os.name != "nt":
+            paths.append(os.environ["PATH"])
+        for path in paths:
+            self.assertEqual(self.path_in_tests(path), path)
 
 
 @lru_cache(maxsize=None)

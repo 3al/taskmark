@@ -12,6 +12,8 @@
 - записывает карту «тест → строки», по которой выбираются тесты для правок;
 - при провале отправляет ведущему событие с задачами, внесёнными с прошлого
   успешного прогона, при успехе — с теми из них, что ещё ждут приёмки.
+
+Тест дольше порога прогон не проваливает: его называют вывод прогона и `--status`.
 """
 
 from __future__ import annotations
@@ -99,12 +101,15 @@ def describe(root: Path, shared: Path) -> tuple[str, bool]:
     """Состояние словами и признак: весь набор прошёл на текущем коде ветки."""
     state, tip = read_state(shared), tip_of(root)
     active = watching(shared)
+    # Перечень относится к последнему проверенному коммиту
+    over = state.get("over") if state.get("checked") == tip else None
+    slow = f" Дольше 15 с: {short(over)}." if over else ""
     if state.get("passed") == tip:
-        return f"Полный прогон прошёл на текущем коде ({tip[:7]}, {state['at']}).", True
+        return f"Полный прогон прошёл на текущем коде ({tip[:7]}, {state['at']}).{slow}", True
     if active:
         return f"Полный прогон на {tip[:7]} ещё впереди: {state.get('phase', 'ожидание')}.", False
     if state.get("checked") == tip:
-        return f"Полный прогон на {tip[:7]} провален: {state.get('reason', '')} Вывод: {shared / 'last.log'}", False
+        return f"Полный прогон на {tip[:7]} провален: {state.get('reason', '')}{slow} Вывод: {shared / 'last.log'}", False
     return f"Полного прогона на текущем коде ({tip[:7]}) не было. Запустить: py tools/background_tests.py", False
 
 
@@ -175,13 +180,10 @@ def run_all(root: Path, shared: Path, tip: str) -> dict:
 
 def reason_of(result: dict) -> str:
     """Почему прогон провален, одной фразой."""
-    parts = []
-    failed, over = result.get("failed") or {}, result.get("over") or []
+    failed = result.get("failed")
     if failed:
-        parts.append(f"упало тестов: {len(failed)} ({short(failed)}).")
-    if over:
-        parts.append(f"дольше 15 с: {short(over)}.")
-    return " ".join(parts) or f"прогон не состоялся ({result.get('error') or 'код ' + str(result['code'])})."
+        return f"упало тестов: {len(failed)} ({short(failed)})."
+    return f"прогон не состоялся ({result.get('error') or 'код ' + str(result['code'])})."
 
 
 def short(names) -> str:
@@ -313,13 +315,13 @@ def watch(root: Path, shared: Path, quiet: float) -> int:
             write_state(shared, phase="идёт прогон")
             print(f"{datetime.now():%Y-%m-%d %H:%M} прогон {tip[:7]}", flush=True)
             result = run_all(root, shared, tip)
-            passed = read_state(shared).get("passed")
+            passed, over = read_state(shared).get("passed"), result.get("over") or []
             if result["code"] == 0:
-                write_state(shared, checked=tip, passed=tip, phase="", reason="")
+                write_state(shared, checked=tip, passed=tip, phase="", reason="", over=over)
                 report_success(root, passed, tip)
             else:
                 reason = reason_of(result)
-                write_state(shared, checked=tip, phase="", reason=reason)
+                write_state(shared, checked=tip, phase="", reason=reason, over=over)
                 report_failure(root, shared, passed, tip, reason)
     finally:
         lock.drop()

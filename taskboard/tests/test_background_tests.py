@@ -143,6 +143,30 @@ class DeliveryTest(BackgroundCase):
         self.assertTrue(event["text"].endswith("Сдана и ждёт приёмки: TASK-007."), event["text"])
         self.assertEqual(store.read_inbox(tasks, "третий"), [], "непринятых сдач нет")
 
+    def test_slow_test_is_named_in_status_and_does_not_hide_the_result(self) -> None:
+        script = self.root / "tools/run_tests.py"
+        script.write_text(script.read_text(encoding="utf-8").replace("SLOW = 15.0", "SLOW = 0.4"), encoding="utf-8")
+        store, tasks = dispatch.Store(self.home / ".taskboard/dispatch.sqlite3"), self.root / "tasks"
+        store.enqueue(tasks, "TASK-002", "ведущий", "Возьми", "", "", {"cwd": str(self.home)}, lead_harness="claude")
+        with store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET state = 'ready', checks = 'Прошли'")
+            db.execute("""
+                INSERT OR REPLACE INTO dispatch_workspaces (tasks_dir, task_id, cwd, branch, base, target, phase)
+                VALUES (?, 'TASK-002', ?, 'b', 'c', 'dev', 'delivered')""", (str(tasks), str(self.home)))
+        tip = self.deliver("TASK-002", "slow", """
+            import time, unittest
+            class Slow(unittest.TestCase):
+                def test_slow(self): time.sleep(0.6)
+            """)
+        self.call("--watch", "--quiet", "0.1")
+        self.assertEqual(self.state()["passed"], tip)
+        self.assertEqual([event["kind"] for event in store.read_inbox(tasks, "ведущий")], ["full_run_passed"])
+        self.assertRegex(self.call("--status"), r"прошёл на текущем коде.* Дольше 15 с: .*test_slow")
+
+        self.deliver("TASK-003", "bad", BAD)
+        self.assertIn("провален: упало тестов: 1 (test_bad). Внесены", self.call("--watch", "--quiet", "0.1"))
+        self.assertRegex(self.call("--status", code=1), r"провален: упало тестов: 1 \(test_bad\)\. Дольше 15 с: .*test_slow")
+
 
 class YieldTest(BackgroundCase):
     def background(self, *args: str) -> subprocess.Popen:
@@ -211,7 +235,14 @@ class YieldTest(BackgroundCase):
         self.assertIn("НЕСТАБИЛЬНЫЕ, упали и прошли при повторе: 1", self.output())
         self.deliver("TASK-003", "slow", "import time, unittest\nclass Slow(unittest.TestCase):\n"
                                          "    def test_slow(self): time.sleep(0.6)\n")
-        self.assertEqual(self.background("--slow", "0.4").wait(40), 1, "предел на один тест проваливает прогон")
+        self.assertEqual(self.background("--slow", "0.4").wait(40), 0, "долгий тест фоновый прогон не проваливает")
+        self.assertRegex(self.output(), r"Предупреждение, долгие тесты: \d+, порог 0\.4 с\n(.*\n)*?.*Slow\.test_slow")
+        self.assertIn("ПРОГОН УСПЕШЕН", self.output())
+        self.deliver("TASK-004", "bad", BAD)
+        self.assertEqual(self.background("--slow", "0.4").wait(40), 1, "упавший тест проваливает прогон и рядом с долгим")
+        causes = self.output().partition("Причины провала:")[2]
+        self.assertIn("test_bad", causes)
+        self.assertNotIn("test_slow", causes)
 
 
 if __name__ == "__main__":

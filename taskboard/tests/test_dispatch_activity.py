@@ -181,7 +181,10 @@ class ClaudeActivityTest(Clock, unittest.TestCase):
     def setUp(self):
         test_dispatch_claude.ClaudeDispatchTest.setUp(self)
         self.start_clock()
-        probe = patch.object(claude_agent, "PROGRAM_PROBE", .3)
+        self.probe_every(.3)
+
+    def probe_every(self, seconds):
+        probe = patch.object(claude_agent, "PROGRAM_PROBE", seconds)
         probe.start()
         self.addCleanup(probe.stop)
 
@@ -192,12 +195,17 @@ class ClaudeActivityTest(Clock, unittest.TestCase):
             self.until(lambda run: run["activity"]["programs"])
 
     def settle(self):
-        """Дождаться двух замеров подряд, в которых программа уже только ждёт."""
+        """Дождаться двух замеров подряд, в которых программа уже только ждёт, и закрепить последний.
+
+        Минуты ниже виртуальные. Один всплеск процессора у спящей программы за это
+        время начал бы отсчёт молчания заново.
+        """
         idle = 0
         for _ in range(60):
             time.sleep(.4)  # Замер не чаще PROGRAM_PROBE, поэтому каждый проход видит новый.
             idle = idle + 1 if self.until(lambda run: run["activity"])["activity"]["programs"] is False else 0
             if idle == 2:
+                self.probe_every(3600)
                 return
         self.fail("Программа не затихла")
 
