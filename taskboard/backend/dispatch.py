@@ -90,6 +90,8 @@ ACCEPTED_PHASES = ("confirmed", "cleaning", "integrated")
 WORKSPACE_FIELDS = ("tasks_dir, task_id, cwd, branch, base, target, phase, detail, review_tree, source_commit, "
                     "merge_tip, integration_commit")
 LEAD_ACTIONS = {"refresh", "resume", "return", "withdraw", "recover", "recover-question"}
+# Пометка у запроса сводки: после него исполнитель уже передал итог, спрашивать заново не нужно.
+RESULT_RECEIVED = "Исполнитель передал итог после запроса."
 RECOVERY_PREFIX = "recovery_"
 RECOVERY = {
     "approval": ("{agent} ждёт решения по разрешению.", "Откройте сессию исполнителя и ответьте на запрос разрешения в {agent}."),
@@ -3123,6 +3125,19 @@ class Store:
             """, (run_id, action_id, text)).fetchone():
                 raise DispatchError("Запрос сводки отсутствует или уже обработан.")
 
+    def close_summary_request(self, action: dict, *, report: bool) -> None:
+        """Закрыть запрос без нового хода. report — отдать ведущему сохранённый итог: отчёта о сдаче не будет."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            item = db.execute("""
+                UPDATE dispatch_lead_actions SET state = 'completed', detail = NULL WHERE id = ? AND state = ?
+            """, (action["id"], action["state"]))
+            if item.rowcount and report:
+                result = db.execute("""
+                    SELECT text FROM dispatch_events WHERE run_id = ? AND kind = 'result' ORDER BY id DESC LIMIT 1
+                """, (action["run_id"],)).fetchone()
+                self._event(db, action["run_id"], "summary", result["text"], request_id=action["id"])
+
     def open_question(self, run_id: int, text: str, request_id: str = "", *, recovery_id: int | None = None) -> bool:
         """Сохранить версию вопроса и сообщить, появилась ли новая запись."""
         with self.connection() as db:
@@ -3187,6 +3202,11 @@ class Store:
             """, (run_id,))
             if not item.rowcount:
                 return False
+            # Запрос мог остаться за другой командой ведущего. Отчёт о сдаче отвечает и на него.
+            db.execute("""
+                UPDATE dispatch_lead_actions SET state = 'completed', detail = NULL WHERE run_id = ?
+                AND kind = 'refresh' AND state IN ('queued', 'verifying', 'started')
+            """, (run_id,))
             self._ready_event(db, run_id, (observed or {}).get("delivery_warning", ""))
             return True
 
@@ -3249,6 +3269,10 @@ class Store:
             """, (run_id,)).fetchone()
             if not latest or (latest["kind"], latest["text"]) != ("result", text):
                 self._event(db, run_id, "result", text)
+            db.execute("""
+                UPDATE dispatch_lead_actions SET detail = ? WHERE run_id = ? AND kind = 'refresh'
+                AND state IN ('queued', 'verifying', 'started')
+            """, (RESULT_RECEIVED, run_id))
 
     def record_blocked(self, run_id: int, text: str, request_id: str, *, origin: str = "service") -> None:
         with self.connection() as db:
@@ -5591,6 +5615,27 @@ class Worker:
                 self.on_change()
         return False
 
+    def _handed_over(self, run: dict, turn: Turn) -> bool:
+        """Ход закончился сдачей, отчёт о ней ведущий получит при этой же сверке."""
+        if turn.state != "completed" or not run["checks"] or run["question_id"]:
+            return False
+        tasks_dir = Path(run["tasks_dir"])
+        task = parse_task(tasks_dir, run["task_id"])
+        pipeline = load_pipeline(config.load_project_config(tasks_dir))
+        if (not task or task["meta"].get("status") != _review_status(pipeline)
+                or stall_of(task["meta"])["paused"]):
+            return False
+        work = self.store.workspace(tasks_dir, run["task_id"])
+        return not work or work["phase"] not in DELIVERY_PHASES - {"delivered", "confirmed"}
+
+    def _answer_summary_request(self, run: dict, action: dict, turn: Turn) -> bool:
+        """Закрыть запрос сводки отчётом о сдаче или итогом, который пришёл после запроса."""
+        handed_over = self._handed_over(run, turn)
+        if not handed_over and action["detail"] != RESULT_RECEIVED:
+            return False
+        self.store.close_summary_request(action, report=not handed_over)
+        return True
+
     def _deliver_lead_action(self, run: dict, snapshot: CodexSnapshot) -> bool:
         action = self.store.active_lead_action(run["id"])
         if not action:
@@ -5628,6 +5673,8 @@ class Worker:
         if state == "started":
             if snapshot.state != "idle":
                 return False
+            if kind == "refresh" and self._answer_summary_request(run, action, latest):
+                return False
             if kind == "refresh":
                 self.store.update_lead_action(action, "failed", action["turn_id"],
                                               f"Ход {agent_name(run)} завершился без сохранённой сводки.")
@@ -5651,6 +5698,8 @@ class Worker:
         if self.store.pending_replies(run["id"]):
             return True
         if snapshot.state != "idle" or latest.state == "running":
+            return False
+        if kind == "refresh" and self._answer_summary_request(run, action, latest):
             return False
         if kind == "recover":
             tasks_dir = Path(run["tasks_dir"])

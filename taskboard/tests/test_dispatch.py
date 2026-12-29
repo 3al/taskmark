@@ -5606,6 +5606,114 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             [entry] = run["dialogue"]
             self.assertEqual((entry["kind"], entry["text"]), ("agent", text))
 
+    def finish_turn(self, session, status="development"):
+        self.task("TASK-042", status)
+        self.codex.turn(session, self.state()["turn_id"], "completed")
+        self.worker.tick()
+        self.worker.tick()
+
+    def lead_events(self, *kinds):
+        return [(e["kind"], e["text"]) for e in self.command("inbox")["events"] if e["kind"] in kinds]
+
+    def break_environment(self, cwd):
+        """Правила изменились и в задаче, и в проекте: новый ход начинать нельзя."""
+        self.edit_rules(cwd, new="Правка задачи")
+        self.edit_rules(self.tasks.parent, new="Правка проекта")
+
+    def check_handover_closes_summary_request(self, result):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.task("TASK-042", "development")
+        self.command("refresh", "TASK-042", "--request-id", "refresh-66")
+        self.worker.tick()
+        self.deliver(session)
+        self.edit_rules(self.tasks.parent)
+        if result:
+            self.command("result", "TASK-042", result, source=session)
+        self.finish_turn(session, "testing")
+        run = self.command("status", "TASK-042")["dispatch"]
+        self.assertEqual((run["state"], run["lead_action"]["state"]), ("ready", "completed"))
+        [(kind, text)] = self.lead_events("ready", "summary", "blocked")
+        self.assertEqual(kind, "ready")
+        self.assertIn(result or "Проверено", text)
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_handover_with_result_closes_waiting_summary_request(self):
+        self.check_handover_closes_summary_request("Парсер готов")
+
+    def test_handover_without_result_closes_waiting_summary_request(self):
+        self.check_handover_closes_summary_request("")
+
+    def test_result_without_handover_answers_waiting_summary_request(self):
+        session, cwd = self.launch_with_rules()
+        self.command("refresh", "TASK-042", "--request-id", "refresh-1")
+        self.command("result", "TASK-042", "Черновик", source=session)
+        self.command("result", "TASK-042", "Парсер готов", source=session)
+        self.break_environment(cwd)
+        self.finish_turn(session)
+        run = self.command("status", "TASK-042")["dispatch"]
+        self.assertEqual(run["lead_action"]["state"], "completed")
+        self.assertEqual(run["summary"]["text"], "Парсер готов")
+        self.assertEqual(self.lead_events("ready", "summary", "blocked"), [("summary", "Парсер готов")])
+        self.assertEqual(len(self.codex.sent), 1)
+
+    def test_result_given_in_summary_turn_answers_the_request(self):
+        session = self.launch()
+        self.command("refresh", "TASK-042", "--request-id", "refresh-1")
+        self.finish_turn(session)
+        self.assertEqual(len(self.codex.sent), 2)
+        # Проверки записаны, но задача ещё в работе: отчёта о сдаче не будет.
+        self.command("checked", "TASK-042", "Проверено", source=session)
+        self.command("result", "TASK-042", "Парсер готов", source=session)
+        self.finish_turn(session)
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["lead_action"]["state"], "completed")
+        self.assertEqual(self.lead_events("ready", "summary", "blocked"), [("summary", "Парсер готов")])
+        self.assertEqual(len(self.codex.sent), 2)
+
+    def test_earlier_result_does_not_answer_summary_request(self):
+        session, cwd = self.launch_with_rules()
+        (cwd / "message.txt").write_text("правка задачи\n", encoding="utf-8")
+        self.command("result", "TASK-042", "Первый итог", source=session)
+        # Итог этого же хода передан до запроса.
+        first = self.command("refresh", "TASK-042", "--request-id", "refresh-1")["action"]
+        self.finish_turn(session)
+        self.assertEqual(len(self.codex.sent), 2)
+        self.command("summary", "TASK-042", "Свежая сводка", "--request-id", first["id"], source=session)
+        # Итог сдачи передан до возврата.
+        self.command("result", "TASK-042", "Итог сдачи", source=session)
+        self.hand_over(session)
+        self.command("return", "TASK-042", "Исправить", "--request-id", "return-1")
+        self.worker.tick()
+        self.assertEqual(len(self.codex.sent), 3)
+        second = self.command("refresh", "TASK-042", "--request-id", "refresh-2")["action"]
+        self.finish_turn(session)
+        self.assertEqual(len(self.codex.sent), 4)
+        self.assertIn(second["id"], self.codex.sent[-1][1])
+        self.assertEqual(self.lead_events("summary"), [("summary", "Свежая сводка")])
+
+    def test_result_of_another_run_does_not_answer_summary_request(self):
+        session = self.launch()
+        first = self.command("refresh", "TASK-042", "--request-id", "refresh-1")["action"]
+        other = dispatch.store.enqueue(self.second, "TASK-042", "sender", "", "", "", {"cwd": str(self.second.parent)})
+        dispatch.store.update(other["id"], state="running", turn_id="other", session_id="other")
+        with patch.object(self, "tasks", self.second):
+            self.task("TASK-042", "development")
+            self.command("result", "TASK-042", "Чужой итог", source="other")
+        self.finish_turn(session)
+        self.assertEqual([to for to, _ in self.codex.sent].count(session), 2)
+        self.assertIn(first["id"], self.codex.sent[-1][1])
+        self.assertEqual(self.lead_events("summary"), [])
+
+    def test_summary_request_without_result_reports_environment(self):
+        session, cwd = self.launch_with_rules()
+        self.command("refresh", "TASK-042", "--request-id", "refresh-1")
+        self.break_environment(cwd)
+        self.finish_turn(session)
+        self.assertEqual(self.command("status", "TASK-042")["dispatch"]["lead_action"]["state"], "failed")
+        [(_, text)] = self.lead_events("blocked", "summary")
+        self.assertIn("Не удалось проверить окружение", text)
+        self.assertEqual(len(self.codex.sent), 1)
+
     def unloaded_delivery(self, kind):
         session = self.launch()
         self.codex.turn(session, "first", "completed")
