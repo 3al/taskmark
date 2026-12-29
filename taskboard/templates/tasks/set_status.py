@@ -918,6 +918,7 @@ NOTE_RE = re.compile(r"^- \*\*(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\*\* · [^·]+ · .
 TRANSITION_TEXT = "{was} → {now}"
 SCRIPT_SOURCE = "скрипт"
 USER_DECISION = "решение пользователя"
+LEAD_DECISION = "решение ведущего"
 # Тот же источник, но мимо скилла момента. Зеркало `backend/notes.py`
 MANUAL_SOURCE = "скрипт вручную"
 
@@ -1078,13 +1079,13 @@ def _insert_notes_section(lines: list[str]) -> list[str]:
 
 def add_note(tasks_dir: Path, task_id: str, text: str,
              agent: str | None = None, *, annotate_agent: bool = False, link: dict | None = None,
-             from_user: bool = False) -> dict:
+             decided_by: str = "") -> dict:
     """Дописать комментарий в конец секции «Комментарии».
 
     agent обязателен: модель — единственное, чего скрипт про агента не знает,
     а копирование её из соседней строки как раз и делает историю ложной.
     annotate_agent добавляет метки к явному комментарию из --note.
-    from_user подписывает строку решением пользователя, agent — тот, кто её записал.
+    decided_by подписывает строку чужим решением (USER_DECISION, LEAD_DECISION), agent — тот, кто её записал.
     """
     tasks_dir = Path(tasks_dir)
     path = find_task_file(tasks_dir, task_id)
@@ -1104,7 +1105,7 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
     if annotate_agent:
         link = _note_run(tasks_dir, task_id)
         labels = _agent_note_labels(tasks_dir, link)
-        agent = f"{USER_DECISION} (записал {agent}, {labels})" if from_user else f"{agent} ({labels})"
+        agent = f"{decided_by} (записал {agent}, {labels})" if decided_by else f"{agent} ({labels})"
     note = f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** · {agent} · {text}"
 
     lines = _rename_legacy_notes(path.read_text(encoding="utf-8").splitlines())
@@ -1126,7 +1127,7 @@ def add_note(tasks_dir: Path, task_id: str, text: str,
 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     if link:
-        reported = f"{USER_DECISION.capitalize()}: {text}" if from_user else text
+        reported = f"{decided_by.capitalize()}: {text}" if decided_by else text
         _publish_note(link, reported, automatic=not annotate_agent)
     return {"ok": True, "task": task_id, "file": path.name, "note": note,
             "warnings": check_task_file(path)}
@@ -2782,7 +2783,7 @@ def _markable_hint(cfg: dict, pipeline: list[dict], check: str, what: str) -> st
 
 def _mark_requirement(tasks_dir, task_id: str, field: str, req_id: str,
                       text: str, agent: str | None, what: str | None,
-                      check: str = "") -> dict:
+                      check: str = "", by_lead: bool = False) -> dict:
     """Записать факт (подтверждение или списание) и оставить строку в комментариях.
 
     Во frontmatter идёт только идентификатор — плоским списком, как `blocked_by`.
@@ -2835,6 +2836,9 @@ def _mark_requirement(tasks_dir, task_id: str, field: str, req_id: str,
     # префикса нет вовсе — формулировка сама им является («проверку подтвердил
     # человек»), и «подтверждено: проверку подтвердил человек» было тавтологией
     named = requirement_text(req)
+    if by_lead:
+        # Формулировка утверждает, что проверил человек, поэтому здесь она только цитируется
+        named = f"требование «{named}» закрыл ведущий по поручению пользователя"
     line = f"{named} — {text}" if what is None else f"{what}: {named} — {text}"
     note = add_note(tasks_dir, task_id, line, agent=agent)
     if not note.get("ok"):
@@ -2900,10 +2904,13 @@ def unconfirm_requirement(tasks_dir, task_id: str, req_id: str = "",
 
 
 def confirm_requirement(tasks_dir, task_id: str, req_id: str, text: str,
-                        agent: str | None = None) -> dict:
-    """Отметить требование выполненным: подтверждение — тоже факт, не суждение."""
+                        agent: str | None = None, *, by_lead: bool = False) -> dict:
+    """Отметить требование выполненным: подтверждение — тоже факт, не суждение.
+
+    by_lead — принял ведущий по поручению пользователя, и строка говорит это прямо.
+    """
     return _mark_requirement(tasks_dir, task_id, CONFIRMED_FIELD, req_id, text,
-                             agent, None, check="confirm")
+                             agent, None, check="confirm", by_lead=by_lead)
 
 
 def waive_requirement(tasks_dir, task_id: str, req_id: str, reason: str,
@@ -3917,11 +3924,15 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                         help="человек подтвердил, что над возвращаемой задачей не работает другой чат")
     parser.add_argument("--from-release", action="store_true",
                         help="человек согласен вернуть задачу, хотя выпуск с ней может быть уже собран")
+    parser.add_argument("--from-lead", action="store_true",
+                        help="reply и confirm: решил или принял ведущий, а не человек")
     parser.add_argument("--context", default="", help="краткие договорённости и ссылки по задаче")
     parser.add_argument("--constraints", default="", help="границы работы исполнителя")
     parser.add_argument("--only-task", default="", help="номер задачи, согласованной для запуска")
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     args = parser.parse_args(argv)
+    if args.from_lead and args.operation not in {"reply", "confirm"}:
+        parser.error("--from-lead подписывает ответ и приёмку: dispatch reply или dispatch confirm")
     tasks_dir = args.tasks_dir.resolve()
     if args.text_file is not None:
         try:
@@ -3957,19 +3968,22 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
                "executor_session_id": args.executor_session_id,
                "local": args.local, "interrupted": args.interrupted, "executor_harness": args.executor,
                "new_executor": args.new_executor, "no_other_chat": args.no_other_chat,
-               "from_release": args.from_release, "context": args.context, "constraints": args.constraints,
+               "from_release": args.from_release, "from_lead": args.from_lead, "context": args.context, "constraints": args.constraints,
                "allowed_task_id": args.only_task, "model": args.model, "effort": args.effort}
     return _dispatch_http(tasks_dir, args.task_id, payload, quiet=quiet, standalone=standalone)
 
 
 def _dispatch_queue(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Ограниченный проход по живой очереди")
-    parser.add_argument("operation", choices=("start", "status", "approve", "pause", "resume", "stop", "finish"))
+    parser.add_argument("operation", choices=("start", "status", "approve", "pause", "resume", "stop", "finish",
+                                              "lead-answers", "user-answers"))
     parser.add_argument("text", nargs="?", default="")
     parser.add_argument("--tasks-dir", type=Path, default=Path(__file__).parent)
     parser.add_argument("--mode", choices=("once", "automatic", "confirm"))
     parser.add_argument("--executor", dest="executor_harness", choices=("codex", "claude"), default="",
                         help="среда исполнителя при запуске прохода")
+    parser.add_argument("--lead-answers", action="store_true",
+                        help="при запуске: пользователь разрешил ведущему отвечать на вопросы исполнителей")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--all", action="store_true", dest="all_tasks", help="вся живая To Do")
     scope.add_argument("--only-task", action="append", dest="allowed_task_ids", default=[],
@@ -4373,6 +4387,8 @@ def main() -> None:
                         help="Дописать комментарий (время — системное, строка — в конец)")
     parser.add_argument("--from-user", action="store_true",
                         help="Текст --note — решение пользователя, а --agent его только записал")
+    parser.add_argument("--from-lead", action="store_true",
+                        help="Решил или принял ведущий, а не человек: подпись для --note и --confirm")
     parser.add_argument("--agent", default=None,
                         help="Кто меняет статус (попадёт в строку доски); при --note — модель")
     parser.add_argument("--position", metavar="start|end|N", default=None,
@@ -4402,6 +4418,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.from_user and args.note is None:
         parser.error("--from-user подписывает комментарий: добавьте --note \"решение\"")
+    if args.from_lead and (args.from_user or args.note is None and not args.confirm):
+        parser.error("--from-lead подписывает --note или --confirm и не сочетается с --from-user")
+    decided_by = LEAD_DECISION if args.from_lead else USER_DECISION if args.from_user else ""
 
     tasks_dir = Path(args.tasks_dir) if args.tasks_dir else Path(__file__).parent
 
@@ -4515,7 +4534,8 @@ def main() -> None:
     # и вместе со сменой статуса (погасить долг и двинуть задачу за один вызов)
     for flag, action, done in (
         (args.confirm, lambda: confirm_requirement(
-            tasks_dir, args.task_id, args.confirm[0], args.confirm[1], agent=args.agent),
+            tasks_dir, args.task_id, args.confirm[0], args.confirm[1], agent=args.agent,
+            by_lead=args.from_lead),
          "подтверждено"),
         (args.waive, lambda: waive_requirement(
             tasks_dir, args.task_id, args.waive, args.reason, agent=args.agent),
@@ -4673,7 +4693,7 @@ def main() -> None:
         if not args.task_id:
             parser.error("нужен TASK-NNN для --note")
         result = add_note(tasks_dir, args.task_id, args.note, agent=args.agent,
-                          annotate_agent=True, from_user=args.from_user)
+                          annotate_agent=True, decided_by=decided_by)
         if not result.get("ok"):
             print(f"[ERROR] {result.get('error')}", file=sys.stderr)
             sys.exit(1)
@@ -4710,7 +4730,7 @@ def main() -> None:
     # Переход состоялся — теперь можно записать комментарий о нём
     if args.note is not None:
         note = add_note(tasks_dir, args.task_id, args.note, agent=args.agent,
-                        annotate_agent=True, from_user=args.from_user)
+                        annotate_agent=True, decided_by=decided_by)
         if note.get("ok"):
             print(f"[OK] {note['task']}: комментарий записан в «{NOTES_SECTION}»")
             print(note["note"])

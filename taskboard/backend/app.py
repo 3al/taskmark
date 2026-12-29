@@ -1179,6 +1179,7 @@ class DispatchIn(DispatchCaller):
     new_executor: bool = False
     no_other_chat: bool = False
     from_release: bool = False
+    from_lead: bool = False  # Решил или принял ведущий, а не человек.
     context: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
     allowed_task_id: str = Field(default="", max_length=32)
@@ -1203,7 +1204,8 @@ class DispatchQueueIn(DispatchCaller):
     executor_harness: Literal["", "codex", "claude"] = ""
     tasks_dir: str
     session_id: str = Field(min_length=1, max_length=128)
-    operation: Literal["start", "status", "approve", "pause", "resume", "stop", "finish"]
+    operation: Literal["start", "status", "approve", "pause", "resume", "stop", "finish", "lead-answers", "user-answers"]
+    lead_answers: bool = False
     request_id: str = Field(default="", max_length=128)
     queue_id: int | None = Field(default=None, gt=0)
     mode: Literal["once", "automatic", "confirm"] | None = None
@@ -1470,7 +1472,7 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
         if body.operation == "reply":
             result = dispatch.send_reply(tasks_dir, task_id, body.run_id, body.executor_session_id,
                                          body.question_id, body.question_version, body.reply_source,
-                                         body.request_id, body.text, body.session_id)
+                                         body.request_id, body.text, body.session_id, by_lead=body.from_lead)
             watcher.send("changed")
             return result
         if body.operation == "message":
@@ -1488,7 +1490,7 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
             return result
         if body.operation in {"prepare", "integrate", "delivered", "confirm", "cleanup"}:
             result = dispatch.delivery_command(tasks_dir, task_id, body.session_id, body.operation, body.text,
-                                               body.harness)
+                                               body.harness, by_lead=body.from_lead)
             watcher.send("changed")
             return result
         result = dispatch.agent_update(tasks_dir, task_id, body.session_id, body.operation,

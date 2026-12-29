@@ -408,7 +408,7 @@ def _decisions(run: dict) -> tuple[dict, set]:
         version, answer = reply["question_version"], _plain(reply["text"])
         event = linked.get(str(version))
         if event:
-            decision = event["text"]
+            decision = event["text"].removeprefix(dispatch.LEAD_DECISION)
         else:
             # До привязки решений исполнитель дословно повторял ответ первой же записью.
             event = _note_after(run["events"], recorded.get(reply["id"], version))
@@ -425,13 +425,15 @@ def _history_entries(run):
     versions = {reply["id"]: reply["question_version"] for reply in run["replies"]}
     # Ответ, перешедший к новому исполнителю, сохраняет источник и запрос.
     origins = {reply["id"]: (reply["source"], reply["request_id"]) for reply in run["replies"]}
+    by_lead = {reply["question_version"] for reply in run["replies"]
+               if reply["source"] == "lead" and reply["text"].startswith(dispatch.LEAD_REPLY)}
     # Старые ответы без события привязаны к версии вопроса, но не имеют времени.
     recorded = {e["request_id"] for e in run["events"] if e["kind"] in _ANSWERS}
     missing = {r["question_version"]: r for r in run["replies"] if r["id"] not in recorded}
     decisions, absorbed = _decisions(run)
 
     def answer(event, version):
-        event["text"] = _ANSWERS[event["kind"]]
+        event["text"] = "Ответил ведущий по вашему разрешению." if version in by_lead else _ANSWERS[event["kind"]]
         if version in decisions:
             event["decision"] = decisions[version]
         return event
@@ -443,7 +445,9 @@ def _history_entries(run):
         if kind in _ANSWERS:
             event = answer(dict(event, answer=origins.get(event["request_id"])), versions.get(event["request_id"]))
         elif kind == "decision":  # Ответа через Taskmark не было: решение приняли в чате исполнителя.
-            event = dict(event, kind="executor_note", text=dispatch.USER_DECISION + event["text"])
+            signed = event["text"].startswith(dispatch.LEAD_DECISION)
+            event = dict(event, kind="executor_note",
+                         text=event["text"] if signed else dispatch.USER_DECISION + event["text"])
         yield event
         reply = missing.get(event["id"])
         if reply:

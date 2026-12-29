@@ -93,6 +93,20 @@ class DeployTest(unittest.TestCase):
                 self.assertNotIn("scenarios", text)
         self.assertNotIn("Сценарии до кода", self._rules())
 
+    def test_rules_let_the_lead_agree_scenarios_only_where_they_exist(self) -> None:
+        """Разрешение отвечать на вопросы есть в обоих случаях, сценарии в нём — только при включённых."""
+        self.cfg["autonomy_enabled"] = True
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.root = Path(self._tmp.name) / str(enabled)
+                self.tasks_dir = self.root / "tasks"
+                self._deploy(enabled)
+                rules = self._rules()
+                part = rules[rules.index("- **Разрешение отвечать на вопросы в проходе.**"):]
+                part = part[:part.index("\n- **")]
+                self.assertIn("--lead-answers", part)
+                self.assertEqual("Сценарии" in part, enabled)
+
     def test_steps_are_numbered_without_holes(self) -> None:
         """Полушаг сценариев не сдвигает целые шаги ни в одном положении галочки."""
         for enabled in (False, True):

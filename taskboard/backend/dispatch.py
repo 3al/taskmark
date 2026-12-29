@@ -37,7 +37,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 26
+SCHEMA = 27
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -80,6 +80,10 @@ PANEL_EVENTS = ("launch", "work_started", "resumed", "returned", "accepted", "co
 REPLY_EVENTS = ("reply", "lead_reply", "telegram_reply")
 # Так tasks/set_status.py начинает в журнале запись, сделанную с --from-user.
 USER_DECISION = "Решение пользователя: "
+# То же для --from-lead.
+LEAD_DECISION = "Решение ведущего: "
+# Так начинается ответ исполнителю, который ведущий дал от своего имени.
+LEAD_REPLY = "Решение ведущего.\n\n"
 ENVIRONMENT_UPDATED = "environment_updated"
 # Работа уже внесена в ветку проекта и принята человеком.
 ACCEPTED_PHASES = ("confirmed", "cleaning", "integrated")
@@ -597,6 +601,10 @@ class Store:
                     WHERE harness = NEW.harness AND session_id = NEW.session_id AND settled;
                 END
             """)
+        if version < 27:
+            # Пользователь разрешил ведущему отвечать на вопросы исполнителей этого прохода.
+            if "lead_answers" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_queues)")}:
+                db.execute("ALTER TABLE dispatch_queues ADD COLUMN lead_answers INTEGER NOT NULL DEFAULT 0")
         # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
         db.execute(f"""
             CREATE TRIGGER dispatch_expire_messages
@@ -1801,7 +1809,8 @@ class Store:
         return result
 
     def change_workspace(self, work: dict, *, record_acceptance: bool = False, accepted_in: str = "",
-                         ending_review: int | None = None, review_note: Callable[[], None] | None = None,
+                         by_lead: bool = False, ending_review: int | None = None,
+                         review_note: Callable[[], None] | None = None,
                          **fields) -> bool:
         assignments = ", ".join(f"{key} = ?" for key in fields)
         with self.connection() as db:
@@ -1821,7 +1830,8 @@ class Store:
                 """, (work["tasks_dir"], work["task_id"])).fetchone()
                 if run:
                     place = f" Чат {HARNESS_NAMES[accepted_in]}." if accepted_in else ""
-                    self._fact(db, run["id"], "accepted", f"Человек подтвердил приёмку.{place}", "accepted")
+                    text = "Ведущий подтвердил приёмку по поручению пользователя." if by_lead else "Человек подтвердил приёмку."
+                    self._fact(db, run["id"], "accepted", f"{text}{place}", "accepted")
             return item.rowcount > 0
 
     def pending_workspaces(self) -> list[dict]:
@@ -2129,6 +2139,8 @@ class Store:
                    run.session_id, COALESCE(run.tasks_dir, queue.tasks_dir) AS tasks_dir,
                    COALESCE(run.task_id, event.task_id, 'queue') AS task_id, run.cwd,
                    COALESCE(event.queue_id, run.queue_id) AS queue_id,
+                   EXISTS (SELECT 1 FROM dispatch_queues pass WHERE pass.id = COALESCE(event.queue_id, run.queue_id)
+                           AND pass.lead_answers AND pass.state <> 'finished') AS lead_answers,
                    delivery.state AS delivery,
                    reply.source AS reply_source, reply.state AS reply_state,
                    reply.question_version AS reply_version, message.text AS message_text, message.state AS message_state
@@ -2369,6 +2381,7 @@ class Store:
             "max_tasks": queue["max_tasks"], "allowed_task_ids": json.loads(queue["task_ids"]),
             "started": sum(run_started(run) for run in history), "proposal": proposal,
             "executor": HARNESS_NAMES[queue_executor(queue)],
+            "lead_answers": bool(queue["lead_answers"]) and queue["state"] != "finished",
             "limit": Store._queue_pause(db, queue),
             "current": ({"task_id": current["task_id"], **snapshot(current),
                          "recovery": Store._recovery_view(db, current)} if current else None),
@@ -2400,8 +2413,9 @@ class Store:
 
     def start_queue(self, tasks_dir: Path, source: str, request_id: str, mode: str, task_ids: list[str],
                     max_tasks: int | None, text: str, context: str, constraints: str,
-                    lead_harness: str = DEFAULT_HARNESS, executor_harness: str = "") -> dict:
+                    lead_harness: str = DEFAULT_HARNESS, executor_harness: str = "", lead_answers: bool = False) -> dict:
         scope = json.dumps(task_ids)
+        # Разрешение ведущему в сверку повтора не входит: его меняют и во время прохода.
         arguments = (mode, scope, max_tasks, text, context, constraints, executor_harness)
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2428,9 +2442,10 @@ class Store:
                 self._finish_queue(db, waiting, f"Начат новый проход. {task_id} продолжится отдельным поручением.")
             item = db.execute("""
                 INSERT INTO dispatch_queues (tasks_dir, lead_harness, source_session_id, request_id,
-                                             mode, task_ids, max_tasks, request, context, constraints, executor_harness)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (str(tasks_dir), lead_harness, source, request_id, *arguments))
+                                             mode, task_ids, max_tasks, request, context, constraints, executor_harness,
+                                             lead_answers)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (str(tasks_dir), lead_harness, source, request_id, *arguments, lead_answers))
             return self._queue_view(db, db.execute("SELECT * FROM dispatch_queues WHERE id = ?",
                                                    (item.lastrowid,)).fetchone())
 
@@ -2488,6 +2503,9 @@ class Store:
                         text = ("Запуск следующих задач приостановлен." if state == "paused"
                                 else "Выдача следующих задач возобновлена.")
                         self._fact(db, queue["current_run"], kind, text, request_id)
+            elif operation in {"lead-answers", "user-answers"}:
+                db.execute("UPDATE dispatch_queues SET lead_answers = ? WHERE id = ?",
+                           (operation == "lead-answers", queue_id))
             elif operation == "finish":
                 if queue["stop_turn"]:
                     raise DispatchError("Дождитесь подтверждения остановки хода.")
@@ -3281,10 +3299,12 @@ class Store:
     def _link_decision(db, run_id: int, question_id: str, version: int, decision: str) -> None:
         """Комментарий с решением уже попал в журнал. Он становится решением по вопросу, а не второй записью."""
         note = db.execute("""
-            SELECT id FROM dispatch_events WHERE run_id = ? AND kind = 'executor_note' AND id > ? AND text IN (?, ?)
+            SELECT id, text FROM dispatch_events WHERE run_id = ? AND kind = 'executor_note' AND id > ? AND text IN (?, ?, ?)
             ORDER BY id DESC LIMIT 1
-        """, (run_id, version, decision, USER_DECISION + decision)).fetchone()
+        """, (run_id, version, decision, USER_DECISION + decision, LEAD_DECISION + decision)).fetchone()
         if note:
+            if note["text"].startswith(LEAD_DECISION):
+                decision = note["text"]  # Без подписи решение показалось бы решением пользователя.
             db.execute("""
                 UPDATE dispatch_events SET kind = 'decision', text = ?, question_id = ?, request_id = ? WHERE id = ?
             """, (decision, question_id, str(version), note["id"]))
@@ -3342,6 +3362,26 @@ def lead_message(message: dict) -> dict:
             "detail": message.get("detail"), "delivery": MESSAGE_DELIVERY[message["state"]]}
 
 
+def _lead_may_answer(event: dict) -> bool:
+    """Вопрос об остановке ведущий сохранил для человека, поэтому разрешение прохода к нему не относится."""
+    return bool(event["lead_answers"]) and event["kind"] != "recovery_question"
+
+
+def _lead_answers_instruction(tasks_dir: Path, task_id: str) -> str:
+    plan = "план и сценарии" if config.load_project_config(tasks_dir).get("scenarios") else "план"
+    return (
+        "Это запись Taskmark, а не слова пользователя. Сверь её с поручением: "
+        f"вопрос должен быть ещё открыт в dispatch status {task_id}. "
+        "Пользователь разрешил тебе отвечать на вопросы исполнителей этого прохода. "
+        "Если ответ следует из карточки или прежних решений пользователя, реши сам: ответь на вопрос, "
+        f"согласуй {plan}. Отправь ответ через dispatch reply с ключом --from-lead, "
+        "назови решение и основание: где это сказано. "
+        "Пользователю оставь новый вид экрана, выбор между вариантами, который карточка не решает, "
+        "расширение задачи и всё, в чём сомневаешься: задай ему вопрос как обычно. "
+        "Приёмку это разрешение не даёт."
+    )
+
+
 def lead_payload(event: dict) -> dict:
     card = (find_task_file(Path(event["tasks_dir"]), event["task_id"])
             if TASK_ID.fullmatch(event["task_id"]) else None)
@@ -3355,6 +3395,8 @@ def lead_payload(event: dict) -> dict:
     if event["kind"] in {"question", "recovery_question"}:
         payload["kind"] = "question"
         payload.update(question_id=event["question_id"], question_version=event["id"])
+        if _lead_may_answer(event):
+            payload["instruction"] = _lead_answers_instruction(Path(event["tasks_dir"]), event["task_id"])
     elif event["kind"] == "reply":
         payload.update(source=event["reply_source"], state=event["reply_state"],
                        question_version=event["reply_version"])
@@ -3841,7 +3883,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
 
 
 def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: str,
-               question_id: str, version: int | None, source: str, request_id: str, text: str, lead: str = "") -> dict:
+               question_id: str, version: int | None, source: str, request_id: str, text: str, lead: str = "",
+               by_lead: bool = False) -> dict:
     if not (run_id and question_id and version):
         raise DispatchError("Укажите поручение и актуальную версию вопроса.", 400)
     if not (request_id.strip() and text.strip()) or source not in {"board", "lead", "telegram"}:
@@ -3852,7 +3895,7 @@ def send_reply(tasks_dir: Path, task_id: str, run_id: int | None, session_id: st
     if not task or is_terminal(pipeline, task["meta"].get("status", "")):
         refusal = DispatchError("Поручение закрыто.")
     reply = store.accept_reply(tasks_dir, task_id, run_id, session_id, question_id, version,
-                               source, request_id, text.strip(), refusal, lead)
+                               source, request_id, (LEAD_REPLY if by_lead else "") + text.strip(), refusal, lead)
     try:
         process.ensure()
     except OSError:
@@ -4021,7 +4064,9 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
                   allowed_task_ids: list[str] | None = None, max_tasks: int | None = None,
                   proposal_id: int | None = None, run_id: int | None = None, turn_id: str = "",
                   text: str = "", context: str = "", constraints: str = "",
-                  harness: str = DEFAULT_HARNESS, executor_harness: str = "") -> dict:
+                  harness: str = DEFAULT_HARNESS, executor_harness: str = "", lead_answers: bool = False) -> dict:
+    if lead_answers and operation != "start":
+        raise DispatchError("Ключ --lead-answers нужен при запуске. В идущем проходе выполните dispatch queue lead-answers.", 400)
     if executor_harness and operation != "start":
         raise DispatchError("Среду исполнителя выбирают при запуске. Завершите проход и начните новый.", 400)
     if harness not in LEAD_HARNESSES:
@@ -4038,7 +4083,7 @@ def queue_command(tasks_dir: Path, source: str, operation: str, *, request_id: s
             raise DispatchError("Укажите режим и текст поручения. Для одной задачи предел равен одному.", 400)
         attach_lead(harness, source, tasks_dir)
         queue = store.start_queue(tasks_dir, source, request_id, mode, ids, 1 if mode == "once" else max_tasks,
-                                  text, context, constraints, harness, executor_harness)
+                                  text, context, constraints, harness, executor_harness, lead_answers)
     else:
         if operation != "status" and queue_id is None:
             raise DispatchError("Укажите номер прохода из его текущего состояния.", 400)
@@ -4345,7 +4390,7 @@ def _set_delivery_ready(work: dict, run: dict, text: str) -> None:
 
 
 def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str, text: str,
-                     harness: str = DEFAULT_HARNESS) -> dict:
+                     harness: str = DEFAULT_HARNESS, by_lead: bool = False) -> dict:
     with _delivery_lock:
         work = store.workspace(tasks_dir, task_id)
         task = parse_task(tasks_dir, task_id)
@@ -4373,9 +4418,10 @@ def delivery_command(tasks_dir: Path, task_id: str, source: str, operation: str,
                 notes = section_body(task["body"], NOTES_SECTION) or section_body(task["body"], LEGACY_NOTES_SECTION) or ""
                 def record_decision() -> None:
                     if not any(line.endswith((" · " + decision, " — " + decision)) for line in notes.splitlines()):
-                        append_note(Path(tasks_dir) / task["file"], decision, f"человек ({HARNESS_NAMES[harness]})")
+                        author = "ведущий" if by_lead else "человек"
+                        append_note(Path(tasks_dir) / task["file"], decision, f"{author} ({HARNESS_NAMES[harness]})")
 
-                store.change_workspace(work, phase="confirmed", record_acceptance=True, accepted_in=harness,
+                store.change_workspace(work, phase="confirmed", record_acceptance=True, accepted_in=harness, by_lead=by_lead,
                                        ending_review=run["id"] if run else None, review_note=record_decision)
                 return status(tasks_dir, task_id)
             check_former_lead(run, source)
@@ -4484,6 +4530,13 @@ def _decision_note(task_id: str) -> str:
             '--note "решение" --from-user --agent "твоя модель"`. Бери только то, что относится к задаче, '
             "и ничего не добавляй от имени пользователя. На ответ «да» назови, что именно согласовано. "
             "Этой записи достаточно, второй раз о согласии не пиши")
+
+
+def _lead_decision_note(task_id: str) -> str:
+    return ("Это решение ведущего, а не слова пользователя. Оно действует как ответ на вопрос и как согласование. "
+            f'Запиши решение и его основание в карточку: `py tasks/set_status.py {task_id} '
+            '--note "решение. Основание: где это сказано" --from-lead --agent "твоя модель"`. '
+            "Затем закрой вопрос той же строкой через dispatch resolve")
 
 
 CHOICE_RETURN = "Чтобы продолжить, попросите ведущего вернуть задачу с другой моделью или уровнем."
@@ -5411,7 +5464,8 @@ class Worker:
                 "Это запись Taskmark для ведущего чата. Сверь её с поручением и сообщи пользователю. "
                 "Для вопроса вынеси на решение только то, что требует человека. Для сдачи укажи карточку, "
                 "сделанное, проверки, рабочую версию и пошаговую приёмку. "
-                "Решения и приёмку записывай только после ответа пользователя."
+                + ("Приёмку записывай только после ответа или по прямому поручению пользователя." if _lead_may_answer(event)
+                   else "Решения и приёмку записывай только после ответа пользователя.")
             ))
             if event["kind"].startswith("queue_"):
                 payload["instruction"] = (
@@ -5651,11 +5705,17 @@ class Worker:
     def _deliver_replies(self, run: dict, snapshot: CodexSnapshot) -> bool:
         for reply in self.store.pending_replies(run["id"]):
             message = _reply_text(reply)
+            by_lead = reply["source"] == "lead" and reply["text"].startswith(LEAD_REPLY)
+            if by_lead:
+                message += f"\n\n{_lead_decision_note(run['task_id'])}."
             if reply["question_kind"] == "recovery_question":
+                agreed = ("Ведущий решил, каким будет следующий шаг" if by_lead
+                          else "Ведущий согласовал с человеком следующий шаг")
+                record = "" if by_lead else f"Когда решение ясно, {_decision_note(run['task_id'])}. Затем закрой вопрос. "
                 message = (
-                    "Ведущий согласовал с человеком следующий шаг для исходного поручения. "
+                    f"{agreed} для исходного поручения. "
                     "Сверь карточку, границы задачи и имеющиеся правки. "
-                    f"Когда решение ясно, {_decision_note(run['task_id'])}. Затем закрой вопрос. "
+                    f"{record}"
                     f"Учитывай ранее отклонённые действия и действующие ограничения {agent_name(run)}.\n\n"
                     f"Вопрос ведущего:\n{reply['question_text']}\n\n{message}"
                 )

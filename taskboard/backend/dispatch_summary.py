@@ -88,10 +88,12 @@ def summary(tasks_dir: Path, source: str) -> dict:
             else:
                 groups["В работе"].append(f"{line} {STATES.get(state, STOPPED).format(task=task_id)}.")
         for queue in db.execute("""
-            SELECT id, state FROM dispatch_queues WHERE tasks_dir = ? AND source_session_id = ? AND state <> 'finished'
+            SELECT id, state, lead_answers FROM dispatch_queues WHERE tasks_dir = ? AND source_session_id = ? AND state <> 'finished'
         """, (str(tasks_dir), source)):
             pause = ", на паузе" if queue["state"] == "paused" else ""
-            groups["В работе"].append(f"- Проход по очереди №{queue['id']}{pause}. Подробности в dispatch queue status.")
+            groups["В работе"].append(f"- Проход по очереди №{queue['id']}{pause}. Подробности в dispatch queue status."
+                                      + (" Пользователь разрешил тебе отвечать на вопросы исполнителей."
+                                         if queue["lead_answers"] else ""))
         found = [f"{title}:\n" + "\n".join(lines) for title, lines in groups.items() if lines]
         if not found and _handed_over(db, str(tasks_dir), source):
             return {"summary": "", "open": False}
