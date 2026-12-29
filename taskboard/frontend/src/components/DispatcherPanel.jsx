@@ -1,5 +1,7 @@
 import { dispatchAttention } from '../dispatchAttention'
 import { assignmentLabel, badgeState, inRevision, stateLabel, STOP_STATES } from '../dispatchPresentation'
+import { LIMIT_CANCELLED, waitExplanation } from '../dispatchWait'
+import { deadline } from '../when'
 import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
@@ -580,21 +582,6 @@ const SUMMARY_FORMS = {
   neutral: ['ждёт', 'ждут', 'ждут'],
 }
 
-function calendarDay(date) {
-  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000
-}
-
-function deadline(seconds) {
-  const date = new Date(seconds * 1000)
-  const time = TIME.format(date)
-  const days = calendarDay(date) - calendarDay(new Date(Date.now()))
-  if (!days) return `в ${time}`
-  if (days === 1) return `завтра в ${time}`
-  const day = date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })
-  const offset = days > 1 ? `, через ${countText(days, 'день', 'дня', 'дней')}` : ''
-  return `${day} в ${time}${offset}`
-}
-
 function stopDescription(state, run) {
   if (state === 'network') return { reason: 'нет сети', when: run.next_probe ? `повтор ${deadline(run.next_probe)}` : '' }
   const until = state === 'limit_wait' ? run.waits?.until : run.limit_until
@@ -982,10 +969,9 @@ function limitReason(text) {
   return (text || '').replace(/^Лимит исчерпан\.?\s*/, '')
     .replace('Срок неизвестен.', 'Срок восстановления неизвестен.')
     .replace('Лимит ещё не восстановлен.', 'Лимит ещё не восстановился.')
-    .replace(/Ожидаемое восстановление — (\d{2}\.\d{2}\.\d{4}) (\d\d:\d\d)(?::\d\d)?/, 'Восстановится $1 в $2')
 }
 
-function LimitWait({ project, run }) {
+function LimitWait({ project, run, explanation }) {
   const [pending, setPending] = useState(false)
   const [cancelled, setCancelled] = useState(false)
   const [error, setError] = useState('')
@@ -1001,12 +987,10 @@ function LimitWait({ project, run }) {
       setPending(false)
     }
   }
-  if (cancelled) return <p role="status">Автопродолжение отменено.</p>
+  if (cancelled) return <p role="status">{LIMIT_CANCELLED}</p>
   return (
-    <div>
-      {run.next_probe * 1000 > Date.now() && (
-        <p>Проверка и продолжение {deadline(run.next_probe)}.</p>
-      )}
+    <div className="dispatcher-task-wait">
+      <p>{explanation}</p>
       <button type="button" className="dispatcher-control" disabled={pending} onClick={cancel}>
         Отменить автопродолжение
       </button>
@@ -1027,7 +1011,9 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
   const state = run.display_state || run.state
   const obstacle = dispatchAttention(run).stop === 'obstacle'
   const reason = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
-  const attention = state === 'limit' ? limitReason(reason) : reason
+  const waiting = waitExplanation(run)
+  const canCancel = waiting && state === 'limit' && run.next_probe && run.recovery?.id
+  const attention = waiting || (state === 'limit' ? limitReason(reason) : reason)
   const showAttention = obstacle || attention || run.integration || run.reply_delivery || ['ready', 'limit'].includes(state)
   const latest = run.stages.filter(step => step.status !== 'future').at(-1)
   const stage = selectedStage === 'all' ? null
@@ -1064,12 +1050,11 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
       </header>
       {showAttention && (
         <div className="dispatcher-task-attention">
-          {obstacle ? <Obstacle run={run} /> : attention && <p>{attention}</p>}
+          {obstacle ? <Obstacle run={run} /> : canCancel
+            ? <LimitWait key={`${run.recovery.id}-${run.next_probe}`} project={project} run={run} explanation={waiting} />
+            : attention && <p>{attention}</p>}
           {run.reply_delivery === 'failed' && <p>{REPLY_FAILED_NEXT}</p>}
           <ProbeTimes run={run} />
-          {state === 'limit' && run.next_probe && run.recovery && (
-            <LimitWait key={`${run.recovery.id}-${run.next_probe}`} project={project} run={run} />
-          )}
         </div>
       )}
       {run.activity && (

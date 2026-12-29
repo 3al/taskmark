@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 
 from backend import dispatch_display
-from backend import config, dispatch, dispatch_choice, dispatch_transfer, env_fitness, registry
+from backend import config, dispatch, dispatch_choice, dispatch_limits, dispatch_transfer, env_fitness, registry
 from backend.board_parser import parse_board
 from backend.chat_open import run_commands
 from backend.stall import annotate_stall, stall_of
@@ -723,8 +723,8 @@ def overview() -> dict:
                 hold = limits[harness]
                 if hold and hold["known"] and not hold["probing"]:
                     view["waits"]["until"] = hold["until"]
-            if state == "limit" and "Срок неизвестен" not in (run["detail"] or ""):
-                view["limit_until"] = run["next_probe"]
+            if state == "limit":
+                view["limit_until"] = dispatch_limits.known_until(run)
             executor["detail"] = _executor_detail(run, state, executor, view["activity"])
             stages, events = _timeline(run, state, executor["state"] == "working")
             workspace = dispatch.store.workspace(tasks_dir, run["task_id"]) if run["state"] == "ready" else None

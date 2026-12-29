@@ -81,6 +81,11 @@ def description(reset, *, repeated=False):
     return prefix + (f"Ожидаемое восстановление — {when}." if when else "Срок неизвестен.")
 
 
+def known_until(run):
+    """Время восстановления, если следующая попытка назначена на известный срок."""
+    return None if "Срок неизвестен" in (run["detail"] or "") else run["next_probe"]
+
+
 def check(client, key, required, now):
     """Вернуть доступность, срок и имена окон, которые нужно проверить повторно.
 

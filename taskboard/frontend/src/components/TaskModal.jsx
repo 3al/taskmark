@@ -1,5 +1,6 @@
 import { dispatchAttention } from '../dispatchAttention'
 import { assignmentLabel, badgeState, stateLabel } from '../dispatchPresentation'
+import { waitExplanation } from '../dispatchWait'
 import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { Fragment, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react'
@@ -211,7 +212,8 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
     ? presentation.slice(0, -deliverySuffix.length) : presentation
   const ready = stateLabel('ready')
   const colors = 'border-zinc-700'
-  const reason = run.reply_detail || run.detail || recovery?.text
+  const waiting = waitExplanation(run)
+  const reason = waiting || run.reply_detail || run.detail || recovery?.text
   const dialogueLabel = 'Диалог с исполнителем'
   const report = isReady && run.report
   const details = (
@@ -239,7 +241,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
         <p className="whitespace-pre-wrap break-words text-zinc-400">{reason}</p>
       )}
       {failedReply ? <p className="text-zinc-200">{REPLY_FAILED_NEXT}</p>
-        : recovery && !hasQuestion && <p className="text-zinc-200">{recovery.next_step}</p>}
+        : recovery && !hasQuestion && !waiting && <p className="text-zinc-200">{recovery.next_step}</p>}
       {cwd && <p className="break-all font-mono text-xs text-zinc-400">{cwd}</p>}
       {(canResume || hasLead) && (
         <div role="group" aria-label="Открыть чат" className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
