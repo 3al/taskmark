@@ -190,29 +190,30 @@ select option {
 .dispatch-tone.dispatch-surface { background: var(--tone-fill, transparent); }
 .dispatch-tone[data-tone='red-outline'].dispatch-surface { box-shadow: inset 0 0 0 1px var(--tone-line); }
 
-.task-dialogue-host:has(.dispatch-dialogue-expanded) { height: 85dvh; max-height: 85dvh; }
-.dispatch-dialogue-host .dispatcher-thread.dispatch-dialogue-expanded {
+.task-dialogue-host:has(.dispatch-expanded) { height: 85dvh; max-height: 85dvh; }
+.dispatch-dialogue-host .dispatch-expanded {
   position: absolute;
   inset: 0;
   z-index: 3;
   display: flex;
   flex-direction: column;
   border: 0;
+  border-left: var(--expanded-edge, 0);
   border-radius: 0;
   overflow: hidden;
 }
-/* Соседние ветви закрыты диалогом. Их размеры сохраняются для возврата. */
-:is(.dispatch-dialogue-host, .dispatch-dialogue-host *):has(.dispatch-dialogue-expanded)
-  > :not(.dispatch-dialogue-expanded, :has(.dispatch-dialogue-expanded)) { visibility: hidden; }
-.dispatch-dialogue-expanded > :not(.dispatch-dialogue-conversation) { flex: none; }
-.dispatch-dialogue-expanded .dispatch-dialogue-conversation {
+/* Соседние ветви закрыты развёрнутым блоком. Их размеры сохраняются для возврата. */
+:is(.dispatch-dialogue-host, .dispatch-dialogue-host *):has(.dispatch-expanded)
+  > :not(.dispatch-expanded, :has(.dispatch-expanded)) { visibility: hidden; }
+.dispatch-expanded > :not(.dispatch-dialogue-conversation) { flex: none; }
+.dispatch-expanded .dispatch-dialogue-conversation {
   flex: 1 1 0;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
 }
-.dispatch-dialogue-expanded .dispatch-dialogue-entries { max-height: none; overflow: visible; }
-.dispatch-dialogue-expanded form { max-height: 55%; overflow-y: auto; }
+.dispatch-expanded .dispatch-dialogue-entries { max-height: none; overflow: visible; }
+.dispatch-expanded form { max-height: 55%; overflow-y: auto; }
 
 @media (max-width: 650px) {
   .dispatch-dialogue-toggle[aria-expanded='false'] > span { display: none; }

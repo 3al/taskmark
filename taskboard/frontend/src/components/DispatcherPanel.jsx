@@ -2,7 +2,7 @@ import { dispatchAttention } from '../dispatchAttention'
 import { assignmentLabel, badgeState, inRevision, stateLabel, STOP_STATES } from '../dispatchPresentation'
 import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import ProbeTimes from './ProbeTimes'
 import TurnActivity, { ACTIVITY_MARKS } from './TurnActivity'
@@ -15,6 +15,7 @@ import { integrationText } from '../integration'
 import { chatOpening, harnessName } from '../harness'
 import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
+import { applyPlace, atEnd, ExpandButton, ExpandedHeading, readPlace, useExpandedView } from './ExpandedView'
 import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
 
@@ -724,7 +725,8 @@ function stageDescription(step) {
     step.occurred_at && TIME.format(new Date(step.occurred_at))].filter(Boolean))].join(' · ')
 }
 
-function StageCaption({ step }) {
+function StageCaption({ step, compact }) {
+  if (compact) return <strong>{step.label}</strong>
   return <>
     <strong>{step.label}</strong>
     {!step.qualifier && <span className="sr-only">{STAGE_STATES[step.status]}</span>}
@@ -733,7 +735,8 @@ function StageCaption({ step }) {
   </>
 }
 
-function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }) {
+// compact — та же цепочка одной строкой над развёрнутыми событиями
+function Progress({ stages, selected, onSelect, onShowAll, onAnswer, state, replyDelivery, compact = false }) {
   const steps = stages.map(step => {
     const current = step.status === 'working' || step.status === 'pending'
     const answer = !step.qualifier && current && state === 'question'
@@ -746,11 +749,18 @@ function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }
   const anchor = useRef(null)
   const currentIndex = steps.findIndex(step => step.status !== 'done')
   const hidden = steps.length > 6 && currentIndex > 1 ? steps.slice(1, currentIndex) : []
-  const visible = hidden.length ? [steps[0], null, ...steps.slice(currentIndex)] : steps
+  const chain = hidden.length ? [steps[0], null, ...steps.slice(currentIndex)] : steps
+  const visible = compact ? chain.filter(step => step?.status !== 'future') : chain
   const picked = hidden.find(step => step.id === selected)
   return (
-    <section className="dispatcher-block dispatcher-progress" aria-label="Ход поручения">
-      <h4>Ход поручения</h4>
+    <section className={compact ? 'dispatcher-track' : 'dispatcher-block dispatcher-progress'}
+             aria-label={compact ? 'Этапы поручения' : 'Ход поручения'}>
+      {compact ? (
+        <button type="button" className="dispatcher-control" aria-pressed={!selected} onClick={onShowAll}
+                aria-label="Все события" title="Все события">
+          Все<span> события</span>
+        </button>
+      ) : <h4>Ход поручения</h4>}
       <ol className="dispatcher-stages" style={{ '--step-count': visible.length || 1 }}>
         {visible.map(step => {
           if (!step) return (
@@ -760,7 +770,7 @@ function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }
                       aria-label={`Все этапы, скрыто ${hidden.length}${picked ? ', ' + stageDescription(picked) : ''}`}
                       onClick={() => setExpanded(true)}>
                 <span className="dispatcher-stage-dot dispatcher-stack">{hidden.length}</span>
-                {picked ? <StageCaption step={picked} /> : <strong>{countText(hidden.length, 'этап', 'этапа', 'этапов')}</strong>}
+                {picked ? <StageCaption step={picked} compact={compact} /> : <strong>{countText(hidden.length, 'этап', 'этапа', 'этапов')}</strong>}
               </button>
             </li>
           )
@@ -773,10 +783,11 @@ function Progress({ stages, selected, onSelect, onAnswer, state, replyDelivery }
                 <span className="dispatcher-stage-dot" aria-hidden="true">
                   {step.status === 'done' ? '✓' : step.status === 'interrupted' ? '!' : current ? '•' : ''}
                 </span>
-                <StageCaption step={step} />
+                <StageCaption step={step} compact={compact} />
               </button>
               {step.answer && (
-                <AnswerButton className="dispatcher-stage-qualifier dispatcher-stage-answer" onAnswer={onAnswer}>
+                <AnswerButton className="dispatcher-stage-qualifier dispatcher-stage-answer" onAnswer={onAnswer}
+                              tone={compact ? stateLabel('waiting').tone : undefined}>
                   {step.qualifier}
                 </AnswerButton>
               )}
@@ -828,26 +839,67 @@ function Participants({ run, displayState, onAnswer }) {
   )
 }
 
-function History({ run, stage, onShowAll }) {
+function History({ run, stage, onShowAll, onExpand, progress }) {
   const events = stage ? run.events.filter(event => event.stage === stage.id) : run.events
   const days = new Set(run.events.filter(event => event.occurred_at)
     .map(event => new Date(event.occurred_at).toLocaleDateString('ru')))
   const showDate = days.size > 1
+  const filter = stage?.id || 'all'
+  const list = useRef(null)
+  const place = useRef(null)
+  const restored = useRef(null)
+  const shown = useRef({})
+  const view = useExpandedView(changeMode)
+  const { expanded } = view
+  // Сверяем до обновления DOM: новая запись отодвинет конец ленты
+  const followEnd = expanded && list.current && atEnd(list.current)
+
+  function changeMode() {
+    // Лента, которая помещается целиком, остаётся на своём начале
+    place.current = readPlace(list.current, restored.current, list.current?.scrollTop > 0)
+    onExpand(!expanded)
+    view.toggle()
+  }
+
+  useLayoutEffect(() => {
+    if (!place.current) return
+    restored.current = applyPlace(list.current, place.current)
+    place.current = null
+  }, [expanded])
+
+  useLayoutEffect(() => {
+    const scroller = list.current
+    const added = shown.current.filter === filter && scroller?.children[shown.current.count]
+    if (followEnd && added) {
+      scroller.scrollTop += added.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+    }
+    shown.current = { filter, count: events.length }
+  }, [filter, events.length])
+
   return (
-    <section className="dispatcher-inspector-view dispatcher-history" aria-label="События поручения">
-      <div className="dispatcher-history-heading">
-        <h4>{stage?.label || 'История поручения'}</h4>
-        <span>
-          <button type="button" className="dispatcher-control" aria-pressed={!stage} onClick={onShowAll}>
-            Все события поручения
-          </button>
-          <Hint label="О событиях поручения">
-            История от запуска до текущего этапа, включая остановки, повторные сдачи и работу прежних исполнителей.
-          </Hint>
-        </span>
-      </div>
+    <section ref={view.frame} id={view.controls} aria-label={expanded ? 'Развёрнутые события' : 'События поручения'}
+             role={expanded ? 'dialog' : undefined} aria-modal={expanded || undefined}
+             className={`dispatcher-inspector-view dispatcher-history${expanded ? ' dispatch-expanded' : ''}`}>
+      {expanded ? <>
+        <ExpandedHeading taskId={run.task_id} title={run.title} agent={harnessName(run.harness)}
+                         view={view} onCollapse={changeMode} />
+        <Progress {...progress} compact onShowAll={onShowAll} />
+      </> : (
+        <div className="dispatcher-history-heading">
+          <h4>{stage?.label || 'История поручения'}</h4>
+          <span>
+            <button type="button" className="dispatcher-control" aria-pressed={!stage} onClick={onShowAll}>
+              Все события поручения
+            </button>
+            <Hint label="О событиях поручения">
+              История от запуска до текущего этапа, включая остановки, повторные сдачи и работу прежних исполнителей.
+            </Hint>
+            <ExpandButton view={view} label="Развернуть события" onClick={changeMode} />
+          </span>
+        </div>
+      )}
       {events.length ? (
-        <ol key={stage?.id || 'all'} tabIndex={0} className={`dispatcher-events${showDate ? ' dispatcher-events--dated' : ''}`} aria-live="polite">
+        <ol ref={list} key={filter} tabIndex={0} className={`dispatcher-events${showDate ? ' dispatcher-events--dated' : ''}`} aria-live="polite">
           {events.map(event => (
             <li key={event.id} data-role={event.role} data-important={event.important || undefined}>
               {event.occurred_at ? <Timestamp value={event.occurred_at} date={showDate} />
@@ -960,6 +1012,8 @@ function LimitWait({ project, run }) {
 
 function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAnswerReady }) {
   const [selectedStage, setSelectedStage] = useState(null)
+  // Этап, который читают в развёрнутой ленте. Поручение может уйти дальше, лента остаётся на нём
+  const [heldStage, setHeldStage] = useState(null)
   const [view, setView] = useState('history')
   const viewGroup = useId()
   useEffect(() => {
@@ -969,12 +1023,21 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
   const obstacle = dispatchAttention(run).stop === 'obstacle'
   const reason = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
   const attention = state === 'limit' ? limitReason(reason) : reason
+  const latest = run.stages.filter(step => step.status !== 'future').at(-1)
   const stage = selectedStage === 'all' ? null
-    : run.stages.find(step => step.id === selectedStage) || run.stages.filter(step => step.status !== 'future').at(-1)
+    : run.stages.find(step => step.id === (selectedStage || heldStage)) || latest
   const answer = () => onAnswer({ project, run })
   function chooseStage(id) {
     setSelectedStage(id)
     setView('history')
+  }
+  // Невыбранный этап после сворачивания снова следует за поручением, если за время чтения оно не ушло дальше
+  function holdStage(expanded) {
+    setHeldStage(expanded ? stage?.id : null)
+    if (!expanded && heldStage !== latest?.id) setSelectedStage(chosen => chosen || heldStage)
+  }
+  const progress = {
+    stages: run.stages, selected: stage?.id, onSelect: chooseStage, state, replyDelivery: run.reply_delivery,
   }
   return (
     <article className="dispatcher-task">
@@ -1007,8 +1070,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
           <TurnActivity activity={run.activity} />
         </div>
       )}
-      <Progress stages={run.stages} selected={stage?.id} onSelect={chooseStage} onAnswer={answer} state={state}
-                replyDelivery={run.reply_delivery} />
+      <Progress {...progress} onAnswer={answer} />
       <Participants run={run} displayState={state} onAnswer={answer} />
       <div className="dispatcher-block dispatcher-inspector">
         <fieldset>
@@ -1020,7 +1082,11 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
             </label>
           ))}
         </fieldset>
-        {view === 'history' && <History run={run} stage={stage} onShowAll={() => setSelectedStage('all')} />}
+        {view === 'history' && <History run={run} stage={stage} onShowAll={() => setSelectedStage('all')}
+                                        onExpand={holdStage} progress={{ ...progress, onAnswer: () => {
+                                          holdStage(false)
+                                          answer()
+                                        } }} />}
         {view === 'dialogue' && <Dialogue run={run} project={project} answering={answering}
                                             onAnswerReady={onAnswerReady} />}
         {view === 'folder' && <section className="dispatcher-inspector-view" aria-label="Рабочая папка">
@@ -1081,7 +1147,7 @@ export default function DispatcherPanel({ open, revision, onToggle, onOpenTask, 
         onToggle(false)
         tab.current?.focus()
       }
-      if (event.key === 'Tab' && !drawer.current.querySelector('.dispatch-dialogue-expanded')) {
+      if (event.key === 'Tab' && !drawer.current.querySelector('.dispatch-expanded')) {
         const items = [...drawer.current.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex="0"]')]
           .filter(item => !item.disabled && !item.closest('details:not([open]) > :not(summary)'))
         if (!items.length) return
