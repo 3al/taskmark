@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from backend import dispatch_display
 from backend import config, dispatch_activity, dispatch_choice, dispatch_git, dispatch_limits, dispatch_network
-from backend import notices, registry
+from backend import dispatch_usage, notices, registry
 from backend.agents import (HARNESS_NAMES, Busy, Checking, Choice, ChoiceRefused, LaunchFailed, NotSent, Rejected,
                             SessionBusy, Turn, Unavailable)
 from backend.agents.claude_executor import ClaudeExecutor
@@ -37,7 +37,7 @@ from backend.task_parser import find_task_file, parse_task, replace_section, sec
 
 SETTING = "autonomy_enabled"
 # Версия схемы базы поручений.
-SCHEMA = 25
+SCHEMA = 26
 PROBE_DELAYS = (5, 15, 30, 60, 120, 300)
 # После стольких неудачных сверок подряд место в очереди на интеграцию переходит ждущему.
 INTEGRATION_PROBES = 3
@@ -564,6 +564,38 @@ class Store:
             db.execute(f"""
                 UPDATE dispatch_runs SET next_probe = NULL, probe_step = 0, limit_scope = NULL
                 WHERE {FINISHED} AND (next_probe IS NOT NULL OR probe_step <> 0 OR limit_scope IS NOT NULL)
+            """)
+        if version < 26:
+            # Расход ходов исполнителей. Числа лежат в JSON под именами среды.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_turn_usage (
+                    harness TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                    run_id INTEGER NOT NULL REFERENCES dispatch_runs(id),
+                    parent_turn TEXT, agent TEXT, consultation INTEGER NOT NULL DEFAULT 0,
+                    started_at REAL, ended_at REAL, outcome TEXT, model TEXT, effort TEXT, version TEXT,
+                    tokens TEXT, models TEXT, session_tokens TEXT, context TEXT, limits TEXT,
+                    nested INTEGER, source TEXT,
+                    PRIMARY KEY (harness, session_id, turn_id)
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS dispatch_usage_run ON dispatch_turn_usage(run_id)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_usage_sessions (
+                    harness TEXT NOT NULL, session_id TEXT NOT NULL, mark TEXT NOT NULL,
+                    settled INTEGER NOT NULL, turns INTEGER NOT NULL, skipped INTEGER NOT NULL,
+                    problem TEXT, collected_at TEXT NOT NULL,
+                    PRIMARY KEY (harness, session_id)
+                )
+            """)
+            # Возобновлённая сессия снова даёт расход.
+            db.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS dispatch_usage_again
+                AFTER UPDATE OF state, session_id ON dispatch_runs
+                WHEN NEW.session_id IS NOT NULL AND NOT (NEW.{FINISHED})
+                BEGIN
+                    UPDATE dispatch_usage_sessions SET settled = 0
+                    WHERE harness = NEW.harness AND session_id = NEW.session_id AND settled;
+                END
             """)
         # Не дошедшее до сдачи сообщение исполнитель получит вопросом о сданной работе.
         db.execute(f"""
@@ -2039,6 +2071,30 @@ class Store:
                                     AND kind IN ('accepted', 'completed'))
                   ))
                 UNION SELECT lead_harness, source_session_id FROM dispatch_queues WHERE state <> 'finished'
+            """)]
+
+    def usage_sessions(self) -> list[dict]:
+        """Сессии исполнителей, где мог появиться расход. Свежие впереди: прошлое их не задержит.
+
+        over — новых ходов не будет, эта сверка последняя. Идущий ход ждём до конца.
+        """
+        if not self.path.is_file():
+            return []
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(f"""
+                WITH sessions AS (
+                    SELECT harness, session_id, MAX(id) AS latest, MIN({FINISHED}) AS finished
+                    FROM dispatch_runs WHERE session_id IS NOT NULL GROUP BY harness, session_id
+                    HAVING MIN(kind = 'local') = 0 AND MIN({FINISHED} OR state IN ('idle', '{SUSPENDED}', '{RETURNING}'))
+                )
+                SELECT s.harness, s.session_id, seen.mark, s.finished AND NOT (
+                    run.state = 'ready' AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = run.id
+                                                        AND kind IN ('accepted', 'completed'))
+                    AND NOT EXISTS (SELECT 1 FROM dispatch_runs newer WHERE newer.tasks_dir = run.tasks_dir
+                                    AND newer.task_id = run.task_id AND newer.id > run.id)) AS over
+                FROM sessions s JOIN dispatch_runs run ON run.id = s.latest
+                LEFT JOIN dispatch_usage_sessions seen ON seen.harness = s.harness AND seen.session_id = s.session_id
+                WHERE COALESCE(seen.settled, 0) = 0 ORDER BY s.latest DESC
             """)]
 
     def route_candidates(self) -> list[dict]:
@@ -5477,7 +5533,7 @@ class Worker:
             else:
                 self._refuse_choice(run, turn.choice, action, turn=turn)
             return True
-        if turn.begun:
+        if turn.begun and turn.named:
             changed = bool(run["choice_before"]) and self.store.confirm_choice(run, turn.id)
             changed |= bool(run["model"]) and self.store.note_other_model(run)
             if changed and self.on_change is not None:
@@ -6101,6 +6157,7 @@ def main() -> None:
         sys.stdout.buffer.flush()
 
     worker = Worker(store, {name: adapter() for name, adapter in ADAPTERS.items()}, on_change=notify_change)
+    collector = dispatch_usage.Collector(store, {name: adapter() for name, adapter in ADAPTERS.items()})
     observer = Worker(store, {name: adapter() for name, adapter in ADAPTERS.items()})
 
     def observe_leads():
@@ -6110,6 +6167,12 @@ def main() -> None:
             except (OSError, sqlite3.Error):
                 pass
             stop.wait(3)
+
+    def collect_usage():
+        """Отдельный поток: чтение файлов сред не задерживает поручения."""
+        while not stop.is_set():
+            stop.wait(dispatch_usage.BREATH if collector.step() else dispatch_usage.PAUSE)
+
     store.path.parent.mkdir(parents=True, exist_ok=True)
     # При аварийном завершении Taskmark предыдущее дочернее выполнение ещё
     # может выходить из RPC. Второй процесс ждёт освобождения системной блокировки.
@@ -6122,6 +6185,7 @@ def main() -> None:
                 continue
             break
         Thread(target=observe_leads, daemon=True).start()
+        Thread(target=collect_usage, daemon=True).start()
         while not stop.is_set():
             try:
                 worker.tick()

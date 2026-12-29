@@ -10,6 +10,8 @@ import re
 
 from backend import dispatch_codex, dispatch_limits
 from backend.agents import Activity, Busy, Choice, NotSent, Rejected, Snapshot, Turn, Unavailable
+from backend.agents.codex_usage import Rollouts, last_choice
+from backend.agents.journal import LastRecord, TurnUsage
 
 _TURN_STATES = {"inProgress": "running", "completed": "completed", "failed": "failed", "interrupted": "interrupted"}
 # Codex принимает консультацию только в свободную сессию, иначе её можно повторить.
@@ -54,6 +56,7 @@ def _turn(raw: dict) -> CodexTurn:
 class CodexSnapshot(Snapshot):
     status: str = ""  # Состояние словами Codex, только для текста ошибки.
     model: tuple[str | None, str | None] = (None, None)
+    path: Path | None = None  # Файл сессии: служба называет в нём модель и уровень каждого хода.
 
     def input_turn(self, text: str) -> Turn | None:
         """Последний ход, начатый этим текстом."""
@@ -123,12 +126,12 @@ def _snapshot(session: str, thread: dict) -> CodexSnapshot:
         state = "waiting" if waiting else "working"
     else:
         state = {"idle": "idle", "notLoaded": "idle", "systemError": "unavailable"}.get(kind, "unknown")
-    name, cwd = thread.get("name"), thread.get("cwd")
+    name, cwd, path = thread.get("name"), thread.get("cwd"), thread.get("path")
     return CodexSnapshot(
         state=state, session=thread.get("id", session), cwd=Path(cwd).resolve() if cwd else None,
         loaded=kind != "notLoaded", waiting=waiting, name=name.strip() if isinstance(name, str) else "",
         turns=tuple(_turn(raw) for raw in thread.get("turns") or ()),
-        status=str(kind), model=dispatch_codex.model_info(thread),
+        status=str(kind), model=dispatch_codex.model_info(thread), path=Path(path) if isinstance(path, str) and path else None,
     )
 
 
@@ -138,6 +141,8 @@ class CodexAgent:
 
     def __init__(self, client=None):
         self.client = client if client is not None else dispatch_codex.Codex()
+        self._choices = LastRecord(b'"turn_context"', last_choice)
+        self._rollouts = Rollouts()
 
     def _call(self, method: str, *args, **kwargs):
         try:
@@ -204,16 +209,29 @@ class CodexAgent:
             raise Rejected("При загрузке изменился последний ход Codex. Сверьте историю сессии.")
 
     def model(self, session: str, snapshot: CodexSnapshot | None = None) -> tuple[str | None, str | None]:
-        """Последние известные модель и уровень. thread/read сообщает их не всегда."""
+        """Модель и уровень последнего хода. Файл сессии точнее: thread/read сообщает их не всегда."""
         previous, previous_effort = self.client.models.get(session, (None, None))
         if snapshot is None:
             return previous, previous_effort
         model, effort = snapshot.model
+        found = self._choices.read(snapshot.path) if snapshot.path else None
+        # Запись нового хода могла ещё не появиться, прошлая о нём ничего не говорит.
+        if found and snapshot.latest.id in {None, found[0]}:
+            model, effort = found[1:]
         if not model or model == previous:
             model = model or previous
             effort = effort or previous_effort
         self.client.models[session] = (model, effort)
         return model, effort
+
+    def usage(self, session: str) -> list[TurnUsage] | None:
+        """Законченные ходы сессии с расходом. None: файла сессии нет."""
+        return self._rollouts.turns(session)
+
+    def usage_mark(self, session: str) -> str:
+        """Меняется, когда в сессии появились новые сведения о расходе."""
+        path = self._rollouts.main(session)
+        return str(path.stat().st_size) if path else ""
 
     def check_choice(self, session: str, choice: Choice) -> None:
         if any(choice):

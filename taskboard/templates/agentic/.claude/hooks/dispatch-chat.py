@@ -24,6 +24,7 @@ MARKER = "[taskmark:{}]"
 WAIT_SECONDS = 24 * 60 * 60
 INBOX = "Входящие Taskmark для ведущего чата."
 STALE_SECONDS = 24 * 60 * 60
+JOURNAL_TAIL = 512 * 1024  # Журнал бывает в десятки мегабайт, целиком он не читается.
 CONTINUE = (
     "Продолжи работу сейчас с места обрыва, реплики пользователя не жди. Сначала сверь состояние: часть шагов "
     "могла выполниться. Доделай начатое в пределах своих полномочий и сообщи результат. Действие, которое "
@@ -123,6 +124,30 @@ def read_inbox(chat: Path, turn: dict, replying: bool = False) -> str:
     return "\n\n".join(parts)
 
 
+def effort_level(payload: dict) -> str:
+    """Уровень рассуждений хода. Из журнала чата берётся только это поле последнего ответа."""
+    effort = payload.get("effort")
+    level = effort.get("level") if isinstance(effort, dict) else None
+    if isinstance(level, str) and level:
+        return level
+    try:
+        with open(payload.get("transcript_path") or "", "rb") as journal:
+            journal.seek(max(0, journal.seek(0, os.SEEK_END) - JOURNAL_TAIL))
+            lines = journal.read().splitlines()
+    except (OSError, TypeError, ValueError):
+        return ""
+    for line in reversed(lines):
+        if b'"effort"' not in line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue  # Первая строка хвоста начинается с середины.
+        if isinstance(item, dict) and item.get("type") == "assistant" and not item.get("isSidechain"):
+            return item["effort"] if isinstance(item.get("effort"), str) else ""
+    return ""
+
+
 def finish_turn(chat: Path, state: dict, result: str, payload: dict | None = None) -> None:
     """Записать исход хода, который человек вёл в самом чате."""
     path = chat / "turns" / f"{state.pop('turn', '')}.json"
@@ -130,7 +155,8 @@ def finish_turn(chat: Path, state: dict, result: str, payload: dict | None = Non
     if record:
         write_json(path, {**record, "state": result,
                           "answer": (payload or {}).get("last_assistant_message") or "",
-                          "model": (payload or {}).get("model") or ""})
+                          "model": (payload or {}).get("model") or "",
+                          "effort": effort_level(payload) if payload else ""})
 
 
 def event(chat: Path, payload: dict) -> int:
