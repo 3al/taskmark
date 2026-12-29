@@ -228,7 +228,7 @@ test('карточка отправляет первое сообщение и �
   expect(await screen.findByText('не доставлено')).toBeTruthy()
 })
 
-test('карточка форматирует реплику и показывает локальную ссылку как подпись', async () => {
+test('карточка форматирует реплику и показывает локальную ссылку путём', async () => {
   const text = '[TASK-369](<D:/taskboard/tasks/TASK-369-отправлять-сообщения.md>) возвращена в Development.\n\n' +
     '1. **Общий диалог.**\n2. Сохранены ответы.\n\n<img src="file:///C:/test.png" onerror="alert(1)">'
   const question = '**Согласуете обновлённые сценарии?**\n\nПункты 1–4 без изменений.\n\n' +
@@ -251,7 +251,7 @@ test('карточка форматирует реплику и показыва
   expect(within(thread).getByText('Пункты 1–4 без изменений.').tagName).toBe('P')
   expect(within(thread).getByText('Общий диалог.').closest('ol')?.children).toHaveLength(2)
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
-  expect(thread.textContent).not.toContain('D:/taskboard')
+  expect(within(thread).getByText('D:\\taskboard\\tasks\\TASK-369-отправлять-сообщения.md')).toBeTruthy()
   expect(thread.querySelector('img')).toBeNull()
 })
 

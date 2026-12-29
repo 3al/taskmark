@@ -15,6 +15,7 @@ import { integrationText } from '../integration'
 import { chatOpening, harnessName } from '../harness'
 import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 import DispatchDialogue, { hasDispatchDialogue } from './DispatchDialogue'
+import EntryText from './EntryText'
 import { applyPlace, atEnd, ExpandButton, ExpandedHeading, readPlace, useExpandedView } from './ExpandedView'
 import RoleIcon from './RoleIcon'
 import './DispatcherPanel.css'
@@ -912,6 +913,7 @@ function History({ run, stage, onShowAll, onExpand, progress }) {
                 </small>
                 {event.important && <strong>Препятствие</strong>}
                 {event.report ? <div className="dispatcher-event-report"><ReadyReport text={event.text} /></div>
+                  : ['executor', 'lead'].includes(event.role) ? <EntryText text={event.text} />
                   : <span>{event.text}</span>}
                 {event.executor_change && <p>{event.executor_change}</p>}
                 {event.decision && <p className="dispatcher-decision">Решение: {event.decision}</p>}

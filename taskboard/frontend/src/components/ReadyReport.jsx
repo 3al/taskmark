@@ -1,5 +1,4 @@
-import ReactMarkdown from 'react-markdown'
-import { dialogueMarkdown } from './DispatchDialogue'
+import { EntryMarkdown } from './EntryText'
 
 // Заголовки задаёт handoff-task. Технический текст внутри последнего раздела
 // может содержать произвольные заголовки, его не разбираем.
@@ -15,7 +14,7 @@ export default function ReadyReport({ text, children }) {
   const outcome = sections['Автопроверки'] || 'исход неизвестен'
   const passed = /^прошли(?:$|[.,: —])/i.test(outcome)
   const auto = <p className={passed ? 'text-zinc-300' : 'font-medium text-amber-200'}>Автопроверки — {outcome}</p>
-  const markdown = value => <ReactMarkdown components={dialogueMarkdown}>{value}</ReactMarkdown>
+  const markdown = value => <EntryMarkdown text={value} />
   const steps = sections['Как проверить']
   return (
     <div className="space-y-3 break-words text-zinc-200 [overflow-wrap:anywhere] [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5 [&_a]:underline">

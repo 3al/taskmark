@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import App from './App'
 import { setTabProject } from './api'
+import { applyPlace, readPlace } from './components/ExpandedView'
 
 const project = { name: 'Демо-проект', tasks_dir: '/demo/tasks' }
 const loading = 'Загрузка проектов…'
@@ -444,6 +445,36 @@ test('развёрнутые события остаются на этапе, к
   expect(expandedEvents().queryByText('Событие Принято')).toBeNull()
   fireEvent.click(expandedEvents().getByRole('button', { name: 'Свернуть' }))
   expect(panel.getByRole('heading', { name: 'Повторная проверка' })).toBeTruthy()
+})
+
+test('место чтения на пустой строке кода сохраняется, хотя у точки на ней нет размеров', () => {
+  render(<div data-testid="scroller"><div className="dispatch-entry-text"><pre>{'один\n\nдва'}</pre></div></div>)
+  const scroller = screen.getByTestId('scroller')
+  const text = scroller.querySelector('pre').firstChild
+  // Блок начинается на 500 выше края, пустая строка — у самого края прокрутки
+  const box = (top, height) => ({ top: top - scroller.scrollTop, bottom: top + height - scroller.scrollTop, left: 0, height })
+  scroller.scrollTop = 500
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    return this === scroller ? { top: 0, bottom: 100, left: 0, height: 100 } : box(0, 900)
+  })
+  const before = Range.prototype.getBoundingClientRect
+  Range.prototype.getBoundingClientRect = function () { return this.collapsed ? { top: 0, height: 0 } : box(510, 20) }
+  document.caretRangeFromPoint = () => {
+    const range = document.createRange()
+    range.setStart(text, 5)
+    return range
+  }
+  try {
+    const place = readPlace(scroller, null, false)
+    scroller.scrollTop = 0
+    applyPlace(scroller, place)
+    expect(scroller.scrollTop).toBe(500)
+  } finally {
+    vi.restoreAllMocks()
+    delete document.caretRangeFromPoint
+    if (before) Range.prototype.getBoundingClientRect = before
+    else delete Range.prototype.getBoundingClientRect
+  }
 })
 
 test('развёрнутые события сохраняют середину и показывают новую запись с начала, если лента прокручена до конца', async () => {
@@ -1827,6 +1858,106 @@ test('диспетчер показывает реплики без подлож
   expect(within(thread).getByText('TASK-369').closest('a')).toBeNull()
   expect(within(thread).queryByRole('link')).toBeNull()
   expect(thread.textContent).not.toContain('file:///')
+})
+
+// Одни и те же тексты записями событий и репликой исполнителя в диалоге
+async function openEntries(...events) {
+  const { dashboard } = mockDispatcher()
+  const run = openRun(dashboard)
+  run.events = events.map((event, index) => ({ id: index + 1, stage: 'revision', role: 'executor', source: 'Исполнитель', ...event }))
+  run.dialogue = [{ kind: 'agent', id: 'entry', text: events[0].text }]
+  const panel = await openDispatcher()
+  const rows = [...panel.getByRole('region', { name: 'События поручения' }).querySelectorAll('.dispatcher-events > li')]
+  return { panel, rows, openDialogue: () => {
+    fireEvent.click(panel.getByRole('radio', { name: 'Диалог' }))
+    return panel.getByRole('list', { name: 'Диалог с исполнителем' })
+  } }
+}
+
+test('записи исполнителя и ведущего в событиях оформлены как реплика диалога, служебные показаны как написаны', async () => {
+  const text = '## Макеты\n\n- **Группа** в `шапке`\n\n| Вид | Ширина |\n| --- | --- |\n| Широкий | 1440 px |'
+  const { rows, openDialogue } = await openEntries({ text }, { text, role: 'lead', source: 'Ведущий' },
+    { text, role: 'service', source: 'Диспетчер' }, { text, role: 'service', source: 'Скрипт' },
+    { text, role: 'unknown', source: 'Источник неизвестен' })
+  const [executor, lead, ...service] = rows
+  const entry = within(executor)
+  expect(entry.getByRole('heading', { name: 'Макеты' })).toBeTruthy()
+  expect(entry.getByText('Группа').tagName).toBe('STRONG')
+  expect(entry.getByText('шапке').tagName).toBe('CODE')
+  expect(entry.getByRole('columnheader', { name: 'Ширина' })).toBeTruthy()
+  expect(entry.getByRole('cell', { name: '1440 px' })).toBeTruthy()
+  expect(executor.textContent).not.toMatch(/[#*|`]/)
+  const markup = executor.querySelector('.dispatch-entry-text').innerHTML
+  expect(lead.querySelector('.dispatch-entry-text').innerHTML).toBe(markup)
+  for (const row of service) expect(row.querySelector('.dispatcher-event-body > span').textContent).toBe(text)
+  expect(openDialogue().querySelector('.dispatch-entry-text').innerHTML).toBe(markup)
+})
+
+test('таблица и путь к файлу видны в отчёте о сдаче', async () => {
+  const { rows } = await openEntries({ report: true, text: '## Что изменилось\nИтог\n\n## Как проверить\n' +
+    '| Вид | Снимок |\n| --- | --- |\n| Широкий | [1440 px](D:/shots/ready.png) |\n\n## Технические подробности\nСборка' })
+  const report = within(rows[0])
+  expect(report.getByRole('columnheader', { name: 'Снимок' })).toBeTruthy()
+  expect(report.getByRole('cell', { name: /1440 px D:\\shots\\ready\.png/ })).toBeTruthy()
+})
+
+test('переносы старых записей сохраняются, в том числе под последним пунктом', async () => {
+  const { rows, openDialogue } = await openEntries({ text: 'Согласовать сценарии.\nОни в карточке.\n\n3. Папка на месте.\n4. Папка удалена.\nВарианты: 1 или 2.' })
+  for (const place of [rows[0], openDialogue()]) {
+    const body = place.querySelector('.dispatch-entry-text')
+    expect(body.querySelector('ol').start).toBe(3)
+    // Переносы внутри абзаца видны на экране, внутри самого пункта браузер их склеивает
+    expect([...body.querySelectorAll('p')].map(p => p.textContent)).toEqual(
+      ['Согласовать сценарии.\nОни в карточке.', 'Папка на месте.', 'Папка удалена.\nВарианты: 1 или 2.'])
+  }
+})
+
+test.each([
+  'Папка D:\\taskboard\\.taskmark\\__tests__ и D:\\a_b\\_c_ занята',
+  'Кэш __pycache__ и __init__.py удалён',
+  'Команды tasks/*.py и tools/*.py, маски *.md и *.txt',
+  'Займёт ~5 минут, потом ещё ~10 минут',
+  'Вызовите start-task <TASK-NNN> и <b>дождитесь</b>',
+  '<img src="x" onerror="alert(1)">',
+])('текст без разметки показан без потерь: %s', async text => {
+  const { rows, openDialogue } = await openEntries({ text })
+  for (const place of [rows[0], openDialogue()]) {
+    const body = place.querySelector('.dispatch-entry-text')
+    expect(body.textContent).toBe(text)
+    expect(body.querySelector('strong, em, del, b, img')).toBeNull()
+  }
+})
+
+test('в коде пути и маски не меняются, намеренное выделение рядом с путём остаётся', async () => {
+  const { rows } = await openEntries({ text: '**D:\\work\\.git** и `D:\\work\\.git tasks/*.py`\n\n```\nD:\\work\\.git __init__\n```' })
+  const body = rows[0].querySelector('.dispatch-entry-text')
+  expect(body.querySelector('strong').textContent).toBe('D:\\work\\.git')
+  expect([...body.querySelectorAll('code')].map(code => code.textContent)).toEqual(
+    ['D:\\work\\.git tasks/*.py', 'D:\\work\\.git __init__\n'])
+})
+
+test.each([
+  ['D:/taskboard/ready-1440.png', 'D:\\taskboard\\ready-1440.png'],
+  ['/D:/taskboard/ready-1440.png', 'D:\\taskboard\\ready-1440.png'],
+  ['<D:/taskboard/отчёт 1.md>', 'D:\\taskboard\\отчёт 1.md'],
+  ['D:\\taskboard\\.git\\ready.png', 'D:\\taskboard\\.git\\ready.png'],
+  ['file:///C:/shots/ready.png', 'C:\\shots\\ready.png'],
+  ['file:///Users/anna/ready.png', '/Users/anna/ready.png'],
+  ['/home/anna/ready.png', '/home/anna/ready.png'],
+  ['logs/ready.png', 'logs/ready.png'],
+])('вместо ссылки на файл %s виден путь с кнопкой копирования', async (address, path) => {
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const { rows, openDialogue } = await openEntries({ text: `[1440 px](${address}) и [доска](http://127.0.0.1:8765/)` })
+  for (const place of [() => rows[0], openDialogue]) {
+    const entry = within(place())
+    expect(entry.getByText('1440 px')).toBeTruthy()
+    expect(entry.getByText(path)).toBeTruthy()
+    expect(entry.getAllByRole('link').map(link => link.textContent)).toEqual(['доска'])
+    writeText.mockClear()
+    await act(async () => fireEvent.click(entry.getByRole('button', { name: `Скопировать путь ${path}` })))
+    expect(writeText).toHaveBeenCalledWith(path)
+  }
 })
 
 test('диалог подписывает ответы с доски, от ведущего и из Telegram', async () => {

@@ -1,11 +1,10 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import ReactMarkdown from 'react-markdown'
 import { api } from '../api'
+import EntryText from './EntryText'
 import { applyPlace, atEnd, ExpandButton, ExpandedHeading, readPlace, useExpandedView } from './ExpandedView'
 import Hint from './Hint'
 import { harnessName } from '../harness'
-import { mdComponents } from '../markdown'
 import { moment } from '../when'
 
 const replyLabels = (agent) => ({
@@ -24,16 +23,6 @@ const MESSAGE_LABELS = {
 }
 
 const UNDELIVERED = ['failed', 'superseded']
-
-export const dialogueMarkdown = {
-  ...mdComponents,
-  a: ({ href, children }) => (
-    /^https?:\/\//i.test(href || '')
-      ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
-      : <span>{children}</span>
-  ),
-  img: ({ alt }) => <span>{alt}</span>,
-}
 
 export function hasDispatchDialogue(run) {
   return Boolean(run.can_message || run.can_reply || run.consultation_notice || run.dialogue?.length || run.previous_dialogue?.length)
@@ -209,9 +198,7 @@ function DialogueEntries({ entries, agent, openQuestion, summarizedReply, resend
                 )}
                 {entry.detail && <span className="entry-mark text-zinc-400">{entry.detail}</span>}
               </div>
-              <div className="dispatch-entry-text md-body break-words">
-                <ReactMarkdown skipHtml components={dialogueMarkdown}>{entry.text}</ReactMarkdown>
-              </div>
+              <EntryText text={entry.text} />
             </li>
           </Fragment>
         )
