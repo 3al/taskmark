@@ -254,6 +254,12 @@ def main():
         emit(type="result", subtype="success", is_error=True, session_id=session, result=answer,
              terminal_reason="api_error", api_error_status=None, permission_denials=[])
         lifecycle("completed")
+        # Выход во время чтения ввода роняет Python, и Windows долго собирает отчёт о сбое.
+        end = time.monotonic() + 10
+        while not later.closed:
+            if time.monotonic() > end:
+                os._exit(0)  # Ввод не закрыли. Без уборки Python не падает, и процесс не остаётся в памяти.
+            time.sleep(.01)
         return
     if "ОТКАЗ" in text:
         emit(type="system", subtype="permission_denied", tool_name="Bash",
