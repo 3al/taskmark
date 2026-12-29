@@ -29,14 +29,16 @@ export function useCopy(text) {
 
 // Маленькая кнопка-иконка «копировать в буфер» с галочкой-подтверждением
 export default function CopyButton({ text, title = 'Скопировать', size = 'md',
-                                     className = '', label = '' }) {
+                                     className = '', label = '', ariaLabel }) {
   const [copied, copy] = useCopy(text)
   const { box, icon } = SIZES[size] || SIZES.md
 
   return (
     <button
       onClick={copy}
+      aria-label={copied ? undefined : ariaLabel}
       aria-live={label ? 'polite' : undefined}
+      data-copy-label={label || undefined}
       data-copied={copied || undefined}
       title={copied ? 'Скопировано!' : title}
       className={`inline-flex items-center justify-center ${label ? 'gap-1.5 px-2 py-1 text-xs' : box} shrink-0 rounded transition
@@ -53,7 +55,7 @@ export default function CopyButton({ text, title = 'Скопировать', siz
           <path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H4a1.5 1.5 0 0 0-1.5 1.5V10A1.5 1.5 0 0 0 4 11.5h1.5" />
         </svg>
       )}
-      {label && (copied ? 'Скопировано' : label)}
+      {label && <span>{copied ? 'Скопировано' : label}</span>}
     </button>
   )
 }

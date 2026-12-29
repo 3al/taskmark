@@ -495,7 +495,9 @@
   overflow: auto;
 }
 .dispatcher-task-header h3 { font-size: 21px; margin-top: 3px; overflow-wrap: anywhere; }
-.dispatcher-task-header > div { min-width: 0; }
+.dispatcher-task-title { flex: 1 1 270px; min-width: 0; }
+.dispatcher-task-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+.dispatcher-task-controls .dispatcher-badge { align-self: center; }
 
 .dispatcher-task-attention {
   display: flex;
@@ -505,6 +507,7 @@
   margin-top: 7px;
 }
 .dispatcher-task-attention > div { min-width: 0; max-width: 100%; }
+.dispatcher-task-attention:empty { display: none; }
 .dispatcher-task-attention summary { cursor: pointer; }
 .dispatcher-task-attention p { flex: 1 1 150px; max-height: 4.35em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -771,8 +774,6 @@
   font: 13px/1.5 Consolas, monospace;
 }
 .dispatcher-dialogue-header {
-  flex-wrap: nowrap;
-  align-items: flex-start;
   padding: 7px 12px;
   border-bottom: 1px solid #303036;
   background: #141417;
@@ -785,9 +786,22 @@
   min-width: 0;
   font-family: system-ui, sans-serif;
 }
-.dispatcher-dialogue-action { flex: none; }
+.dispatcher-dialogue-action { flex: none; margin-inline-start: auto; }
 .dispatcher-dialogue-header label { display: flex; align-items: center; gap: 5px; }
 .dispatcher-dialogue select { padding: 3px 5px; }
+.dispatcher-dialogue-chats .dispatcher-dialogue-copy {
+  display: inline-grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.dispatcher-dialogue-copy > span,
+.dispatcher-dialogue-copy::after { grid-area: 1 / 2; }
+.dispatcher-dialogue-copy::after { content: attr(data-copy-label); visibility: hidden; }
+@media (max-width: 650px) {
+  .dispatcher-dialogue-header { padding-inline: 8px; }
+  .dispatcher-dialogue-chat-label { display: none; }
+}
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
 .dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }
 .dispatcher-dialogue .dispatcher-thread:not(.dispatch-expanded) { border: 0; }
