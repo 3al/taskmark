@@ -943,7 +943,11 @@ function Dialogue({ run, project, answering, onAnswerReady }) {
   }, [answering, role, onAnswerReady])
   const session = role === 'lead' ? run.source_session_id : run.session_id
   const harness = role === 'lead' ? run.lead_harness : run.harness
-  const opening = chatOpening(harness, session, role === 'lead' ? run.lead_open : run.executor_open)
+  const open = role === 'lead' ? run.lead_open : run.executor_open
+  const opening = chatOpening(harness, session, open)
+  const place = harness || open ? opening.place : null
+  const copyAction = 'Скопировать команду открытия чата'
+  const copyHint = place ? `${copyAction}. Вставьте её в ${place}` : copyAction
   const hasDialogue = role === 'executor' && hasDispatchDialogue(run)
   return (
     <section ref={view} tabIndex={-1} className="dispatcher-inspector-view dispatcher-dialogue" aria-label="Диалог">
@@ -951,17 +955,16 @@ function Dialogue({ run, project, answering, onAnswerReady }) {
         <div className="dispatcher-dialogue-chats">
           <label>
             <RoleIcon role={role} />
-            Чат
-            <select value={role} onChange={event => setRole(event.target.value)}>
+            <span className="dispatcher-dialogue-chat-label">Чат</span>
+            <select aria-label="Чат" value={role} onChange={event => setRole(event.target.value)}>
               <option value="executor" disabled={!run.session_id}>Исполнитель</option>
               <option value="lead" disabled={!run.source_session_id}>Ведущий</option>
             </select>
           </label>
           {session && (
-            <CopyButton key={session} text={opening.command} className="dispatcher-control"
-                        title="Скопировать команду открытия чата" label="Скопировать команду открытия чата" />
+            <CopyButton key={`${role}:${session}`} text={opening.command} className="dispatcher-control dispatcher-dialogue-copy"
+                        title={copyHint} ariaLabel={copyHint} label={place ? `Команда для ${place}` : copyAction} />
           )}
-          {session && harness && <small>Вставьте в {opening.place}</small>}
         </div>
         {hasDialogue && <div ref={setDialogueActions} className="dispatcher-dialogue-action" />}
       </div>
@@ -1023,6 +1026,7 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
   const obstacle = dispatchAttention(run).stop === 'obstacle'
   const reason = run.reply_detail || (!run.reply_delivery && run.question) || (state !== 'ready' && run.detail) || run.recovery?.text
   const attention = state === 'limit' ? limitReason(reason) : reason
+  const showAttention = obstacle || attention || run.integration || run.reply_delivery || ['ready', 'limit'].includes(state)
   const latest = run.stages.filter(step => step.status !== 'future').at(-1)
   const stage = selectedStage === 'all' ? null
     : run.stages.find(step => step.id === (selectedStage || heldStage)) || latest
@@ -1042,20 +1046,22 @@ function AssignmentDetails({ project, run, onOpenTask, onAnswer, answering, onAn
   return (
     <article className="dispatcher-task">
       <header className="dispatcher-task-header">
-        <div>
+        <div className="dispatcher-task-title">
           <span className="dispatcher-code">
             {project} · <CopyNumber key={run.task_id} text={run.task_id} title="Скопировать номер задачи">{run.task_id}</CopyNumber>
             {' · '}<RunNumber id={run.run_id} />
           </span>
           <h3>{run.title}</h3>
         </div>
-        <button type="button" className="dispatcher-control" onClick={() => onOpenTask(project, run.task_id)}>
-          Открыть карточку
-        </button>
+        <div className="dispatcher-task-controls">
+          <button type="button" className="dispatcher-control" onClick={() => onOpenTask(project, run.task_id)}>
+            Открыть карточку
+          </button>
+          {showAttention && <AssignmentBadges run={run} onAnswer={answer} />}
+        </div>
       </header>
-      {(obstacle || attention || run.integration || run.reply_delivery || ['ready', 'limit'].includes(state)) && (
+      {showAttention && (
         <div className="dispatcher-task-attention">
-          <AssignmentBadges run={run} onAnswer={answer} />
           {obstacle ? <Obstacle run={run} /> : attention && <p>{attention}</p>}
           {run.reply_delivery === 'failed' && <p>{REPLY_FAILED_NEXT}</p>}
           <ProbeTimes run={run} />

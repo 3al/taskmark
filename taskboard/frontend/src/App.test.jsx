@@ -1326,25 +1326,39 @@ test('после приёмки папки свёрнуты, счётчик ра
   expect(summary.parentElement.open).toBe(false)
 })
 
-test('участники и команда открытия чата названы по своим средам', async () => {
+test.each(['executor', 'lead'])('участники и команды названы по своим средам, Claude Code у %s', async claudeRole => {
   const { dashboard } = mockDispatcher()
   const run = dashboard.projects.flatMap((entry) => entry.runs).find((entry) => entry.run_id === 7)
-  Object.assign(run, { harness: 'claude', lead_harness: 'codex', lead_open: null,
-                       executor_open: { command: 'команда запуска', terminal: 'PowerShell' } })
+  const claudeOpens = { command: 'команда запуска', terminal: 'PowerShell' }
+  const claudeExecutes = claudeRole === 'executor'
+  Object.assign(run, {
+    harness: claudeExecutes ? 'claude' : 'codex', lead_harness: claudeExecutes ? 'codex' : 'claude',
+    executor_open: claudeExecutes ? claudeOpens : null, lead_open: claudeExecutes ? null : claudeOpens,
+  })
   const writeText = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal('navigator', { clipboard: { writeText } })
-  run.participants[0].label = 'Codex'
-  run.participants[1].label = 'Claude Code · Sonnet 5.6 · High (выбрано: Opus)'
+  const claudeLabel = 'Claude Code · Sonnet 5.6 · High (выбрано: Opus)'
+  run.participants[0].label = claudeExecutes ? 'Codex' : claudeLabel
+  run.participants[1].label = claudeExecutes ? claudeLabel : 'Codex'
   const dialog = await openDispatcher()
   const people = within(dialog.getByRole('region', { name: 'Участники' })).getAllByRole('listitem')
-  expect(people[0].textContent).toContain('ВедущийCodex')
-  expect(people[1].textContent).toContain('ИсполнительClaude Code · Sonnet 5.6 · High (выбрано: Opus)')
+  expect(people[0].textContent).toContain('Ведущий' + run.participants[0].label)
+  expect(people[1].textContent).toContain('Исполнитель' + run.participants[1].label)
   fireEvent.click(dialog.getByRole('radio', { name: 'Диалог' }))
-  expect(dialog.getByText('Вставьте в PowerShell')).toBeTruthy()
-  await act(async () => fireEvent.click(dialog.getByRole('button', { name: 'Скопировать команду открытия чата' })))
-  expect(writeText).toHaveBeenCalledWith('команда запуска')
-  fireEvent.change(dialog.getByRole('combobox', { name: 'Чат' }), { target: { value: 'lead' } })
-  expect(dialog.getByText('Вставьте в Codex')).toBeTruthy()
+  const dialogue = within(dialog.getByRole('region', { name: 'Диалог' }))
+  const chat = dialogue.getByRole('combobox', { name: 'Чат' })
+  for (const role of ['executor', 'lead']) {
+    fireEvent.change(chat, { target: { value: role } })
+    const place = role === claudeRole ? 'PowerShell' : 'Codex'
+    const hint = `Скопировать команду открытия чата. Вставьте её в ${place}`
+    const copy = dialogue.getByRole('button', { name: hint })
+    expect(copy.title).toBe(hint)
+    expect(copy.textContent).toBe(`Команда для ${place}`)
+    expect(dialogue.queryByText(/^Вставьте в /)).toBeNull()
+    await act(async () => fireEvent.click(copy))
+    expect(writeText).toHaveBeenLastCalledWith(role === claudeRole ? 'команда запуска' : `/resume ${role === 'lead' ? 'lead-1' : 'executor-7'}`)
+    expect(copy.textContent).toBe('Скопировано')
+  }
 })
 
 test('подтверждение копирования команды видно 1,2 секунды только при успехе', async () => {
@@ -1361,7 +1375,8 @@ test('подтверждение копирования команды видн�
   try {
     await act(async () => fireEvent.click(copy))
     act(() => vi.advanceTimersByTime(1199))
-    expect(dialog.getByText('Скопировано').querySelector('svg')).toBeTruthy()
+    expect(copy.textContent).toBe('Скопировано')
+    expect(copy.querySelector('svg')).toBeTruthy()
     expect(copy.getAttribute('aria-live')).toBe('polite')
     act(() => vi.advanceTimersByTime(1))
     expect(copy.textContent).toBe('Скопировать команду открытия чата')
