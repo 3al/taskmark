@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from threading import Thread
@@ -298,7 +299,7 @@ class ClaudeDispatchTest(unittest.TestCase):
     def show(self, waiter, prompt_id):
         """Среда будит чат текстом ожидания, чат отвечает."""
         self.assertEqual(waiter.wait(15), 2)
-        text = waiter.stderr.read().decode("utf-8")
+        text = waiter.stderr.read().decode("utf-8").replace("\r\n", "\n")
         self.hook("event", "UserPromptSubmit", prompt=text, prompt_id=prompt_id)
         self.hook("event", "Stop", prompt_id=prompt_id, last_assistant_message="Сообщил")
         return text
@@ -328,6 +329,8 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertTrue(Path(result["cwd"]).is_dir())
         self.assertEqual(self.until(lambda run: run["turn_id"])["state"], "running")
         self.assertEqual(self.state()["session_id"], chat)
+        self.assertEqual(self.script("inbox", "--interrupted")["summary"],
+                         "В работе:\n- TASK-042 · Проверка. Её выполняет этот чат.")
         self.assertEqual(self.lead_turns(), [])
 
     def test_events_wake_open_chat_once_each(self):
@@ -405,6 +408,188 @@ class ClaudeDispatchTest(unittest.TestCase):
         context = json.loads(process.stdout.read())["hookSpecificOutput"]["additionalContext"]
         self.assertNotIn("Нет доступа", context)
         self.assertIn("Какой цвет?", context)
+
+    def opened(self, source="resume"):
+        """Человек снова открыл чат. Возвращает ожидание, которое может начать ход."""
+        self.hook("event", "SessionStart", source=source)
+        return self.hook("wait", "SessionStart", background=True)
+
+    def assert_silent(self, waiter, reason):
+        time.sleep(3.5)
+        self.assertIsNone(waiter.poll(), reason)
+
+    def cut_turn(self, **fields):
+        """Поправить запись последнего хода чата."""
+        path = max((self.root / self.chat / "chat/turns").glob("*.json"),
+                   key=lambda item: json.loads(item.read_text("utf-8"))["started"])
+        path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), **fields}), encoding="utf-8")
+
+    def test_chat_closed_in_the_middle_of_a_turn_continues_itself(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        with dispatch.store.connection() as db:  # Сданная работа другого ведущего.
+            db.execute("""
+                INSERT INTO dispatch_runs (tasks_dir, task_id, cwd, harness, request, state, source_session_id)
+                VALUES (?, 'TASK-041', 'чужая', 'codex', 'Возьми', 'ready', 'other')""", (str(self.tasks),))
+        self.task("TASK-041", "testing")
+        self.ask(session)
+        self.hook("event", "SessionEnd", reason="other")
+        self.until(lambda run: self.delivery()[-1][1] == "inbox")
+        waiter = self.opened()
+        self.assertEqual(waiter.wait(15), 2, "ход начинается без реплики пользователя")
+        text = waiter.stderr.read().decode("utf-8").replace("\r\n", "\n")
+        self.assertIn("не закончился. Продолжи работу сейчас", text)
+        self.assertIn("не слова пользователя", text)
+        self.assertRegex(text, r"Ждут ответа:\n- TASK-042 · Проверка\.")
+        self.assertIn('"kind": "question"', text, "накопленные события приходят в том же сообщении")
+        self.assertNotIn("TASK-041", text)
+        self.assertNotIn("олного прогона", text, "в проекте фонового прогона нет")
+
+        # Окно закрыли аварийно посреди этого хода: SessionEnd не пришёл, процесса больше нет.
+        self.hook("event", "UserPromptSubmit", prompt=text, prompt_id="p1")
+        state = self.root / self.chat / "chat/state.json"
+        state.write_text(json.dumps({**json.loads(state.read_text("utf-8")),
+                                     "process": {"pid": os.getpid(), "started": "0"}}), encoding="utf-8")
+        text = self.show(self.opened(), "p2")
+        self.assertIn("Продолжи работу сейчас", text)
+
+        event, = self.script("inbox")["events"]
+        self.script("seen", "TASK-042", "--event-id", str(event["id"]))
+        self.hook("event", "SessionEnd", reason="other")
+        self.assert_silent(self.opened(), "ход завершён, сводка не нужна")
+
+    def test_summary_names_delivered_work_and_the_last_full_run(self):
+        self.lead()
+        self.script("start", "TASK-042", "Возьми")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.task("TASK-042", "development")
+        (Path(self.state()["cwd"]) / "message.txt").write_text("правка\n", encoding="utf-8")
+        self.request_run("result", "Готово", session)
+        self.deliver(session)
+        self.task("TASK-042", "testing")
+        run = self.until(lambda run: run["state"] == "ready")
+        self.serve()
+        self.hook("event", "StopFailure", prompt_id="p0")  # Ход кончился ошибкой, чат закрыли.
+        self.hook("event", "SessionEnd", reason="other")
+        for event in self.script("inbox")["events"]:
+            self.script("seen", "TASK-042", "--event-id", str(event["id"]))
+
+        def outcome(kind, tip, text):
+            with dispatch.store.connection() as db:
+                dispatch.store._fact(db, run["run_id"], kind, text, tip)
+
+        self.assertEqual(self.script("inbox", "--interrupted")["summary"],
+                         "Сдано и не принято:\n- TASK-042 · Проверка.", "фонового прогона в проекте нет")
+        outcome("full_run_failed", "a" * 40, "Полный прогон провален. Внесены: TASK-041.")
+        self.assertIn("Сдано и не принято:\n- TASK-042 · Проверка. Итога полного прогона ещё нет.",
+                      self.script("inbox", "--interrupted")["summary"])
+        outcome("full_run_failed", "b" * 40, "Полный прогон провален. Внесены: TASK-042.")
+        self.assertIn("Полный прогон провален (bbbbbbb, ", self.script("inbox", "--interrupted")["summary"])
+        outcome("full_run_passed", "c" * 40, "Полный прогон прошёл. Ждут приёмки: TASK-041, TASK-042.")
+        text = self.show(self.opened(), "p1")
+        self.assertIn("Полный прогон прошёл (ccccccc, ", text)
+        self.assertNotIn("События в JSON", text)
+
+        # Приёмку записали, и чат снова закрыли посреди хода: он доделывает её до конца.
+        self.hook("event", "UserPromptSubmit", prompt="Принято", prompt_id="p2")
+        self.script("confirm", "TASK-042", "Принято")
+        self.hook("event", "SessionEnd", reason="other")
+        text = self.show(self.opened(), "p3")
+        self.assertIn("Продолжи работу сейчас", text)
+        self.assertIn("Открытых поручений у этого чата нет", text)
+
+    def test_long_interrupted_chat_reports_and_asks(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.hook("event", "SessionEnd", reason="other")
+        self.cut_turn(started=time.time() - 25 * 3600)
+        text = self.show(self.opened(), "p1")
+        self.assertIn("TASK-042 · Проверка", text)
+        self.assertIn("спроси, продолжать ли", text)
+        self.assertIn("ничего не доделывай", text)
+        self.assertNotIn("Продолжи работу сейчас", text)
+
+        self.hook("event", "UserPromptSubmit", prompt="Дальше", prompt_id="p2")
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET state = 'closed'")
+        self.hook("event", "SessionEnd", reason="other")
+        self.cut_turn(started=time.time() - 25 * 3600)
+        self.assert_silent(self.opened(), "сообщать нечего")
+
+    def test_former_lead_does_not_continue_transferred_work(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.hook("event", "SessionEnd", reason="other")
+        self.assertIn("TASK-042", self.script("inbox", "--interrupted")["summary"])
+        self.take_over(self.codex_script, "--executor", "same")
+        self.assert_silent(self.opened(), "работу ведёт другой чат")
+        process = self.hook("event", "UserPromptSubmit", background=True, prompt="Привет", prompt_id="p1")
+        self.assertEqual((process.wait(15), process.stdout.read()), (0, b""))
+        self.hook("event", "SessionEnd", reason="other")
+        with dispatch.store.connection() as db:
+            db.execute("UPDATE dispatch_runs SET state = 'closed'")
+        self.script("start", "TASK-041", "Возьми другую")
+        self.assertRegex(self.show(self.opened(), "p2"), r"В работе:\n- TASK-041")
+
+    def test_person_who_writes_first_gets_the_summary_with_the_answer(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.hook("event", "SessionEnd", reason="other")
+
+        def reply(prompt):
+            process = self.hook("event", "UserPromptSubmit", background=True, prompt=prompt, prompt_id=prompt)
+            self.assertEqual(process.wait(15), 0)
+            return process.stdout.read().decode("utf-8")
+
+        self.hook("event", "SessionStart", source="resume")
+        context = json.loads(reply("Что нового?"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("TASK-042 · Проверка", context)
+        self.assertIn("вместе с ответом", context)
+        self.assertEqual(reply("Стоп, другое"), "", "прерванный Esc ход в открытом чате сводки не даёт")
+        waiter = self.opened("compact")
+        self.assert_silent(waiter, "сжатие посреди хода обрывом не считается")
+        self.hook("event", "Stop", prompt_id="Стоп, другое")
+        self.assert_silent(waiter, "и после хода сводки нет")
+
+    def test_chat_opens_twice_but_gets_one_summary(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.hook("event", "SessionEnd", reason="other")
+        first = self.opened("startup")
+        time.sleep(.5)
+        second = self.opened()
+        self.assertEqual(sorted([first.wait(15), second.wait(15)]), [0, 2])
+        late = self.opened()  # Хук сработал ещё раз, пока среда начинает ход со сводкой.
+        self.assert_silent(late, "сводка уже отдана")
+        self.hook("event", "UserPromptSubmit", prompt="Входящие Taskmark для ведущего чата.", prompt_id="p1")
+        self.hook("event", "SessionStart", source="resume")
+        self.hook("event", "Stop", prompt_id="p1")
+        self.hook("event", "SessionEnd", reason="other")
+        self.assert_silent(self.opened(), "ход со сводкой завершён")
+
+    def test_chat_continues_itself_when_the_board_is_off(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.hook("event", "SessionEnd", reason="other")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        config.save_project_config(self.tasks, {"port": port})
+        text = self.show(self.opened(), "p1")
+        self.assertIn("Продолжи работу сейчас", text)
+        self.assertIn("Taskmark сейчас не отвечает, поэтому сводки поручений нет", text)
 
     def test_interrupted_showing_returns_event_to_inbox(self):
         self.lead()
@@ -1068,6 +1253,9 @@ class ClaudeDispatchTest(unittest.TestCase):
         paused = self.script("queue", "pause", "--queue-id", str(queue["id"]), "--request-id", "q2")["queue"]
         self.assertEqual(paused["state"], "paused")
         self.assertIsNone(dispatch.store.find(self.tasks, "TASK-041"))
+        summary = self.script("inbox", "--interrupted")["summary"]
+        self.assertIn("- TASK-042 · Проверка. Ход исполнителя остановился, причина в dispatch status TASK-042.", summary)
+        self.assertIn(f"- Проход по очереди №{queue['id']}, на паузе.", summary)
 
     def test_deployed_settings_wake_chat_only_when_it_is_free(self):
         api.api_scaffold(api.ScaffoldIn(harnesses={"claude": True}))

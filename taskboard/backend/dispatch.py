@@ -3321,6 +3321,12 @@ def lead_payload(event: dict) -> dict:
             "Для этих команд используй py tasks/set_status.py (python3 на macOS и Linux). "
             "Пользователя зови, только когда нужно его решение."
         )
+    elif event["kind"] == "full_run_passed":
+        payload["instruction"] = (
+            "Это запись Taskmark, а не слова пользователя. Прогон подтверждает общий код этих задач и не заменяет "
+            "приёмку. Если приёмка ждала прогона, продолжи её в пределах своих полномочий. "
+            "Иначе коротко сообщи пользователю."
+        )
     elif event["kind"] in dispatch_activity.EVENTS:
         task_id = event["task_id"]
         payload["instruction"] = (

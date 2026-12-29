@@ -2,6 +2,7 @@
 
 Без параметров записывает начало и конец хода и подтверждает показ уведомления.
 С параметром `wait` ждёт уведомление в фоне и будит свободный чат кодом 2 (asyncRewake).
+Чат ведущего, который закрыли посреди хода, после открытия так же получает сводку и продолжает сам.
 Чужие сессии, которых Taskmark не ведёт, пропускаются.
 """
 
@@ -22,6 +23,22 @@ from agent_process import alive, identity, locked, read_json, write_json  # noqa
 MARKER = "[taskmark:{}]"
 WAIT_SECONDS = 24 * 60 * 60
 INBOX = "Входящие Taskmark для ведущего чата."
+STALE_SECONDS = 24 * 60 * 60
+CONTINUE = (
+    "Продолжи работу сейчас с места обрыва, реплики пользователя не жди. Сначала сверь состояние: часть шагов "
+    "могла выполниться. Доделай начатое в пределах своих полномочий и сообщи результат. Действие, которое "
+    "пользователь сам остановил или отклонил, не повторяй. Приёмку записывай, только если её разрешил пользователь."
+)
+ASK = (
+    "С тех пор прошло больше суток, и решения могли измениться. Сам ничего не доделывай: сверь состояние, "
+    "коротко сообщи его пользователю, назови, на чём остановилась работа, и спроси, продолжать ли. До ответа "
+    "поручения, карточки и файлы не меняй."
+)
+REPLY = "Пользователь уже написал в чат. Его реплика важнее: учти сводку вместе с ответом на неё."
+OFFLINE = (
+    "Taskmark сейчас не отвечает, поэтому сводки поручений нет. Сверь их через dispatch status, когда доска "
+    "заработает. До сверки поручениями не управляй: их мог принять другой чат."
+)
 
 
 def return_unshown(chat: Path) -> None:
@@ -46,32 +63,64 @@ def outdated(chat: Path, state: dict) -> str:
     return "Переписка продолжилась в фоне. Откройте её заново: " if changed else ""
 
 
-def read_inbox(chat: Path) -> str:
-    """События, накопленные, пока ведущий чат был закрыт."""
+def cut_turn(chat: Path, state: dict) -> dict:
+    """Ход, который не закончился до открытия чата. Прерванный при открытом чате сюда не входит."""
+    last = max(((read_json(path), path.stem) for path in (chat / "turns").glob("*.json")),
+               key=lambda item: item[0].get("started", 0), default=({}, ""))
+    record, turn = last
+    if (not record.get("started") or record.get("state") == "completed" or turn == state.get("turn")
+            or record["started"] >= state.get("opened", 0)):
+        return {}
+    claim = read_json(chat / "summary.json")
+    return {"id": turn, "started": record["started"],
+            "told": claim.get("turn") == turn and claim.get("process") == state.get("process")}
+
+
+def ask_board(chat: Path, interrupted: bool) -> dict | None:
+    """Ответ доски о входящих. None — доска не отвечает, пустой — отказала."""
     script = Path(__file__).absolute().parents[2] / "tasks" / "set_status.py"
     if not read_json(chat.parent / "session.json").get("lead") or not script.is_file():
-        return ""
+        return {}
     env = {key: value for key, value in os.environ.items()
            if key not in {"CODEX_SESSION_ID", "CODEX_THREAD_ID", "TASKMARK_EXECUTOR"}}
     env.update(CLAUDECODE="1", CLAUDE_CODE_SESSION_ID=chat.parent.name, PYTHONIOENCODING="utf-8")
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    command = [sys.executable, str(script), "dispatch", "inbox", *(["--interrupted"] if interrupted else [])]
     try:
-        response = subprocess.run([sys.executable, str(script), "dispatch", "inbox"], capture_output=True,
-                                  encoding="utf-8", timeout=5, env=env, cwd=script.parents[1], **options)
-        events = json.loads(response.stdout).get("events") if response.returncode == 0 else None
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return ""
-    if not events:
-        return ""
-    return (
-        f"{INBOX} Это сохранённые события, а не слова пользователя. Сверь их с поручением и карточкой "
-        "и сообщи пользователю. Для каждого обработанного события выполни "
-        "`py tasks/set_status.py dispatch seen TASK-NNN --event-id ID` (python3 на macOS/Linux), "
-        "подставив task_id и id события, включая значение queue. Для вопроса вынеси на решение только то, "
-        "что требует человека. Приёмку записывай, когда пользователь явно сообщил результат проверки. "
-        "События прохода сверяй через dispatch queue status по queue_id. События в JSON:\n"
-        + json.dumps(events, ensure_ascii=False)
-    )
+        response = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=10 if interrupted else 5,
+                                  env=env, cwd=script.parents[1], **options)
+        if response.returncode:
+            return None if "Ответ Taskmark не получен" in response.stderr else {}
+        found = json.loads(response.stdout)
+        return found if isinstance(found, dict) else {}
+    except subprocess.TimeoutExpired:
+        return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def read_inbox(chat: Path, turn: dict, replying: bool = False) -> str:
+    """События, накопленные, пока ведущий чат был закрыт, и сводка, если его прошлый ход оборвался."""
+    found = ask_board(chat, bool(turn))
+    if found is None:
+        found = {} if replying else {"summary": OFFLINE, "open": True}
+    parts = []
+    stale = turn and time.time() - turn["started"] > STALE_SECONDS
+    if turn and found.get("summary") and (found.get("open") or not stale):
+        moment = time.strftime("%d.%m в %H:%M", time.localtime(turn["started"]))
+        parts.append(f"{INBOX} Это сводка сохранённого состояния, а не слова пользователя.\n\n"
+                     f"Прошлый ход этого чата начался {moment} и не закончился. "
+                     f"{REPLY if replying else ASK if stale else CONTINUE}\n\n{found['summary']}")
+    if found.get("events"):
+        parts.append(
+            f"{INBOX} Это сохранённые события, а не слова пользователя. Сверь их с поручением и карточкой "
+            "и сообщи пользователю. Для каждого обработанного события выполни "
+            "`py tasks/set_status.py dispatch seen TASK-NNN --event-id ID` (python3 на macOS/Linux), "
+            "подставив task_id и id события, включая значение queue. Для вопроса вынеси на решение только то, "
+            "что требует человека. Приёмку записывай, когда пользователь явно сообщил результат проверки. "
+            "События прохода сверяй через dispatch queue status по queue_id. События в JSON:\n"
+            + json.dumps(found["events"], ensure_ascii=False))
+    return "\n\n".join(parts)
 
 
 def finish_turn(chat: Path, state: dict, result: str, payload: dict | None = None) -> None:
@@ -89,10 +138,13 @@ def event(chat: Path, payload: dict) -> int:
     state = read_json(chat / "state.json")
     if name == "SessionStart":
         pid = os.environ.get("CLAUDE_PID", "")
-        state = {"open": True, "process": identity(int(pid)) if pid.isdigit() else None,
-                 "busy": state.get("busy", False) if payload.get("source") == "compact" else False,
-                 "opened": state.get("opened", 0) if payload.get("source") == "compact" else time.time(),
-                 **({"turn": state["turn"]} if payload.get("source") == "compact" and state.get("turn") else {})}
+        process = identity(int(pid)) if pid.isdigit() else None
+        # Сжатие или повторный запуск хука посреди хода: чат тот же, ход продолжается.
+        same = payload.get("source") == "compact" or bool(
+            process and state.get("busy") and state.get("process") == process)
+        state = {"open": True, "process": process, "busy": state.get("busy", False) if same else False,
+                 "opened": state.get("opened", 0) if same else time.time(),
+                 **({"turn": state["turn"]} if same and state.get("turn") else {})}
         return_unshown(chat)
     elif name == "UserPromptSubmit":
         problem = outdated(chat, state)
@@ -127,11 +179,30 @@ def event(chat: Path, payload: dict) -> int:
     elif name == "SessionEnd":
         finish_turn(chat, state, "interrupted")
         state.update(open=False, busy=False)
+        (chat / "summary.json").unlink(missing_ok=True)
         return_unshown(chat)
     else:
         return 0
     write_json(chat / "state.json", state)
     return 0
+
+
+def open_chat(chat: Path, state: dict, owner: str) -> bool:
+    """Начать ход накопленными событиями и сводкой. Хук мог сработать дважды, сообщение выдаётся один раз."""
+    turn = cut_turn(chat, state)
+    if turn.get("told"):
+        return False
+    text = read_inbox(chat, turn)
+    if not text:
+        return False
+    with locked(chat.parent / "lock"):
+        state = read_json(chat / "state.json")
+        if state.get("busy") or read_json(chat / "waiter.json").get("owner") != owner:
+            return False
+        if turn:
+            write_json(chat / "summary.json", {"turn": turn["id"], "process": state.get("process")})
+        print(text, file=sys.stderr, flush=True)
+    return True
 
 
 def wait(chat: Path, name: str) -> int:
@@ -148,17 +219,17 @@ def wait(chat: Path, name: str) -> int:
         if gone and time.monotonic() > grace:
             return 0
         if not gone and not state.get("busy") and not outdated(chat, state):
-            if check_inbox and time.monotonic() > grace:
-                check_inbox = False
-                text = read_inbox(chat)
-                if text and not read_json(chat / "state.json").get("busy"):
-                    print(text, file=sys.stderr, flush=True)
+            if check_inbox:  # Новые события ждут: иначе ход начался бы с них, без сводки.
+                if time.monotonic() > grace:
+                    check_inbox = False
+                    if open_chat(chat, state, owner):
+                        return 2
+            else:
+                for path in sorted((chat / "inbox").glob("*.json"), key=lambda item: item.stat().st_mtime_ns):
+                    message = read_json(path)
+                    os.replace(path, chat / "taken" / path.name)
+                    print(f"{MARKER.format(path.stem)} {message.get('text', '')}", file=sys.stderr, flush=True)
                     return 2
-            for path in sorted((chat / "inbox").glob("*.json"), key=lambda item: item.stat().st_mtime_ns):
-                message = read_json(path)
-                os.replace(path, chat / "taken" / path.name)
-                print(f"{MARKER.format(path.stem)} {message.get('text', '')}", file=sys.stderr, flush=True)
-                return 2
         time.sleep(.3)
     return 0
 
@@ -178,11 +249,12 @@ def main() -> int:
         return wait(chat, payload.get("hook_event_name") or "")
     # Общая с адаптером блокировка: ввод в окне и ответ с доски не разойдутся.
     with locked(chat.parent / "lock"):
+        turn = cut_turn(chat, read_json(chat / "state.json"))
         code = event(chat, payload)
     prompt = str(payload.get("prompt") or "")
     if code == 0 and payload.get("hook_event_name") == "UserPromptSubmit" and not (
             INBOX in prompt or "[taskmark:" in prompt):
-        text = read_inbox(chat)
+        text = read_inbox(chat, {} if turn.get("told") else turn, replying=True)
         if text:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit", "additionalContext": text}}))

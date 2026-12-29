@@ -107,6 +107,42 @@ class DeliveryTest(BackgroundCase):
         self.assertIn("test_bad", dispatch.lead_payload(events[0])["text"])
         self.assertIn("провален", self.call("--status", code=1))
 
+    def test_lead_learns_that_unaccepted_work_passed(self) -> None:
+        self.call("--watch", "--quiet", "0.1")
+        store, tasks = dispatch.Store(self.home / ".taskboard/dispatch.sqlite3"), self.root / "tasks"
+        # Состояние поручения, этап рабочей папки, есть ли приёмка
+        cases = {"TASK-002": ("ведущий", "ready", "delivered", False), "TASK-003": ("ведущий", "ready", "delivered", False),
+                 "TASK-004": ("ведущий", "running", "published", False), "TASK-005": ("ведущий", "ready", "confirmed", True),
+                 "TASK-006": ("ведущий", "returning", "delivered", False), "TASK-007": ("другой", "ready", "delivered", False),
+                 "TASK-008": ("третий", "ready", "integrated", True), "TASK-009": ("третий", "running", "working", False)}
+        for task, (lead, state, phase, accepted) in cases.items():
+            cwd = str(self.home / task)
+            run = store.enqueue(tasks, task, lead, "Возьми", "", "", {"cwd": cwd},
+                                lead_harness="codex" if lead == "другой" else "claude")
+            with store.connection() as db:
+                db.execute("UPDATE dispatch_runs SET state = 'ready', checks = 'Прошли' WHERE id = ?", (run["id"],))
+                db.execute("""
+                    INSERT OR REPLACE INTO dispatch_workspaces (tasks_dir, task_id, cwd, branch, base, target, phase)
+                    VALUES (?, ?, ?, 'b', 'c', 'dev', ?)""", (str(tasks), task, cwd, phase))
+                if accepted:
+                    store._fact(db, run["id"], "accepted", "Принято", "accepted")
+            tip = self.deliver(task, task[-3:], GOOD.replace("Good", f"Good{task[-3:]}"))
+        with store.connection() as db:  # Идущее поручение занимает проект, поэтому состояния ставим после выдачи.
+            db.executemany("UPDATE dispatch_runs SET state = ? WHERE task_id = ?",
+                           [(state, task) for task, (_, state, _, _) in cases.items()])
+        self.call("--watch", "--quiet", "0.1")
+
+        self.assertEqual(self.state()["passed"], tip)
+        event, = store.read_inbox(tasks, "ведущий")
+        self.assertEqual((event["kind"], event["text"]), ("full_run_passed", (
+            f"Полный прогон тестов на dev ({tip[:7]}) прошёл. Сданы и ждут приёмки: TASK-002, TASK-003. "
+            "Внесена, но ещё не сдана: TASK-004.")))
+        payload = dispatch.lead_payload(event)
+        self.assertIn("не заменяет приёмку", payload["instruction"])
+        event, = store.read_inbox(tasks, "другой")
+        self.assertTrue(event["text"].endswith("Сдана и ждёт приёмки: TASK-007."), event["text"])
+        self.assertEqual(store.read_inbox(tasks, "третий"), [], "непринятых сдач нет")
+
 
 class YieldTest(BackgroundCase):
     def background(self, *args: str) -> subprocess.Popen:

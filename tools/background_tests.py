@@ -11,7 +11,7 @@
 - уступает: пока идёт обычный прогон, новых тестов не начинает, потом продолжает;
 - записывает карту «тест → строки», по которой выбираются тесты для правок;
 - при провале отправляет ведущему событие с задачами, внесёнными с прошлого
-  успешного прогона.
+  успешного прогона, при успехе — с теми из них, что ещё ждут приёмки.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from run_shared import Lock, shared_folder, tests_running
 
 QUIET = 60.0   # секунд без прогонов и новых сдач до начала
 JOBS = 4       # обычный прогон берёт 8, фоновому оставляем меньше
-KIND = "full_run_failed"
+FAILED, PASSED = "full_run_failed", "full_run_passed"
 TASK = re.compile(r"\bTASK-\d{3,}\b")
 
 
@@ -196,9 +196,10 @@ def database() -> Path:
     return Path.home() / ".taskboard/dispatch.sqlite3"
 
 
-def tell_leads(root: Path, tasks: list[str], tip: str, text: str) -> int:
+def told(root: Path, tasks: list[str], tip: str, kind: str, compose) -> int:
     """Положить событие во входящие ведущих этих задач. Ответ — скольким чатам.
 
+    compose читает поручения и отдаёт текст для каждого запуска, к которому событие относится.
     Пишем в базу напрямую: `backend.dispatch` из свежей `dev` мог бы обновить её
     схему под ногами у ещё не перезапущенного сервера.
     """
@@ -208,25 +209,57 @@ def tell_leads(root: Path, tasks: list[str], tip: str, text: str) -> int:
     db = sqlite3.connect(path, timeout=20)
     try:
         with db:
-            rows = db.execute(f"""
-                SELECT max(id) FROM dispatch_runs
-                WHERE tasks_dir = ? AND task_id IN ({', '.join('?' * len(tasks))})
-                  AND kind IN ('development', 'local') AND source_session_id IS NOT NULL
-                GROUP BY lead_harness, source_session_id
-            """, (str(root / "tasks"), *tasks)).fetchall()
-            for (run,) in rows:
+            texts = compose(db, str(root / "tasks"), ", ".join("?" * len(tasks)))
+            for run, text in texts.items():
                 event = db.execute("""
                     INSERT INTO dispatch_events (run_id, kind, text, request_id, occurred_at) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(run_id, kind, request_id) DO NOTHING
-                """, (run, KIND, text, tip, datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+                """, (run, kind, text, tip, datetime.now(timezone.utc).isoformat(timespec="microseconds")))
                 if event.rowcount:
                     db.execute("INSERT INTO dispatch_lead_delivery (event_id) VALUES (?)", (event.lastrowid,))
-            return len(rows)
+            return len(texts)
     except sqlite3.Error as error:
         print(f"Событие ведущему не записано: {error}", flush=True)
         return 0
     finally:
         db.close()
+
+
+def report_success(root: Path, passed: str | None, tip: str) -> None:
+    """Назвать каждому ведущему его внесённые и ещё не принятые задачи. Нет таких — нет и события."""
+    tasks = tasks_between(root, passed, tip)
+
+    def compose(db, folder, marks) -> dict[int, str]:
+        leads: dict[tuple, list] = {}
+        # Проверки сбрасываются при возврате: доработка, которая снова не внесена, сюда не попадает.
+        for run, task, ready, *lead in db.execute(f"""
+            SELECT run.id, run.task_id, run.state = 'ready', run.lead_harness, run.source_session_id
+            FROM dispatch_runs run JOIN dispatch_workspaces work
+              ON work.tasks_dir = run.tasks_dir AND work.task_id = run.task_id
+            WHERE run.tasks_dir = ? AND run.task_id IN ({marks}) AND run.source_session_id IS NOT NULL
+              AND run.id IN (SELECT max(id) FROM dispatch_runs WHERE kind IN ('development', 'local')
+                             GROUP BY tasks_dir, task_id)
+              AND run.state NOT IN ('queued', 'returning', 'paused', 'closed')
+              AND run.checks IS NOT NULL AND work.phase IN ('published', 'delivered')
+              AND NOT EXISTS (SELECT 1 FROM dispatch_events WHERE run_id = run.id AND kind IN ('accepted', 'completed'))
+            ORDER BY run.task_id
+        """, (folder, *tasks)):
+            leads.setdefault(tuple(lead), []).append((run, task, ready))
+        texts = {}
+        for rows in leads.values():
+            waiting = [task for _, task, ready in rows if ready]
+            unfinished = [task for _, task, ready in rows if not ready]
+            parts = [f"Полный прогон тестов на {branch_of(root)} ({tip[:7]}) прошёл."]
+            if waiting:
+                parts.append(f"{'Сданы и ждут' if len(waiting) > 1 else 'Сдана и ждёт'} приёмки: {', '.join(waiting)}.")
+            if unfinished:
+                many = len(unfinished) > 1
+                parts.append(f"{'Внесены, но ещё не сданы' if many else 'Внесена, но ещё не сдана'}: "
+                             f"{', '.join(unfinished)}.")
+            texts[max(run for run, _, _ in rows)] = " ".join(parts)
+        return texts
+
+    told(root, tasks, tip, PASSED, compose)
 
 
 def report_failure(root: Path, shared: Path, passed: str | None, tip: str, reason: str) -> None:
@@ -236,7 +269,16 @@ def report_failure(root: Path, shared: Path, passed: str | None, tip: str, reaso
             f"Внесены {since}: {', '.join(tasks) or 'коммиты без номера задачи'}. "
             f"Вывод: {shared / 'last.log'}")
     print(text, flush=True)
-    if not tell_leads(root, tasks, tip, text):
+
+    def compose(db, folder, marks) -> dict[int, str]:
+        return {run: text for run, in db.execute(f"""
+            SELECT max(id) FROM dispatch_runs
+            WHERE tasks_dir = ? AND task_id IN ({marks})
+              AND kind IN ('development', 'local') AND source_session_id IS NOT NULL
+            GROUP BY lead_harness, source_session_id
+        """, (folder, *tasks))}
+
+    if not told(root, tasks, tip, FAILED, compose):
         # Ведущего нет: зовём человека через доску
         subprocess.run([sys.executable, str(root / "tasks/notify.py"), text[:300], "--agent", "Фоновый прогон",
                         "--level", "warning"], stdin=subprocess.DEVNULL, check=False)
@@ -274,6 +316,7 @@ def watch(root: Path, shared: Path, quiet: float) -> int:
             passed = read_state(shared).get("passed")
             if result["code"] == 0:
                 write_state(shared, checked=tip, passed=tip, phase="", reason="")
+                report_success(root, passed, tip)
             else:
                 reason = reason_of(result)
                 write_state(shared, checked=tip, phase="", reason=reason)
@@ -332,7 +375,7 @@ def main() -> int:
             return 1
         time.sleep(0.1)
     print(f"Полный прогон {branch_of(root)} поставлен в фон. Он начнётся, когда минуту не будет других прогонов и сдач. "
-          "О провале узнает ведущий. Состояние: py tools/background_tests.py --status")
+          "Исход узнает ведущий. Состояние: py tools/background_tests.py --status")
     return 0
 
 

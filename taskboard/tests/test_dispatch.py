@@ -5496,6 +5496,30 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual((second["task_id"], second["kind"]), ("TASK-041", "blocked"))
         self.assertEqual(self.command("inbox")["events"], [ready])
 
+    def test_codex_lead_learns_about_passed_full_run(self):
+        self.codex.threads["sender"] = {"cwd": str(self.tasks.parent), "turns": [], "status": {"type": "idle"}}
+        self.launch()
+
+        def passed(tip):
+            with dispatch.store.connection() as db:
+                run = db.execute("SELECT MAX(id) FROM dispatch_runs").fetchone()[0]
+                event = dispatch.store._event(db, run, "full_run_passed", f"Полный прогон прошёл ({tip}).", request_id=tip)
+                db.execute("INSERT INTO dispatch_lead_delivery (event_id) VALUES (?)", (event,))
+            self.worker.tick()
+
+        passed("загружен")
+        [(session, payload)] = self.codex.notifications
+        payload = json.loads(payload)
+        self.assertEqual((session, payload["kind"]), ("sender", "full_run_passed"))
+        self.assertIn("не заменяет приёмку", payload["instruction"])
+        self.codex.turn("sender", "notice-1", "completed")
+        self.worker.tick()
+        self.codex.threads["sender"]["status"] = {"type": "notLoaded"}
+        passed("выгружен")
+        self.assertEqual(len(self.codex.notifications), 1, "закрытый чат сам хода не начинает")
+        [event] = self.command("inbox")["events"]
+        self.assertIn("выгружен", event["text"])
+
     def test_markdown_question_survives_file_event_and_dialogue(self):
         session = self.launch()
         text = ('**Согласуете обновлённые сценарии TASK-422?**\n\n'

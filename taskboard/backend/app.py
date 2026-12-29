@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.agents import HARNESS_NAMES, Rejected, Unavailable
-from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_choice, dispatch_overview, dispatch_replace, dispatch_transfer, due_watch, help_docs,
+from backend import (autostart, baseline, brainstorm, changelog, console, dispatch, dispatch_choice, dispatch_overview, dispatch_replace, dispatch_summary, dispatch_transfer, due_watch, help_docs,
                      lifecycle, notices, notify_watch, registry, reveal,
                      telegram_intake, telegram_source, updater, version)
 from backend.board_parser import annotate_age, annotate_fresh, parse_board
@@ -1174,6 +1174,7 @@ class DispatchIn(DispatchCaller):
     executor_session_id: str = Field(default="", max_length=128)
     reply_source: Literal["lead", "telegram"] = "lead"
     local: bool = False
+    interrupted: bool = False  # Чат открыли после оборванного хода: к входящим нужна сводка.
     executor_harness: Literal["", "codex", "claude", "opencode", "same"] = ""
     new_executor: bool = False
     no_other_chat: bool = False
@@ -1461,6 +1462,8 @@ def api_dispatch_request(task_id: str, body: DispatchIn, request: Request) -> di
         if operation in dispatch.LEAD_ACTIONS or operation in {"inbox", "seen"}:
             result = dispatch.lead_command(tasks_dir, task_id, body.session_id, operation,
                                            body.text, body.request_id, body.event_id, choice)
+            if operation == "inbox" and body.interrupted:
+                result.update(dispatch_summary.summary(tasks_dir, body.session_id))
             if operation in dispatch.LEAD_ACTIONS:
                 watcher.send("changed")
             return result
