@@ -1,4 +1,5 @@
-import { dispatchAttention, stopLabels } from '../dispatchAttention'
+import { dispatchAttention } from '../dispatchAttention'
+import { assignmentLabel, badgeState, stateLabel } from '../dispatchPresentation'
 import Obstacle from './Obstacle'
 import ReadyReport from './ReadyReport'
 import { Fragment, useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react'
@@ -24,7 +25,7 @@ import EpicField from './EpicField'
 import MarkdownEditor from './MarkdownEditor'
 import ReasonPrompt from './ReasonPrompt'
 import TaskPicker from './TaskPicker'
-import { INTEGRATION_LABELS, integrationText } from '../integration'
+import { integrationText } from '../integration'
 import { REPLY_DELIVERY, REPLY_FAILED_NEXT } from '../replyDelivery'
 
 // Типографика заголовка — одна и та же в просмотре и в правке: любой разнобой
@@ -75,7 +76,7 @@ function SectionHeading({ heading, query, children }) {
 // исходного текста. Зеркало `task_parser.mask_code_fences` — описание задачи
 // сплошь и рядом показывает фрагмент доски, и строка `## Release Notes` внутри
 // примера не должна обрывать секцию (TASK-120)
-const FENCE = /^ {0,3}(`{3,}|~{3,})/
+const FENCE = /^ {0,3}(`{3,}|`{3,})/
 
 export function maskCodeFences(text) {
   let fence = null
@@ -134,20 +135,7 @@ export function splitSections(body, sections) {
 // query — активный поиск: совпадения подсвечиваются прямо в тексте задачи.
 // onOpenTask — переход к другой задаче (номер блокера кликабелен),
 // onChanged — простой поменялся: доске нужно перечитать карточки
-const dispatchLabel = (state, agent) => ({
-  queued: 'Поручение принято',
-  starting: `Запускается ${agent}`,
-  running: `${agent} выполняет поручение`,
-  input: `${agent} ждёт ответа в терминале`,
-  idle: `Ход ${agent} завершён`,
-  suspended: 'Поручение приостановлено',
-  returning: 'Ожидает доработки',
-  reconcile: `Ожидание сверки с ${agent}`,
-  ready: 'Готово к проверке',
-  failed: 'Запуск остановлен',
-}[state])
-
-function DispatchSection({ label, heading, status, colors, keepMounted = false, attention = false,
+function DispatchSection({ label, heading, status, colors, tone, keepMounted = false, attention = false,
                            stateKey = heading, actionSlot, children }) {
   const content = useRef(null)
   const [expanded, setExpanded] = useState(attention)
@@ -158,7 +146,7 @@ function DispatchSection({ label, heading, status, colors, keepMounted = false, 
   }, [stateKey, attention])
   const contentId = useId()
   return (
-    <section aria-label={label} className={`min-w-0 rounded-lg border text-sm ${colors}${actionSlot ? ' dispatch-section-action' : ''}`}>
+    <section aria-label={label} data-tone={tone} className={`min-w-0 rounded-lg border text-sm ${colors}${tone ? ' dispatch-tone dispatch-surface' : ''}${actionSlot ? ' dispatch-section-action' : ''}`}>
       <button
         type="button"
         aria-expanded={expanded}
@@ -203,11 +191,10 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
   const hasLead = run.source_session_id && run.source_session_id !== run.session_id
   const reply = REPLY_DELIVERY[run.reply_delivery]
   const { failedReply, question: hasQuestion, human: attention, stop } = dispatchAttention(run)
-  const canAnswer = hasQuestion && run.state === 'waiting' && canResume
   const recovery = run.recovery
-  const canReply = run.can_reply
   const hasDialogue = hasDispatchDialogue(run)
   const isReady = run.state === 'ready'
+  const returnFailed = badgeState(run) === 'return_failed'
   const instructions = reviewWorkspace?.detail
   const cwd = reviewWorkspace?.cwd || (showPath ? run.cwd : null)
   let checks = run.checks
@@ -218,19 +205,12 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
     else if (checks.endsWith(suffix)) checks = checks.slice(0, -suffix.length)
   }
   const label = hasQuestion ? 'Открытый вопрос' : recovery ? 'Разбор остановки' : 'Фоновое поручение'
-  const heading = run.reply_interrupted ? 'Ход прервался'
-    : stop ? stopLabels[stop]
-    : reply && (!recovery || failedReply) ? reply.label
-    : hasQuestion ? (canAnswer && !canReply ? `Ответьте в ${agent}` : label)
-    : run.state === 'reconcile' && run.next_probe ? 'Уточняем состояние'
-    : run.waits ? ({ limit: 'Ждёт лимита', network: 'Ждёт сети' }[run.waits.kind] || `Ждёт ${run.waits.task_id}`)
-    : recovery?.reason === 'limit' ? 'Лимит исчерпан'
-    : recovery ? label
-    : run.state === 'idle' && run.integration ? INTEGRATION_LABELS[run.integration.state]
-    : dispatchLabel(run.state, agent) || label
-  const colors = failedReply || run.reply_interrupted ? 'border-rose-400/50 bg-rose-500/10 text-rose-200'
-    : attention ? 'border-amber-400/50 bg-amber-500/10 text-amber-200'
-      : 'border-zinc-700 bg-zinc-800/50 text-zinc-100'
+  const { label: presentation, tone } = assignmentLabel(run)
+  const deliverySuffix = reply ? ` · ${reply.label}` : ''
+  const heading = deliverySuffix && presentation.endsWith(deliverySuffix)
+    ? presentation.slice(0, -deliverySuffix.length) : presentation
+  const ready = stateLabel('ready')
+  const colors = 'border-zinc-700'
   const reason = run.reply_detail || run.detail || recovery?.text
   const dialogueLabel = 'Диалог с исполнителем'
   const report = isReady && run.report
@@ -250,6 +230,7 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
         <p className="text-zinc-300">{WORKSPACE_LABELS.confirmed}</p>
       )}
       <ProbeTimes run={run} />
+      {hasQuestion && canResume && !run.can_reply && <p className="text-zinc-200">Ответьте в {agent}</p>}
       {run.activity?.mark && <p className="font-medium text-amber-200">{ACTIVITY_MARKS[run.activity.mark]}</p>}
       {run.activity && <TurnActivity activity={run.activity} />}
       {run.integration && <p className="text-zinc-200">{integrationText(run.integration)}</p>}
@@ -281,18 +262,18 @@ function DispatchStatus({ run, showPath, reviewWorkspace, taskId, title, project
   return (
     <>
       {isReady && (
-        <DispatchSection attention key="review" label={dispatchLabel('ready')} heading={dispatchLabel('ready')}
-                         colors="border-emerald-400/50 bg-emerald-500/10 text-emerald-200">
+        <DispatchSection attention key="review" label={ready.label} heading={ready.label}
+                         colors={colors} tone={ready.tone}>
           {report ? <ReadyReport text={report}>{details}</ReadyReport> : details}
         </DispatchSection>
       )}
-      {(!isReady || hasDialogue) && (
+      {(!isReady || hasDialogue || returnFailed) && (
         <DispatchSection key="dialogue" label={isReady ? dialogueLabel : label}
-                         heading={isReady ? dialogueLabel : heading} colors={colors}
-                         attention={!isReady && attention}
+                         heading={isReady && !returnFailed ? dialogueLabel : heading} colors={colors}
+                         tone={isReady && !returnFailed ? undefined : tone}
+                         attention={(!isReady || returnFailed) && attention}
                          stateKey={JSON.stringify([run.run_id, run.state, heading, run.question_version, run.question, run.recovery?.id])} keepMounted={hasDialogue}
-                         status={reply && heading !== reply.label ? reply.label
-                           : hasQuestion && !canAnswer ? dispatchLabel(run.state, agent) : null}>
+                         status={reply && heading !== reply.label ? reply.label : null}>
           {hasDialogue
             ? <DispatchDialogue collapsePrevious key={run.run_id} taskId={taskId} title={title} project={project} run={run} />
             : run.question && <p className="whitespace-pre-wrap break-words text-zinc-200">{run.question}</p>}
@@ -522,9 +503,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
   // не заводим. Пустая строка на бэкенде значит «снять», как и у размера
   const [duePicker, setDuePicker] = useState(false)
   const [dueSaving, setDueSaving] = useState(false)
-  // Пустое поле во frontmatter — это `~`, а не отсутствие ключа: метка «до ~»
+  // Пустое поле во frontmatter — это ```, а не отсутствие ключа: метка «до `»
   // выглядела бы поломкой
-  const dueValue = task?.meta?.due && task.meta.due !== '~' ? task.meta.due : ''
+  const dueValue = task?.meta?.due && task.meta.due !== '`' ? task.meta.due : ''
 
   const saveDue = async (value) => {
     if ((value || '') === dueValue) { setDuePicker(false); return }
@@ -571,8 +552,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
 
   const openEpicForm = () => {
     const current = task?.meta?.epic
-    setEpicText(current && current !== '~' ? current : '')
-    setEpicKey(current && current !== '~' ? current : '')
+    setEpicText(current && current !== '`' ? current : '')
+    setEpicKey(current && current !== '`' ? current : '')
     setEpicName('')
     setEpicForm(true)
   }
@@ -780,7 +761,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                 эпик было бы нечем: поле есть только в форме создания */}
             {task?.meta && !epicForm && (
               <div className="mb-0.5 flex max-w-full items-baseline gap-1.5 text-xs">
-                {task.meta.epic && task.meta.epic !== '~' ? (
+                {task.meta.epic && task.meta.epic !== '`' ? (
                   <>
                     <button
                       type="button"
@@ -833,7 +814,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     title="Отменить (Esc)"
                   >✕</button>
                 </div>
-                {task?.meta?.epic && task.meta.epic !== '~' && (
+                {task?.meta?.epic && task.meta.epic !== '`' && (
                   <button
                     onClick={() => saveEpic('')}
                     disabled={epicSaving}
@@ -1060,9 +1041,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     где имя уже стоит, — иначе назначение, пережившее перенос
                     карточки, исчезло бы из виду, оставшись в файле */}
                 {(task.can_assign
-                  || (task.meta.assignee && task.meta.assignee !== '~')) && (
+                  || (task.meta.assignee && task.meta.assignee !== '`')) && (
                   <AssigneeField
-                    value={task.meta.assignee === '~' ? '' : (task.meta.assignee || '')}
+                    value={task.meta.assignee === '`' ? '' : (task.meta.assignee || '')}
                     busy={assigneeSaving}
                     onPick={pickAssignee}
                     onOpen={onOpenSlice ? (name) => onOpenSlice('assignee', name) : undefined}
@@ -1076,7 +1057,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     происхождения задачи. У заведённых до появления поля его
                     нет — тогда молчим, а не показываем прочерк на пустом месте.
                     Имя кликабельно: открывает все задачи этого автора */}
-                {task.meta.author && task.meta.author !== '~' && (
+                {task.meta.author && task.meta.author !== '`' && (
                   <> · автор: <button
                     type="button"
                     onClick={() => onOpenSlice?.('author', task.meta.author)}
@@ -1091,7 +1072,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
 
             {/* Причина отмены: спрашивается один раз при переводе и остаётся
                 в файле навсегда — из съезда не возвращаются */}
-            {task?.meta?.cancel_reason && task.meta.cancel_reason !== '~' && (
+            {task?.meta?.cancel_reason && task.meta.cancel_reason !== '`' && (
               <div className="text-xs text-zinc-400 mt-1">
                 отменена: <span className="text-zinc-400">{task.meta.cancel_reason}</span>
               </div>

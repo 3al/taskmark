@@ -282,7 +282,7 @@ test('приостановленное поручение показывает �
   fetch.mockImplementation(async (url) => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
   await expandSection()
-  await screen.findByText('Поручение приостановлено')
+  await screen.findByText('Приостановлено')
   expect(screen.getByText('Продолжится после TASK-002.')).toBeTruthy()
   expect(screen.getByText('Ведущий · Claude Code')).toBeTruthy()
 })
@@ -467,7 +467,7 @@ test('на проверке отчёт и диалог сворачиваютс�
   const dialogue = screen.getByRole('region', { name: 'Диалог с исполнителем' })
   expect(readyBlock.nextElementSibling).toBe(dialogue)
   expect([...readyBlock.parentElement.classList]).toEqual(expect.arrayContaining(['w-0', 'min-w-full', 'grid-cols-1']))
-  expect(readyBlock.classList.contains('border-emerald-400/50')).toBe(true)
+  expect(readyBlock.dataset.tone).toBe('green')
   for (const text of [dispatch.result, dispatch.checks, workspace.detail]) {
     expect(within(readyBlock).getByText(text)).toBeTruthy()
   }
@@ -562,8 +562,8 @@ test.each([
 })
 
 test.each([
-  ['Открытый вопрос', { state: 'waiting', question: 'Какой цвет используем?' }, 'Ответьте в Codex', 'Какой цвет используем?'],
-  ['Фоновое поручение', { state: 'running', detail: 'Работа над задачей' }, 'Codex выполняет поручение', 'Работа над задачей'],
+  ['Открытый вопрос', { state: 'waiting', question: 'Какой цвет используем?' }, 'Нужен ваш ответ', 'Какой цвет используем?'],
+  ['Фоновое поручение', { state: 'running', detail: 'Работа над задачей' }, 'В работе', 'Работа над задачей'],
   ['Готово к проверке', { state: 'ready', checks: 'Все проверки прошли' }, 'Готово к проверке', 'Все проверки прошли'],
 ])('под блокировками и паузой можно независимо свернуть блок «%s» и рабочую копию', async (
   label, run, heading, content,
@@ -629,7 +629,7 @@ test('карточка показывает рабочую папку и авт�
 test.each([
   ['idle', { state: 'waiting', position: 2, holder: 'TASK-041' }, 'Ждёт интеграции',
     'Место в очереди на интеграцию: 2. Сейчас идёт интеграция TASK-041.'],
-  ['running', { state: 'active', position: 0, holder: 'TASK-042', branch: 'release/next' }, 'Codex выполняет поручение',
+  ['running', { state: 'active', position: 0, holder: 'TASK-042', branch: 'release/next' }, 'Идёт интеграция',
     'Исполнитель объединяет правки с release/next и проверяет их.'],
 ])('карточка показывает место в очереди на интеграцию (%s)', async (state, integration, heading, text) => {
   const dispatch = { state, integration, harness: 'codex', session_id: 'session-local' }
@@ -769,7 +769,7 @@ test('при сверке с Codex в карточке остаётся сохр
     ok: true, json: async () => ({ ...serve(url), dispatch, dispatch_enabled: true }),
   }))
   open()
-  await screen.findByText('Ожидание сверки с Codex')
+  await screen.findByText('Нужен ваш ответ')
   expect(screen.getByText(dispatch.question)).toBeTruthy()
   expect(screen.getByRole('button', { name: /^Исполнитель/ })).toBeTruthy()
 })
@@ -1194,7 +1194,7 @@ test('открытая карточка следует за вопросом и 
       dispatch = { ...dispatch, ...changes }
       await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     }
-    const toggle = screen.getByRole('button', { name: 'Codex выполняет поручение' })
+    const toggle = screen.getByRole('button', { name: 'В работе' })
     const expanded = value => expect(toggle.getAttribute('aria-expanded')).toBe(String(value))
     expanded(false)
     await update({ state: 'waiting', question: 'Какой цвет?', question_version: 1, can_reply: true })
@@ -1217,26 +1217,27 @@ test('открытая карточка следует за вопросом и 
 })
 
 test.each([
-  ['Запуск остановлен', { state: 'failed', detail: 'Codex не принял выбор' }, true],
+  ['Запуск остановлен', { state: 'failed', detail: 'Codex не принял выбор' }, true, 'red'],
   ['Запуск остановлен', { state: 'failed', detail: '403 Forbidden: Access denied',
-    last_probe: 1000, next_probe: null }, true],
-  ['Ход остановился', { detail: 'Нет доступа к npm' }, true],
-  ['Есть препятствие', { obstacle: 'Нет доступа к файлу', detail: 'Нет доступа к файлу' }, true],
-  ['Ход Codex завершён', { detail: null }, false],
-  ['Разбор остановки', { recovery: { owner: 'lead' } }, false],
-  ['Ждёт сети', { waits: { kind: 'network' } }, false],
-  ['Ждёт лимита', { waits: { kind: 'limit' } }, false],
-  ['Поручение принято', { state: 'queued' }, false],
-  ['Ждёт интеграции', { integration: { state: 'waiting' } }, false],
-  ['Идёт интеграция', { integration: { state: 'active' } }, false],
-])('остановка и ожидание — %s', async (heading, fields, attention) => {
+    last_probe: 1000, next_probe: null }, true, 'red'],
+  ['Ход остановился', { detail: 'Нет доступа к npm' }, true, 'red'],
+  ['Есть препятствие', { obstacle: 'Нет доступа к файлу', detail: 'Нет доступа к файлу' }, true, 'red'],
+  ['Ждёт следующего шага', { detail: null }, false, 'neutral'],
+  ['Ход остановился', { recovery: { owner: 'lead' } }, false, 'red'],
+  ['Ждёт сети', { waits: { kind: 'network' } }, false, 'red-outline'],
+  ['Ждёт лимита', { waits: { kind: 'limit' } }, false, 'red-outline'],
+  ['Лимит · ждёт вас', { recovery: { reason: 'limit', owner: 'human' } }, true, 'amber'],
+  ['В очереди на запуск', { state: 'queued' }, false, 'neutral'],
+  ['Ждёт интеграции', { integration: { state: 'waiting' } }, false, 'neutral'],
+  ['Идёт интеграция', { integration: { state: 'active' } }, false, 'blue'],
+])('остановка и ожидание — %s', async (heading, fields, attention, tone) => {
   const dispatch = { state: 'idle', harness: 'codex', detail: 'Причина', ...fields }
   fetch.mockImplementation(async url => ({ ok: true, json: async () => ({ ...serve(url), dispatch }) }))
   open()
   const button = await screen.findByRole('button', { name: heading })
   expect(button.getAttribute('aria-expanded')).toBe(String(attention))
   const section = button.closest('section')
-  expect(section.className.includes('amber')).toBe(attention)
+  expect(section.dataset.tone).toBe(tone)
   if (attention) expect(within(section).getByText(dispatch.detail)).toBeTruthy()
 })
 

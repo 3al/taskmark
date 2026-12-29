@@ -133,6 +133,28 @@ def turn_interrupted(run: dict, reason: str | None) -> bool:
             or (run["state"] == "idle" and turn_stopped(run)))
 
 
+def display_state(run: dict, delivery: str | None) -> str:
+    state = run["state"]
+    if run["question"] and not delivery:
+        return "question"
+    if delivery == "failed":
+        return "reply_failed"
+    if waits := dispatch_limits.waits(run):
+        return "limit_wait" if waits["kind"] == "limit" else waits["kind"]
+    reason = (run["recovery"] or {}).get("reason")
+    if turn_interrupted(run, reason):
+        return "interrupted"
+    if reason in {"stopped", "limit"}:
+        return reason
+    if reason in {"approval", "input"}:
+        return "input"
+    if delivery == "pending":
+        return "reply_pending"
+    if state == "ready" and run.get("return_state") == "failed":
+        return "return_failed"
+    return state
+
+
 def reply_delivery_view(run: dict) -> dict:
     """Состояние ответа только на действующую версию вопроса, без его закрытия."""
     if not run["question_id"] or run["state"] in FINISHED_STATES:
@@ -1266,18 +1288,38 @@ class Store:
         if not self.path.is_file():
             return {}
         with self.connection() as db:
-            return {row["task_id"]: dict(row)
-                    for row in db.execute(f"""
-                SELECT task_id, state, harness, turn_id, detail,
+            db.execute("BEGIN")
+            markers = {}
+            runs = db.execute(f"""
+                SELECT run.*,
                        question_id IS NOT NULL AND NOT ({FINISHED}) AS has_question,
-                       {_CURRENT_REPLY_STATE} AS reply_state,
-                       (SELECT kind FROM dispatch_events WHERE id = run.recovery_event
-                        AND run.state NOT IN ('{SUSPENDED}', '{RETURNING}') AND NOT (run.{FINISHED})) AS recovery_kind
+                       {_CURRENT_REPLY_STATE} AS reply_state
                 FROM dispatch_runs run
-                WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ? GROUP BY task_id)
-                  AND (state IN ('ready', 'running') OR
-                       ((question_id IS NOT NULL OR recovery_event IS NOT NULL) AND NOT ({FINISHED})))
-            """, (str(tasks_dir),))}
+                WHERE id IN (SELECT MAX(id) FROM dispatch_runs WHERE tasks_dir = ?
+                             AND kind <> 'discard' AND resolution IS NOT 'queue_invalidated' GROUP BY task_id)
+                  AND state NOT IN ('paused', 'closed')
+                  AND NOT EXISTS (SELECT 1 FROM dispatch_events event WHERE event.run_id = run.id
+                                  AND event.kind IN ('accepted', 'completed'))
+            """, (str(tasks_dir),))
+            for row in runs:
+                run = dict(row)
+                run["recovery"] = self._recovery_view(db, run)
+                if run["state"] == "ready" and (action := self._last_return(db, run["id"])):
+                    run["return_state"] = action["state"]
+                state = display_state(run, REPLY_DELIVERY.get(run["reply_state"]) if run["has_question"] else None)
+                if state == "idle" and not run["next_probe"]:
+                    event = db.execute(f"""
+                        SELECT kind FROM dispatch_events WHERE run_id = ? AND
+                        (kind IN {dispatch_display.TURN_BOUNDARIES} OR kind = 'blocked' AND origin = 'executor')
+                        ORDER BY id DESC LIMIT 1
+                    """, (run["id"],)).fetchone()
+                    if event and event["kind"] == "blocked":
+                        state = "obstacle"
+                if state == "running" and self._return_begun(db, run):
+                    run["revision"] = True
+                run["display_state"] = state
+                markers[run["task_id"]] = run
+            return markers
 
     @staticmethod
     def _active_in(db, tasks_dir: Path, task_id: str) -> dict | None:
@@ -3703,6 +3745,8 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                         run["report"] = deliveries[-1]["text"]
                     else:
                         run["result"] = deliveries[-2]["text"]
+                returned = store.last_return(run["run_id"])
+                record["return_state"] = returned and returned["state"]
         active = run["state"] not in FINISHED_STATES
         run["integration"] = store.integrations(tasks_dir.resolve()).get(task_id)
         if record["kind"] != "local":
@@ -3716,6 +3760,11 @@ def visible_state(tasks_dir: Path, task_id: str, *, task_status: str | None = No
                                    "next_step": "Откройте поручение в диспетчере."}
         run.update(controls)
         run.update(reply_delivery_view(record))
+        if run["state"] != "closed":
+            run["display_state"] = display_state(record, run.get("reply_delivery"))
+        if run.get("display_state") == "running":
+            with store.connection() as db:
+                run["revision"] = store._return_begun(db, record)
         dispatch_display.show_failure(run, record)
         if run.get("reply_delivery") == "delivered":
             run["reply_interrupted"] = turn_interrupted(record, (record["recovery"] or {}).get("reason"))
@@ -3819,22 +3868,33 @@ def annotate_board(tasks_dir: Path, board: dict, pipeline: Pipeline) -> None:
             for task in group["tasks"]:
                 marker = markers.get(task["id"], {})
                 state = marker.get("state")
+                if marker and not assignment_open(pipeline, column["status"], state):
+                    continue
                 if state == "running":
                     task["dispatch_running"] = True
                 delivery = REPLY_DELIVERY.get(marker["reply_state"]) if marker.get("has_question") else None
                 if delivery:
                     task["dispatch_reply_delivery"] = delivery
-                    reason = (marker["recovery_kind"] or "").removeprefix(RECOVERY_PREFIX)
+                    reason = (marker["recovery"] or {}).get("reason")
                     if delivery == "delivered" and turn_interrupted(marker, reason):
                         task["dispatch_reply_interrupted"] = True
                 elif marker.get("has_question"):
                     task["dispatch_question"] = True
-                if marker.get("recovery_kind") and not task.get("dispatch_question"):
+                if marker.get("recovery") and not task.get("dispatch_question"):
                     task["dispatch_recovery"] = True
                 if task["id"] in places:
                     task["dispatch_integration"] = places[task["id"]]["state"]
                 if state == "ready" and column["status"] == review:
                     task["dispatch_ready"] = True
+                if marker:
+                    recovery = marker["recovery"]
+                    task["dispatch_marker"] = {
+                        "state": state, "display_state": marker["display_state"],
+                        "waits": dispatch_limits.waits(marker), "reply_delivery": delivery,
+                        "detail": bool(marker["detail"]), "next_probe": marker["next_probe"],
+                        "revision": marker.get("revision", False),
+                        "recovery": {"owner": recovery["owner"], "reason": recovery["reason"]} if recovery else None,
+                    }
 
 
 def _may_continue(task: dict | None, pipeline: Pipeline) -> bool:

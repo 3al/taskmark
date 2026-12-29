@@ -80,10 +80,10 @@ test('ссылка с якорем внутри раздела прокручи�
 })
 
 test('якорь без заголовка — раздел открыт сверху, без ошибки', async () => {
-  render(<HelpModal section="agentic#нет-такого-заголовка" onClose={() => {}} />)
+  const { container } = render(<HelpModal section="agentic#нет-такого-заголовка" onClose={() => {}} />)
   await heading('Агентское окружение и среды')
   expect(scrolled).toEqual([])
-  expect(screen.queryByText(/ошибк/i)).toBeNull()
+  expect(container.querySelector('.md-body').scrollTop).toBe(0)
 })
 
 test('«назад» после перехода по якорю возвращает в прежний раздел на ту же высоту', async () => {

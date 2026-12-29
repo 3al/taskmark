@@ -571,6 +571,8 @@ class DispatchTest(unittest.TestCase):
 
     def test_run_started_by_return_has_no_empty_work_stage(self):
         self.launch()
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
         run = self.state()["run_id"]
         with dispatch.store.connection() as db:
             db.execute("DELETE FROM dispatch_events WHERE run_id = ? AND kind = 'work_started'", (run,))
@@ -582,6 +584,9 @@ class DispatchTest(unittest.TestCase):
             return [s["label"] for s in api.api_dispatch_overview()["projects"][0]["runs"][0]["stages"]]
 
         self.assertEqual(stages(), ["Запуск", "Доработка", "Повторная проверка", "Принято"])
+        task = next(task for column in api.api_board()["columns"] for group in column["groups"]
+                    for task in group["tasks"] if task["id"] == "TASK-042")
+        self.assertTrue(task["dispatch_marker"]["revision"])
         with dispatch.store.connection() as db:
             dispatch.Store._event(db, run, "ready", "Проверено")
         self.assertEqual(stages(), ["Запуск", "Доработка", "Повторная проверка", "Принято"])
@@ -596,13 +601,19 @@ class DispatchTest(unittest.TestCase):
     def test_obstacle_in_card_and_overview_until_resume(self):
         session = self.launch()
         self.task("TASK-042", "development")
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## Development\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
         self.request_run("blocked", "Отказ: <html><style>body{color:red}</style><body>403 Forbidden</body></html>",
                          session, request_id="obstacle")
         self.codex.turn(session, "first", "completed")
         self.worker.tick()
         def current():
             return api.api_dispatch_overview()["projects"][0]["runs"][0]
+        def board_state():
+            return next(task["dispatch_marker"]["display_state"] for column in api.api_board()["columns"]
+                        for group in column["groups"] for task in group["tasks"] if task["id"] == "TASK-042")
         self.assertEqual(current()["obstacle"], "Отказ: 403 Forbidden")
+        self.assertEqual(board_state(), "obstacle")
         self.assertEqual(dispatch.visible_state(self.tasks, "TASK-042")["obstacle"], current()["obstacle"])
         self.assertEqual(current()["events"][-1]["text"], "Отказ: 403 Forbidden")
         self.request_run("resume", request_id="resume-479")
@@ -611,6 +622,7 @@ class DispatchTest(unittest.TestCase):
         self.codex.turn(session, self.state()["turn_id"], "completed")
         self.worker.tick()
         self.assertEqual(current()["state"], "idle")
+        self.assertEqual(board_state(), "idle")
         self.assertFalse(current().get("obstacle"))
         self.assertFalse(dispatch.visible_state(self.tasks, "TASK-042").get("obstacle"))
 
@@ -4180,14 +4192,23 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
             self.assertIsNone(self.state()["recovery"])
 
     def test_limit_cancel(self):
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## To Do\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
         with patch.object(dispatch, "time", return_value=1000) as clock:
             self.fail_limit()
             run = self.limit_view()
+            self.assertEqual(run["limit_until"], run["next_probe"])
             req = Request({**self.request.scope, "headers": [(b"x-taskmark-dispatch", b"board")]})
             body = api.CancelLimitIn(run_id=run["run_id"], event_id=run["recovery"]["id"])
             api.api_cancel_limit("TASK-042", body, req)
             self.assertIsNone(self.limit_view()["next_probe"])
             self.assertIn("отменено", self.limit_view()["detail"])
+            self.assertEqual(self.limit_view()["recovery"]["owner"], "human")
+            task = next(task for column in api.api_board()["columns"] for group in column["groups"]
+                        for task in group["tasks"] if task["id"] == "TASK-042")
+            marker = task["dispatch_marker"]
+            self.assertEqual(marker["display_state"], "limit")
+            self.assertEqual(marker["recovery"]["owner"], "human")
             self.windows["secondary"]["usedPercent"] = 0
             clock.return_value = 1500
             self.worker.tick()
@@ -5647,6 +5668,12 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.assertEqual(info["lead_action"]["state"], "failed")
         self.assertIn("notLoaded", info["lead_action"]["detail"])
         self.assertEqual(len(self.codex.sent), 1)
+        (self.tasks / "board.md").write_text(
+            "## Backlog\n\n## Testing\n\n- TASK-042 · [Проверка](TASK-042-fixture.md)\n", encoding="utf-8")
+        task = next(task for column in api.api_board()["columns"] for group in column["groups"]
+                    for task in group["tasks"] if task["id"] == "TASK-042")
+        self.assertEqual(task["dispatch_marker"]["display_state"], "return_failed")
+        self.assertEqual(api.api_dispatch_state("TASK-042")["dispatch"]["display_state"], "return_failed")
 
     def test_unloaded_reply_reports_resume_refusal(self):
         self.unloaded_delivery("reply")
