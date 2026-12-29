@@ -419,6 +419,41 @@ class ClaudeDispatchTest(unittest.TestCase):
         time.sleep(3.5)
         self.assertIsNone(waiter.poll(), reason)
 
+    def assert_no_summary(self, reason):
+        """Чат открыли, и начинать ход нечем: ожидание решило молчать и дождалось обычного события."""
+        inbox = self.root / self.chat / "chat/inbox"
+        inbox.mkdir(exist_ok=True)
+        waiter = self.opened()
+        (inbox / "probe.json").write_text(json.dumps({"text": "Обычное событие"}), encoding="utf-8")
+        # Входящие чата ожидание читает только после решения о сводке, поэтому её текст пришёл бы первым.
+        self.assertEqual(waiter.wait(15), 2, reason)
+        self.assertEqual(waiter.stderr.read().decode("utf-8").strip(), "[taskmark:probe] Обычное событие", reason)
+        (inbox.parent / "taken/probe.json").unlink()
+
+    def summary_mark(self):
+        """Отметка чата о выданной сводке."""
+        return json.loads((self.root / self.chat / "chat/summary.json").read_text("utf-8"))
+
+    def cut_chat(self):
+        """Чат закрыли посреди хода, в котором он поручил задачу. Возвращает сессию исполнителя."""
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        session = self.until(lambda run: run["state"] == "idle")["session_id"]
+        self.hook("event", "SessionEnd", reason="other")
+        return session
+
+    def summary_given(self):
+        """Чат снова открыт и сводку об оборванном ходе уже получил, см. `summary_mark`."""
+        self.hook("event", "SessionStart", source="resume")
+        folder = self.root / self.chat / "chat"
+        [turn] = (folder / "turns").glob("*.json")
+        (folder / "summary.json").write_text(json.dumps({"turn": turn.stem, "process": self.chat_process()}),
+                                             encoding="utf-8")
+
+    def chat_process(self):
+        return json.loads((self.root / self.chat / "chat/state.json").read_text("utf-8"))["process"]
+
     def cut_turn(self, **fields):
         """Поправить запись последнего хода чата."""
         path = max((self.root / self.chat / "chat/turns").glob("*.json"),
@@ -447,19 +482,36 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assertIn('"kind": "question"', text, "накопленные события приходят в том же сообщении")
         self.assertNotIn("TASK-041", text)
         self.assertNotIn("олного прогона", text, "в проекте фонового прогона нет")
+        [turn] = (self.root / self.chat / "chat/turns").glob("*.json")
+        self.assertEqual(self.summary_mark(), {"turn": turn.stem, "process": self.chat_process()})
 
-        # Окно закрыли аварийно посреди этого хода: SessionEnd не пришёл, процесса больше нет.
-        self.hook("event", "UserPromptSubmit", prompt=text, prompt_id="p1")
+    def test_chat_crashed_during_the_continued_turn_continues_again(self):
+        self.cut_chat()
+        self.summary_given()
+        # Окно закрыли аварийно посреди хода со сводкой: SessionEnd не пришёл, процесса больше нет.
+        self.hook("event", "UserPromptSubmit", prompt="Входящие Taskmark для ведущего чата.", prompt_id="p1")
         state = self.root / self.chat / "chat/state.json"
         state.write_text(json.dumps({**json.loads(state.read_text("utf-8")),
                                      "process": {"pid": os.getpid(), "started": "0"}}), encoding="utf-8")
         text = self.show(self.opened(), "p2")
         self.assertIn("Продолжи работу сейчас", text)
 
+    def test_chat_with_a_finished_turn_and_seen_events_stays_silent(self):
+        self.ask(self.cut_chat())
+        self.until(lambda run: self.delivery()[-1][1] == "inbox")
+        self.hook("event", "SessionStart", source="resume")
+        self.hook("event", "UserPromptSubmit", prompt="Входящие Taskmark для ведущего чата.", prompt_id="p1")
+        self.hook("event", "Stop", prompt_id="p1", last_assistant_message="Сообщил")
         event, = self.script("inbox")["events"]
         self.script("seen", "TASK-042", "--event-id", str(event["id"]))
         self.hook("event", "SessionEnd", reason="other")
-        self.assert_silent(self.opened(), "ход завершён, сводка не нужна")
+        self.assert_no_summary("ход завершён, сводка не нужна")
+
+    def full_run(self, kind, tip, text):
+        """Исход фонового полного прогона."""
+        run_id = self.state()["run_id"]
+        with dispatch.store.connection() as db:
+            dispatch.store._fact(db, run_id, kind, text, tip)
 
     def test_summary_names_delivered_work_and_the_last_full_run(self):
         self.lead()
@@ -470,32 +522,47 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.request_run("result", "Готово", session)
         self.deliver(session)
         self.task("TASK-042", "testing")
-        run = self.until(lambda run: run["state"] == "ready")
-        self.serve()
-        self.hook("event", "StopFailure", prompt_id="p0")  # Ход кончился ошибкой, чат закрыли.
-        self.hook("event", "SessionEnd", reason="other")
+        self.until(lambda run: run["state"] == "ready")
         for event in self.script("inbox")["events"]:
             self.script("seen", "TASK-042", "--event-id", str(event["id"]))
 
-        def outcome(kind, tip, text):
-            with dispatch.store.connection() as db:
-                dispatch.store._fact(db, run["run_id"], kind, text, tip)
-
         self.assertEqual(self.script("inbox", "--interrupted")["summary"],
                          "Сдано и не принято:\n- TASK-042 · Проверка.", "фонового прогона в проекте нет")
-        outcome("full_run_failed", "a" * 40, "Полный прогон провален. Внесены: TASK-041.")
+        self.full_run("full_run_failed", "a" * 40, "Полный прогон провален. Внесены: TASK-041.")
         self.assertIn("Сдано и не принято:\n- TASK-042 · Проверка. Итога полного прогона ещё нет.",
                       self.script("inbox", "--interrupted")["summary"])
-        outcome("full_run_failed", "b" * 40, "Полный прогон провален. Внесены: TASK-042.")
+        self.full_run("full_run_failed", "b" * 40, "Полный прогон провален. Внесены: TASK-042.")
         self.assertIn("Полный прогон провален (bbbbbbb, ", self.script("inbox", "--interrupted")["summary"])
-        outcome("full_run_passed", "c" * 40, "Полный прогон прошёл. Ждут приёмки: TASK-041, TASK-042.")
+        self.full_run("full_run_passed", "c" * 40, "Полный прогон прошёл. Ждут приёмки: TASK-041, TASK-042.")
+        found = self.script("inbox", "--interrupted")
+        self.assertIn("Полный прогон прошёл (ccccccc, ", found["summary"])
+        self.assertEqual((found["events"], found["open"]), ([], True))
+
+        self.script("confirm", "TASK-042", "Принято")
+        self.assertEqual(self.script("inbox", "--interrupted"),
+                         {"events": [], "summary": "Открытых поручений у этого чата нет.", "open": False})
+
+    def test_opened_chat_gets_the_summary_of_delivered_work(self):
+        self.lead()
+        self.serve()
+        self.script("start", "TASK-042", "Возьми")
+        self.until(lambda run: run["state"] == "idle")
+        self.task("TASK-042", "testing")
+        with dispatch.store.connection() as db:  # Настоящую сдачу проверяет тест сводки выше.
+            db.execute("UPDATE dispatch_runs SET state = 'ready'")
+        self.full_run("full_run_passed", "c" * 40, "Полный прогон прошёл. Ждут приёмки: TASK-041, TASK-042.")
+        self.hook("event", "StopFailure", prompt_id="p0")  # Ход кончился ошибкой, чат закрыли.
+        self.hook("event", "SessionEnd", reason="other")
         text = self.show(self.opened(), "p1")
-        self.assertIn("Полный прогон прошёл (ccccccc, ", text)
+        self.assertIn("Сдано и не принято:\n- TASK-042 · Проверка. Полный прогон прошёл (ccccccc, ", text)
         self.assertNotIn("События в JSON", text)
 
-        # Приёмку записали, и чат снова закрыли посреди хода: он доделывает её до конца.
+    def test_chat_closed_while_recording_acceptance_finishes_it(self):
+        self.cut_chat()
+        self.hook("event", "SessionStart", source="resume")
         self.hook("event", "UserPromptSubmit", prompt="Принято", prompt_id="p2")
-        self.script("confirm", "TASK-042", "Принято")
+        with dispatch.store.connection() as db:  # Ответ доски после настоящей приёмки проверяет тест сводки выше.
+            db.execute("UPDATE dispatch_runs SET state = 'closed'")
         self.hook("event", "SessionEnd", reason="other")
         text = self.show(self.opened(), "p3")
         self.assertIn("Продолжи работу сейчас", text)
@@ -561,22 +628,28 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.assert_silent(waiter, "и после хода сводки нет")
 
     def test_chat_opens_twice_but_gets_one_summary(self):
-        self.lead()
-        self.serve()
-        self.script("start", "TASK-042", "Возьми")
-        self.until(lambda run: run["state"] == "idle")
-        self.hook("event", "SessionEnd", reason="other")
+        self.cut_chat()
         first = self.opened("startup")
         time.sleep(.5)
         second = self.opened()
         self.assertEqual(sorted([first.wait(15), second.wait(15)]), [0, 2])
-        late = self.opened()  # Хук сработал ещё раз, пока среда начинает ход со сводкой.
-        self.assert_silent(late, "сводка уже отдана")
+        [turn] = (self.root / self.chat / "chat/turns").glob("*.json")
+        self.assertEqual(self.summary_mark(), {"turn": turn.stem, "process": self.chat_process()})
+
+    def test_late_opening_does_not_repeat_the_summary(self):
+        self.cut_chat()
+        self.summary_given()
+        # Хук сработал ещё раз, пока среда начинает ход со сводкой.
+        self.assert_no_summary("сводка уже отдана")
+
+    def test_finished_turn_with_the_summary_is_not_reported_again(self):
+        self.cut_chat()
+        self.summary_given()
         self.hook("event", "UserPromptSubmit", prompt="Входящие Taskmark для ведущего чата.", prompt_id="p1")
         self.hook("event", "SessionStart", source="resume")
         self.hook("event", "Stop", prompt_id="p1")
         self.hook("event", "SessionEnd", reason="other")
-        self.assert_silent(self.opened(), "ход со сводкой завершён")
+        self.assert_no_summary("ход со сводкой завершён")
 
     def test_chat_continues_itself_when_the_board_is_off(self):
         self.lead()
