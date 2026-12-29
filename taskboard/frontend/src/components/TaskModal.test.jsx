@@ -1126,6 +1126,7 @@ test('комментарии: роль цветом, модель рядом, р
     `- **${year}-03-05 00:02** · Codex (GPT-6) (ведущий, автономный режим выключен) · Проверил.`,
     `- **${year}-03-05 00:03** · скрипт вручную (Codex (GPT-6), автономный режим выключен) · Development → Testing`,
     `- **${year}-03-05 00:04** · решение пользователя (записал Claude Opus 5.6, автономный режим выключен) · Без роли.`,
+    `- **${year}-03-05 00:05** · решение ведущего (записал Claude Opus 5.6, исполнитель, автономный режим выключен) · Порядок прежний.`,
   ])
   expect(noteRows(list)).toEqual([
     '4 марта',
@@ -1137,11 +1138,13 @@ test('комментарии: роль цветом, модель рядом, р
     '00:02 | ведущий | Codex (GPT-6) | Проверил.',
     '00:03 | скрипт вручную | Development → Testing',
     '00:04 | решение пользователя | записал Claude Opus 5.6 | Без роли.',
+    '00:05 | решение ведущего | записал исполнитель | Порядок прежний.',
   ])
   const classOf = (text) => within(list).getByText(text).closest('li').className
   expect(classOf('исполнитель')).toBe('note role-executor')
   expect(classOf('ведущий')).toBe('note role-lead')
   expect(classOf('Без роли.')).toBe('note role-user')
+  expect(classOf('решение ведущего')).toBe('note role-lead')
   expect(classOf('скрипт')).toBe('note role-system note-line')
   expect(within(list).getAllByText('Testing')[0].className).toContain('status-chip')
   expect(within(list).getByText('dispatch.py').tagName).toBe('CODE')

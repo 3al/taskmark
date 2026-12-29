@@ -56,12 +56,12 @@ const NOTE_DATE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/
 // Хвост метки: « · Подпись · » до начала сути
 const NOTE_AUTHOR = /^\s*·\s*([^·]+?)\s*·\s*/
 // Роль и режим дописывает set_status.py: у комментария в скобках, у перехода и
-// решения пользователя — через запятую внутри скобок. В старых записях режим
+// чужого решения — через запятую внутри скобок. В старых записях режим
 // бывает и в имени модели, поэтому метки снимаются с конца, пока они есть
 const NOTE_LABELS = '(?:(?:ведущий|исполнитель)(?:, автономный режим (?:включён|выключен))?'
   + '|автономный режим (?:включён|выключен))'
 const NOTE_LABELS_TAIL = new RegExp(`(?:,\\s*${NOTE_LABELS}|\\s*\\(${NOTE_LABELS}\\))$`)
-const NOTE_DECISION = /^решение пользователя(?: \(записал (.+)\))?$/
+const NOTE_DECISION = /^решение (пользователя|ведущего)(?: \(записал (.+)\))?$/
 // Кем подписано действие по задаче — источником, а не моделью. Зеркало
 // TRANSITION_RE в backend/notes.py: там же сказано, почему одной стрелки для
 // опознания перехода мало и почему содержимое скобок не разбирается (имя модели
@@ -95,9 +95,10 @@ function splitLabels(text) {
 function readSignature(signature) {
   const decision = NOTE_DECISION.exec(signature)
   if (decision) {
-    const { name, role, mode } = splitLabels(decision[1] || '')
+    const { name, role, mode } = splitLabels(decision[2] || '')
     const writer = role || name
-    return { label: 'решение пользователя', detail: writer && `записал ${writer}`, color: 'role-user', mode }
+    return { label: `решение ${decision[1]}`, detail: writer && `записал ${writer}`,
+             color: decision[1] === 'ведущего' ? 'role-lead' : 'role-user', mode }
   }
   const source = MOVE_SOURCE.exec(signature)
   if (source) {
