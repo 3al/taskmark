@@ -25,18 +25,22 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend import registry  # noqa: E402
 from backend.board_parser import parse_board  # noqa: E402
 from backend.board_repair import apply_repair, plan_repair, visible_columns  # noqa: E402
 from backend.statuses import load_pipeline  # noqa: E402
 from backend.task_parser import parse_task  # noqa: E402
 from backend.validator import validate_project  # noqa: E402
+from tests.test_tab_project import call  # noqa: E402
 
 CFG = {"pipeline": ["backlog", "todo", "development", "testing", "done"],
        "actions": {"create": "backlog", "start": "development", "pick": "todo"}}
@@ -110,6 +114,27 @@ class RepairCase(unittest.TestCase):
         board = parse_board(self.board, load_pipeline(CFG))
         return {c["title"]: [t["id"] for g in c["groups"] for t in g["tasks"]]
                 for c in board["columns"]}
+
+
+class BoardRepairApiTest(RepairCase):
+    def test_apply_persists_repair_previewed_by_api(self) -> None:
+        (self.tasks_dir / ".taskboard.json").write_text(json.dumps(CFG), encoding="utf-8")
+        task = self.task_file("TASK-001", "Первая", "development")
+        before = self.board.read_bytes()
+        with patch.object(registry, "get_active", return_value={"tasks_dir": str(self.tasks_dir)}):
+            status, plan = call("GET", "/api/board/repair")
+            self.assertEqual(status, 200, plan)
+            self.assertEqual([(item["id"], item["section"]) for item in plan["add"]],
+                             [("TASK-001", "Development")])
+            self.assertEqual(self.board.read_bytes(), before, "предпросмотр починил доску")
+
+            status, result = call("POST", "/api/board/repair")
+            self.assertEqual(status, 200, result)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["added"], 1)
+            self.assertEqual(self.sections_of()["Development"], ["TASK-001"])
+            self.assertIn(f"]({task.name})", self.board.read_text(encoding="utf-8"))
+            self.assertEqual(call("GET", "/api/board/repair")[1]["add"], [])
 
 
 class MissingOnBoardTest(RepairCase):
