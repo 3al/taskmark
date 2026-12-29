@@ -64,6 +64,54 @@ afterEach(() => {
 
 const open = () => render(<TaskModal taskId="TASK-001" project="p" onClose={() => {}} />)
 
+test('тильда в пустых полях карточки не отображается как значение', async () => {
+  fetch.mockImplementation(async url => {
+    const task = serve(url)
+    return { ok: true, json: async () => task.meta ? {
+      ...task,
+      meta: { ...task.meta, due: '~', epic: '~', assignee: '~', author: '~', cancel_reason: '~' },
+    } : task }
+  })
+
+  open()
+  const due = await screen.findByTitle('Срок задачи')
+  expect({
+    due: due.textContent,
+    canAssignEpic: Boolean(screen.queryByTitle('Назначить эпик')),
+    assignee: screen.queryByTitle('Кто занимается задачей на этом этапе')?.textContent,
+    author: Boolean(screen.queryByText(/автор:/)),
+    cancellation: Boolean(screen.queryByText(/отменена:/)),
+    tildes: screen.queryAllByText('~').length,
+  }).toEqual({ due: 'без срока', canAssignEpic: true, assignee: undefined,
+    author: false, cancellation: false, tildes: 0 })
+
+  fireEvent.click(screen.getByTitle('Назначить эпик'))
+  expect(screen.getByPlaceholderText('Эпик — Jira-ключ').value).toBe('')
+  expect(screen.queryByRole('button', { name: 'снять эпик' })).toBeNull()
+})
+
+test('заголовок в блоке кода на тильдах не разделяет описание карточки', async () => {
+  const description = 'До примера.\n\n~~~md\n## Комментарии\nСтрока примера.\n~~~\n\nПосле примера.'
+  const comments = 'Комментарий к задаче.'
+  fetch.mockImplementation(async url => ({ ok: true, json: async () => ({
+    ...serve(url),
+    body: `## Описание\n\n${description}\n\n## Комментарии\n\n${comments}`,
+    sections: [
+      { key: 'description', heading: '## Описание', text: description },
+      { key: 'comments', heading: '## Комментарии', text: comments },
+    ],
+  }) }))
+
+  open()
+  const heading = await screen.findByRole('heading', { name: /^Описание/ })
+  const section = within(heading.closest('.md-block'))
+  expect(section.getByText(/## Комментарии/, { selector: 'pre code' })).toBeTruthy()
+  expect(section.getByText('После примера.')).toBeTruthy()
+  expect(section.queryByText(comments)).toBeNull()
+  const commentHeading = screen.getByRole('heading', { name: /^Комментарии/ })
+  expect(within(commentHeading.closest('.md-block')).getByText(comments)).toBeTruthy()
+})
+
 async function expandSection() {
   const toggle = await waitFor(() => {
     const button = document.querySelector('section[aria-label] > button[aria-expanded="false"]')

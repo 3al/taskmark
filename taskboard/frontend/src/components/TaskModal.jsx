@@ -76,7 +76,7 @@ function SectionHeading({ heading, query, children }) {
 // исходного текста. Зеркало `task_parser.mask_code_fences` — описание задачи
 // сплошь и рядом показывает фрагмент доски, и строка `## Release Notes` внутри
 // примера не должна обрывать секцию (TASK-120)
-const FENCE = /^ {0,3}(`{3,}|`{3,})/
+const FENCE = /^ {0,3}(`{3,}|~{3,})/
 
 export function maskCodeFences(text) {
   let fence = null
@@ -503,9 +503,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
   // не заводим. Пустая строка на бэкенде значит «снять», как и у размера
   const [duePicker, setDuePicker] = useState(false)
   const [dueSaving, setDueSaving] = useState(false)
-  // Пустое поле во frontmatter — это ```, а не отсутствие ключа: метка «до `»
+  // Пустое поле во frontmatter — это `~`, а не отсутствие ключа: метка «до ~»
   // выглядела бы поломкой
-  const dueValue = task?.meta?.due && task.meta.due !== '`' ? task.meta.due : ''
+  const dueValue = task?.meta?.due && task.meta.due !== '~' ? task.meta.due : ''
 
   const saveDue = async (value) => {
     if ((value || '') === dueValue) { setDuePicker(false); return }
@@ -552,8 +552,8 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
 
   const openEpicForm = () => {
     const current = task?.meta?.epic
-    setEpicText(current && current !== '`' ? current : '')
-    setEpicKey(current && current !== '`' ? current : '')
+    setEpicText(current && current !== '~' ? current : '')
+    setEpicKey(current && current !== '~' ? current : '')
     setEpicName('')
     setEpicForm(true)
   }
@@ -761,7 +761,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                 эпик было бы нечем: поле есть только в форме создания */}
             {task?.meta && !epicForm && (
               <div className="mb-0.5 flex max-w-full items-baseline gap-1.5 text-xs">
-                {task.meta.epic && task.meta.epic !== '`' ? (
+                {task.meta.epic && task.meta.epic !== '~' ? (
                   <>
                     <button
                       type="button"
@@ -814,7 +814,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     title="Отменить (Esc)"
                   >✕</button>
                 </div>
-                {task?.meta?.epic && task.meta.epic !== '`' && (
+                {task?.meta?.epic && task.meta.epic !== '~' && (
                   <button
                     onClick={() => saveEpic('')}
                     disabled={epicSaving}
@@ -1041,9 +1041,9 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     где имя уже стоит, — иначе назначение, пережившее перенос
                     карточки, исчезло бы из виду, оставшись в файле */}
                 {(task.can_assign
-                  || (task.meta.assignee && task.meta.assignee !== '`')) && (
+                  || (task.meta.assignee && task.meta.assignee !== '~')) && (
                   <AssigneeField
-                    value={task.meta.assignee === '`' ? '' : (task.meta.assignee || '')}
+                    value={task.meta.assignee === '~' ? '' : (task.meta.assignee || '')}
                     busy={assigneeSaving}
                     onPick={pickAssignee}
                     onOpen={onOpenSlice ? (name) => onOpenSlice('assignee', name) : undefined}
@@ -1057,7 +1057,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
                     происхождения задачи. У заведённых до появления поля его
                     нет — тогда молчим, а не показываем прочерк на пустом месте.
                     Имя кликабельно: открывает все задачи этого автора */}
-                {task.meta.author && task.meta.author !== '`' && (
+                {task.meta.author && task.meta.author !== '~' && (
                   <> · автор: <button
                     type="button"
                     onClick={() => onOpenSlice?.('author', task.meta.author)}
@@ -1072,7 +1072,7 @@ export default function TaskModal({ taskId, project, autonomyEnabled, query, onO
 
             {/* Причина отмены: спрашивается один раз при переводе и остаётся
                 в файле навсегда — из съезда не возвращаются */}
-            {task?.meta?.cancel_reason && task.meta.cancel_reason !== '`' && (
+            {task?.meta?.cancel_reason && task.meta.cancel_reason !== '~' && (
               <div className="text-xs text-zinc-400 mt-1">
                 отменена: <span className="text-zinc-400">{task.meta.cancel_reason}</span>
               </div>
