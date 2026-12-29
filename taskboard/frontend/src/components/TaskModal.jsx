@@ -141,7 +141,7 @@ function DispatchSection({ label, heading, status, colors, tone, keepMounted = f
   const [expanded, setExpanded] = useState(attention)
   useLayoutEffect(() => {
     if (attention) setExpanded(true)
-    else if (!content.current?.querySelector('.dispatch-dialogue-expanded')
+    else if (!content.current?.querySelector('.dispatch-expanded')
              && !content.current?.querySelector('textarea')?.value) setExpanded(false)
   }, [stateKey, attention])
   const contentId = useId()

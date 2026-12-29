@@ -118,6 +118,8 @@
   --paper: #17171b;
   --subtle: var(--dispatch-neutral-fill);
   --line: #34343b;
+  /* Развёрнутый блок закрывает левую линию панели и рисует такую же */
+  --expanded-edge: 1px solid var(--line);
   --ink: #e4e4e7;
   --quiet: var(--dispatch-neutral);
   --blue: var(--dispatch-blue);
@@ -683,6 +685,12 @@
 .dispatcher-inspector-view { min-height: 0; overflow: auto; padding: 12px 0; }
 .dispatcher-history { display: flex; flex-direction: column; flex: 1; overflow: hidden; }
 .dispatcher-history-heading > span { display: inline-flex; align-items: center; gap: 4px; }
+.dispatcher-history-heading { container-type: inline-size; }
+.dispatcher-history-heading .dispatch-dialogue-toggle { padding-block: 3px; font-size: 12px; }
+/* В узкой колонке остаётся значок, иначе кнопка уходит на вторую строку */
+@container (max-width: 480px) {
+  .dispatcher-history-heading .dispatch-dialogue-toggle > span { display: none; }
+}
 .dispatcher-events { margin-top: 10px; overflow: auto; }
 .dispatcher-events:focus-visible { outline-offset: -2px; }
 
@@ -733,6 +741,27 @@
 /* Колонку задаёт самая длинная дата списка: дата не переносится, тексты стоят ровно */
 .dispatcher-events--dated { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 5px; align-content: start; }
 .dispatcher-events--dated > li { grid-column: 1 / -1; grid-template-columns: subgrid; }
+/* События на всю панель: этапы одной строкой, остальная высота у ленты */
+.dispatcher-history.dispatch-expanded { padding: 0; background: var(--paper); }
+.dispatcher-history.dispatch-expanded > :is(.dispatcher-events, p) { flex: 1; min-height: 0; margin: 0; padding: 8px 14px; }
+.dispatcher-track { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.dispatcher-track > .dispatcher-control { flex: none; }
+.dispatcher-track .dispatcher-stages { display: flex; flex: 1; align-items: center; min-width: 0; min-height: 0; margin: 0; }
+.dispatcher-track .dispatcher-stage { display: flex; align-items: center; }
+.dispatcher-track .dispatcher-stage + .dispatcher-stage::before { position: static; flex: none; width: 18px; margin: 0 6px; }
+.dispatcher-track .dispatcher-stage-button { display: flex; align-items: center; gap: 6px; padding: 0; }
+.dispatcher-track .dispatcher-stage-button strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dispatcher-track .dispatcher-stage-dot { flex: none; width: 23px; height: 23px; font-size: 11px; }
+.dispatcher-track .dispatcher-stack { width: 34px; border-radius: 7px; }
+/* У текущего этапа расходится кольцо, подпись стоит за ним */
+.dispatcher-track .dispatcher-stage--working .dispatcher-stage-button { gap: 10px; }
+.dispatcher-track .dispatcher-stage > .dispatcher-stage-answer { flex: none; margin: 0 0 0 8px; }
+@media (max-width: 650px) {
+  .dispatcher-track { gap: 10px; }
+  .dispatcher-track > .dispatcher-control > span,
+  .dispatcher-track .dispatcher-stage-button[aria-pressed='false'] strong { display: none; }
+  .dispatcher-track .dispatcher-stage + .dispatcher-stage::before { width: 7px; margin: 0 3px; }
+}
 .dispatcher-dialogue {
   margin: 12px 0;
   padding: 0;
@@ -761,19 +790,19 @@
 .dispatcher-dialogue select { padding: 3px 5px; }
 .dispatcher-dialogue-header [data-copied] { color: #52e5ac; background: #0c3025; border-color: #207456; }
 .dispatcher-dialogue > p { padding: 11px 14px; color: #dddde5; }
-.dispatcher-dialogue .dispatcher-thread { border: 0; }
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-expanded) { border: 0; }
 /* Списку реплик достаётся высота, оставшаяся от шапки и поля ответа. Иначе вкладка
    прокручивается к полю, и закреплённая дата уходит вместе с верхом списка */
 .dispatcher-dialogue:has(.dispatcher-thread) { display: flex; flex-direction: column; }
 .dispatcher-dialogue-header { flex: none; }
 .dispatcher-dialogue .dispatch-dialogue-slot:not(:has(details)),
-.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded, :has(details)),
-.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded, :has(details)) .dispatch-dialogue-conversation {
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-expanded, :has(details)),
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-expanded, :has(details)) .dispatch-dialogue-conversation {
   display: flex;
   flex-direction: column;
   min-height: 0;
 }
-.dispatcher-dialogue .dispatcher-thread:not(.dispatch-dialogue-expanded) .dispatch-dialogue-entries { min-height: 5.5rem; }
+.dispatcher-dialogue .dispatcher-thread:not(.dispatch-expanded) .dispatch-dialogue-entries { min-height: 5.5rem; }
 .dispatcher-dialogue .dispatcher-thread > :is(form, [role='status']) { flex: none; }
 /* В невысоком окне прокручивается страница поручения, а дата, реплика и поле остаются вместе */
 .dispatcher-inspector:has(.dispatch-dialogue-entries) { min-height: 24rem; }

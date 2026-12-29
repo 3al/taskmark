@@ -334,6 +334,216 @@ test('развёрнутый диалог диспетчера удержива�
   expect(screen.queryByRole('dialog', { name: 'Диспетчер' })).toBeNull()
 })
 
+const openRun = (dashboard) => dashboard.projects[0].runs[0]
+const expandedEvents = () => within(screen.getByRole('dialog', { name: 'Развёрнутые события' }))
+const expandEvents = (panel) => {
+  fireEvent.click(panel.getByRole('button', { name: 'Развернуть события' }))
+  return expandedEvents()
+}
+const pressed = (scope, name) => scope.getByRole('button', { name }).getAttribute('aria-pressed')
+
+test('развёрнутые события фильтруются по этапам без запросов, выбор и подробности общие с обычным видом', async () => {
+  const { dashboard } = mockDispatcher()
+  const run = openRun(dashboard)
+  run.harness = 'codex'
+  run.events[0].details = 'Журнал запуска'
+  run.events[2] = { ...run.events[2], report: true,
+    text: '## Что изменилось\nИтог\n\n## Как проверить\nОткрыть\n\n## Технические подробности\nСборка' }
+  const panel = await openDispatcher()
+  const stages = within(panel.getByRole('region', { name: 'Ход поручения' }))
+  fireEvent.click(panel.getByRole('button', { name: 'Все события поручения' }))
+  panel.getByText('Подробности').closest('details').open = true
+  expect(document.querySelector('.dispatcher-track')).toBeNull()
+  const requests = fetch.mock.calls.length
+
+  const events = expandEvents(panel)
+  expect(events.getByText('TASK-007')).toBeTruthy()
+  expect(events.getByText('Проверить руководство')).toBeTruthy()
+  expect(events.getByText('Codex')).toBeTruthy()
+  expect(events.queryByRole('heading', { name: 'История поручения' })).toBeNull()
+  expect(events.getByText('Подробности').closest('details').open).toBe(true)
+  events.getByText('Технические подробности').closest('details').open = true
+  const track = within(events.getByRole('region', { name: 'Этапы поручения' }))
+  expect(track.getAllByRole('listitem').map(item => item.textContent.replace(/[✓!]/, '')))
+    .toEqual(['Запуск', 'Работа', 'Проверка', 'Доработка'])
+  expect(pressed(track, 'Все события')).toBe('true')
+  fireEvent.click(events.getByRole('button', { name: 'Свернуть' }))
+  for (const name of ['Подробности', 'Технические подробности']) {
+    expect(panel.getByText(name).closest('details').open).toBe(true)
+  }
+
+  expandEvents(panel)
+  fireEvent.click(events.getByRole('button', { name: 'Работа' }))
+  expect(expandedEvents().getByText('Поручение возобновлено.')).toBeTruthy()
+  expect(expandedEvents().queryByText('Поручение выдано.')).toBeNull()
+  expect(expandedEvents().getByRole('button', { name: 'Работа' }).title).toBe('Работа · Пройдено')
+  fireEvent.click(expandedEvents().getByRole('button', { name: 'Свернуть' }))
+  expect(pressed(stages, /Работа/)).toBe('true')
+  expect(panel.getByRole('heading', { name: 'Работа' })).toBeTruthy()
+  expect(document.querySelector('.dispatcher-track')).toBeNull()
+  expect(expandEvents(panel).getByRole('button', { name: 'Работа' }).getAttribute('aria-pressed')).toBe('true')
+  fireEvent.click(expandedEvents().getByRole('button', { name: 'Все события' }))
+  expect(expandedEvents().getByText('Поручение выдано.')).toBeTruthy()
+  expect(fetch.mock.calls).toHaveLength(requests)
+})
+
+test('в развёрнутых событиях Tab не уходит из ленты, Esc закрывает по одному слою', async () => {
+  const { dashboard } = mockDispatcher()
+  openRun(dashboard).stages = waitingStages(8)
+  const panel = await openDispatcher()
+  const events = expandEvents(panel)
+  const collapse = events.getByRole('button', { name: 'Свернуть' })
+  expect(document.activeElement).toBe(collapse)
+  fireEvent.keyDown(collapse, { key: 'Tab', shiftKey: true })
+  const last = document.activeElement
+  expect(last).not.toBe(collapse)
+  expect(screen.getByRole('dialog', { name: 'Развёрнутые события' }).contains(last)).toBe(true)
+  fireEvent.keyDown(last, { key: 'Tab' })
+  expect(document.activeElement).toBe(collapse)
+
+  const stack = events.getByRole('button', { name: /Все этапы, скрыто 7/ })
+  expect(events.getByRole('button', { name: 'Доработка' })).toBeTruthy()
+  fireEvent.click(stack)
+  const ring = within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+  fireEvent.click(ring.getByRole('button', { name: /Этап 3, Этап 3/ }))
+  expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
+  expect(stack.getAttribute('aria-pressed')).toBe('true')
+  expect(stack.textContent).toContain('Этап 3')
+  fireEvent.click(stack)
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: 'Все этапы поручения' })).toBeNull()
+  expect(document.activeElement).toBe(stack)
+  expect(expandedEvents()).toBeTruthy()
+  fireEvent.keyDown(stack, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: 'Развёрнутые события' })).toBeNull()
+  expect(document.activeElement).toBe(panel.getByRole('button', { name: 'Развернуть события' }))
+  fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+  expect(screen.queryByRole('dialog', { name: 'Диспетчер' })).toBeNull()
+})
+
+test('развёрнутые события остаются на этапе, когда поручение ушло дальше', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const run = openRun(dashboard)
+  const panel = await openDispatcher()
+  const advance = async (done, next) => {
+    run.stages[done].status = 'done'
+    run.stages[next].status = 'working'
+    run.events = [...run.events, { id: 10 + next, stage: run.stages[next].id, text: `Событие ${run.stages[next].label}` }]
+    await act(async () => changed())
+  }
+  expandEvents(panel)
+  fireEvent.click(expandedEvents().getByRole('button', { name: 'Свернуть' }))
+  await advance(3, 4)
+  // Этап не выбирали, и он не менялся за время чтения: обычный вид следует за поручением
+  expect(panel.getByRole('heading', { name: 'Повторная проверка' })).toBeTruthy()
+
+  expandEvents(panel)
+  await advance(4, 5)
+  expect(pressed(expandedEvents(), 'Повторная проверка')).toBe('true')
+  expect(expandedEvents().getByRole('button', { name: 'Принято' })).toBeTruthy()
+  expect(expandedEvents().queryByText('Событие Принято')).toBeNull()
+  fireEvent.click(expandedEvents().getByRole('button', { name: 'Свернуть' }))
+  expect(panel.getByRole('heading', { name: 'Повторная проверка' })).toBeTruthy()
+})
+
+test('развёрнутые события сохраняют середину и показывают новую запись с начала, если лента прокручена до конца', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const run = openRun(dashboard)
+  const add = async (text) => {
+    run.events = [...run.events, { id: run.events.length + 1, stage: 'revision', text }]
+    await act(async () => changed())
+  }
+  // Каждая запись высотой 400, видимая часть обычной ленты 100, развёрнутой 300
+  const height = 400
+  vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function () { return this.children.length * height })
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function () {
+    return this.closest('.dispatch-expanded') ? 300 : 100
+  })
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    const row = this.closest('.dispatcher-events > li')
+    const top = row ? [...row.parentElement.children].indexOf(row) * height - row.parentElement.scrollTop : 0
+    return { top, bottom: top + height, left: 0, width: 0, height }
+  })
+  try {
+    const panel = await openDispatcher()
+    fireEvent.click(panel.getByRole('button', { name: 'Все события поручения' }))
+    const list = panel.getByText('Поручение выдано.').closest('ol')
+    let position = 0
+    Object.defineProperty(list, 'scrollTop', {
+      get: () => position,
+      set: (value) => { position = Math.max(0, Math.min(value, list.scrollHeight - list.clientHeight)) },
+    })
+    list.scrollTop = 550
+    expandEvents(panel)
+    expect(list.isConnected).toBe(true)
+    expect(list.scrollTop).toBe(550)
+    await add('Первая новая')
+    expect(list.scrollTop).toBe(550)
+    list.scrollTop = 5000
+    expect(list.scrollTop).toBe(1700)
+    await add('Вторая новая')
+    // Начало пятой по счёту новой записи — 5 × 400
+    expect(list.scrollTop).toBe(2000)
+    list.scrollTop = 550
+    fireEvent.click(expandedEvents().getByRole('button', { name: 'Свернуть' }))
+    expect(list.scrollTop).toBe(550)
+  } finally {
+    vi.restoreAllMocks()
+  }
+})
+
+test('«Ждёт ответа» приходит в развёрнутые события и ведёт к полю ответа, этап сохраняется', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const run = openRun(dashboard)
+  Object.assign(run, { stages: waitingStages(8), question: null, display_state: 'running',
+    events: [{ id: 1, stage: 's2', text: 'Запись третьего этапа' }, { id: 2, stage: 'now', text: 'Запись доработки' }] })
+  const panel = await openDispatcher()
+  const pick = () => {
+    fireEvent.click(expandedEvents().getByRole('button', { name: /Все этапы/ }))
+    return within(screen.getByRole('dialog', { name: 'Все этапы поручения' }))
+  }
+  expandEvents(panel)
+  fireEvent.click(pick().getByRole('button', { name: /Этап 3, Этап 3/ }))
+  expect(expandedEvents().queryByRole('button', { name: 'Ждёт ответа' })).toBeNull()
+  Object.assign(run, { question: 'Подтверждаете правку?', display_state: 'question' })
+  await act(async () => changed())
+  expect(expandedEvents().getByText('Запись третьего этапа')).toBeTruthy()
+  const answers = [
+    () => expandedEvents().getByRole('button', { name: 'Ждёт ответа' }),
+    () => {
+      const ring = pick()
+      // Центр кольца показывает этап под фокусом
+      act(() => ring.getByRole('button', { name: /Этап 9, Доработка/ }).focus())
+      return ring.getByRole('button', { name: 'Ждёт ответа' })
+    },
+  ]
+  for (const answer of answers) {
+    fireEvent.click(answer())
+    expect(screen.queryByRole('dialog', { name: /^Развёрнут/ })).toBeNull()
+    expect(document.activeElement).toBe(panel.getByRole('textbox', { name: 'Сообщение исполнителю' }))
+    fireEvent.click(panel.getByRole('radio', { name: 'События' }))
+    expect(panel.getByRole('heading', { name: 'Этап 3' })).toBeTruthy()
+    expect(panel.getByText('Запись третьего этапа')).toBeTruthy()
+    expandEvents(panel)
+  }
+})
+
+test('новый запуск и уход поручения из списка открывают обычный вид событий', async () => {
+  const { dashboard, changed } = mockDispatcher()
+  const panel = await openDispatcher()
+  expandEvents(panel)
+  openRun(dashboard).run_id = 82
+  await act(async () => changed())
+  expect(screen.queryByRole('dialog', { name: 'Развёрнутые события' })).toBeNull()
+  expect(panel.getByRole('button', { name: 'Развернуть события' })).toBeTruthy()
+  expect(panel.getByRole('button', { name: /Проверить руководство/ }).getAttribute('aria-pressed')).toBe('true')
+  expandEvents(panel)
+  dashboard.projects[0].runs.shift()
+  await act(async () => changed())
+  expect(screen.queryByRole('dialog', { name: 'Развёрнутые события' })).toBeNull()
+  expect(panel.getByRole('button', { name: /Другой этап работы/ }).getAttribute('aria-pressed')).toBe('true')
+})
+
 test('новый запуск в диспетчере открывается без разворачивания и прежнего черновика', async () => {
   const { dashboard, changed } = mockDispatcher()
   const panel = await openDispatcher()
