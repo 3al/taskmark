@@ -101,6 +101,9 @@ class RunTestsTest(unittest.TestCase):
         self.assertIn("[ждёт настоящий таймер]", output)
         self.assertRegex(self.ending(self.run_tests("test_long", "--slow", "0.4", code=1)),
                          r"дольше 0\.4 с.*test_long")
+        warned = self.run_tests("--slow", "0.4", "--budget", "0.1", "--warn-time", code=0)
+        self.assertRegex(warned, r"Предупреждение, долгие тесты: 1.*\n.*test_long")
+        self.assertIn("Предупреждение: полный набор занял", warned)
         self.run_tests("Marked", "--slow", "0.4", code=0)
 
         self.module("time", """

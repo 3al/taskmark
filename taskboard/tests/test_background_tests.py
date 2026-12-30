@@ -82,7 +82,8 @@ class DeliveryTest(BackgroundCase):
                                                     encoding="utf-8").stdout, "итог")
         self.assertEqual((self.shared / "watcher.log").read_text(encoding="utf-8").count("прогон "), 1)
         self.assertIn("тестов 2,", (self.shared / "last.log").read_text(encoding="utf-8"))
-        self.assertTrue((self.shared / "map.json.gz").is_file(), "карта для следующих задач записана")
+        # Связи тестов с кодом пишет Python 3.12 и новее
+        self.assertEqual((self.shared / "map.json.gz").is_file(), hasattr(sys, "monitoring"), "карта для следующих задач")
         self.assertEqual(self.git("worktree", "list").count("\n"), 0, "рабочих копий в проекте не прибавилось")
         self.assertIn("прошёл на текущем коде", self.call())
 
