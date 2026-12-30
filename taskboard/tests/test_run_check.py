@@ -102,7 +102,7 @@ class RunCheckTest(unittest.TestCase):
     def test_unsuccessful_run_is_not_remembered(self) -> None:
         self.check(code=3, extra="sys.exit(3)")
         self.check("--timeout", "2", code=124, extra="import time; time.sleep(20)")
-        self.assertIn("изменился", self.check(extra="open('message.txt', 'a').write('по ходу')"))
+        self.assertIn("изменился", self.check(extra="open('message.txt', 'a').write('changed')"))
         self.assertNotIn("Полный прогон прошёл", self.card.read_text(encoding="utf-8"))
         self.check()
         self.assertEqual(self.runs(), 4)

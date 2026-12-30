@@ -117,7 +117,8 @@ def read_inbox(chat: Path, turn: dict, replying: bool = False) -> str:
     parts = []
     stale = turn and time.time() - turn["started"] > STALE_SECONDS
     if turn and found.get("summary") and (found.get("open") or not stale):
-        moment = time.strftime("%d.%m в %H:%M", time.localtime(turn["started"]))
+        # Русская буква внутри формата роняет Python 3.10 на Windows с западной кодировкой.
+        moment = " в ".join(time.strftime(part, time.localtime(turn["started"])) for part in ("%d.%m", "%H:%M"))
         parts.append(f"{INBOX} Это сводка сохранённого состояния, а не слова пользователя.\n\n"
                      f"Прошлый ход этого чата начался {moment} и не закончился. "
                      f"{REPLY if replying else ASK if stale else CONTINUE}\n\n{found['summary']}")
