@@ -201,13 +201,14 @@ class WorkspaceEnvTest(unittest.TestCase):
             import _winapi
             module, function = _winapi, "CreateJunction"
         else:
-            module, function = os, "symlink"
+            module, function = Path, "symlink_to"
         create = getattr(module, function)
 
-        def denied(target, path, *args, **kwargs):
-            if Path(path).name == "skills":
+        def denied(first, second, *args, **kwargs):
+            # CreateJunction(цель, ссылка), но ссылка.symlink_to(цель)
+            if Path(second if os.name == "nt" else first).name == "skills":
                 raise PermissionError("test")
-            return create(target, path, *args, **kwargs)
+            return create(first, second, *args, **kwargs)
 
         with patch.object(module, function, denied), self.assertRaises(dg.WorkspaceError):
             dg.provision(self.work)

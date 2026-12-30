@@ -54,8 +54,9 @@ class TmpTest(unittest.TestCase):
 
     def foreign(self, name: str = "System32") -> Path:
         """Чужая папка с именем tasks: хранилище планировщика, домен волта,
-        каталог исходников — их на диске сколько угодно."""
-        tasks = self.root / name / "Tasks"
+        каталог исходников — их на диске сколько угодно. Windows пишет её с
+        большой буквы и регистр не различает, на остальных системах имя точное."""
+        tasks = self.root / name / ("Tasks" if sys.platform == "win32" else "tasks")
         tasks.mkdir(parents=True)
         return tasks
 

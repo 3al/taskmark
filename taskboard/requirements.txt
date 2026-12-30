@@ -1,6 +1,7 @@
+# ASCII only: old pip reads this file in the system encoding.
 fastapi>=0.110
 uvicorn>=0.29
-# В Windows безопасная остановка нативного наблюдения есть в watchdog 7.
+# On Windows, watchdog 7 is the first version that stops native watching safely.
 watchdog>=7.1.1; sys_platform == "win32" and python_version >= "3.11"
 watchdog>=4.0; sys_platform != "win32" or python_version < "3.11"
 tomli>=2; python_version < "3.11"

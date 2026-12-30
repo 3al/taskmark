@@ -304,23 +304,38 @@ def ensure_python() -> None:
              f"у вас {sys.version_info.major}.{sys.version_info.minor}")
 
 
+def _install(what: str, *command: str) -> None:
+    """Шаг установки. Отказ показываем словами самой команды.
+
+    Со скрытым окном вывод команды не попадает ни в терминал, ни в лог:
+    в Windows она пишет в собственную консоль, которой никто не видит.
+    """
+    done = subprocess.run(list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
+                          env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    if done.returncode:
+        text = (done.stdout or b"").decode("utf-8", errors="replace").strip()
+        fail(f"{what}, код {done.returncode}. Ответ команды:\n{text[-4000:] or 'пусто'}")
+
+
 def ensure_deps(assume_yes: bool) -> None:
     """Проверить зависимости; при отсутствии — venv + pip install + re-exec."""
     if deps_installed():
         return
 
     py = venv_python()
-    if not py.is_file():
-        log("Зависимости не найдены. Создаю окружение taskboard/.venv ...")
+    fresh = not py.is_file()
+    # Уже в своём окружении, а библиотек нет: прошлая установка оборвалась
+    if fresh or in_venv():
+        log("Зависимости не найдены. " + ("Создаю окружение taskboard/.venv ..." if fresh
+                                          else "Прошлая установка не закончилась, повторяю ..."))
         if not assume_yes and not _confirm("Установить зависимости (fastapi, uvicorn, watchdog)?"):
             fail("Установка отменена пользователем")
-        subprocess.run([sys.executable, "-m", "venv", str(VENV_DIR)], check=True,
-                       creationflags=NO_WINDOW)
+        if fresh:
+            _install("Не удалось создать окружение", sys.executable, "-m", "venv", str(VENV_DIR))
         log("Устанавливаю зависимости ...")
-        subprocess.run(
-            [str(py), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS)],
-            check=True, creationflags=NO_WINDOW,
-        )
+        _install("Не удалось установить зависимости",
+                 str(py), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS))
 
     # Перезапуск под python из venv
     log("Перезапуск под виртуальным окружением ...")

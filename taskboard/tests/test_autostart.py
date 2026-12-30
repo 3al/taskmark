@@ -10,7 +10,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +73,25 @@ class EnableTest(Base):
         text = self.entry().read_text(encoding="utf-8")
         self.assertIn("taskboard.py", text)
         self.assertIn("--no-browser", text)
+
+    @unittest.skipUnless(sys.platform == "win32", "запись автозагрузки выполняет cmd")
+    def test_запись_работает_из_папки_с_кириллицей(self):
+        """`cmd` читает файл в кодировке консоли, а путь записан в UTF-8."""
+        root = Path(self.tmp.name) / "Мои программы"
+        root.mkdir()
+        (root / "taskboard.py").write_text(
+            "import pathlib, sys\npathlib.Path('запуск.txt').write_text(' '.join(sys.argv[1:]), 'utf-8')\n",
+            encoding="utf-8")
+        python = Path(sys.executable).with_name("pythonw.exe")
+        with mock.patch.object(autostart, "_python", return_value=python):
+            self.assertTrue(autostart.enable(root)["ok"])
+        # Своя консоль, как при входе в систему, но без окна
+        subprocess.run(["cmd", "/c", str(self.entry())], cwd=self.tmp.name, timeout=30, stdin=subprocess.DEVNULL,
+                       capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        mark, end = root / "запуск.txt", time.monotonic() + 15
+        while not (mark.is_file() and mark.stat().st_size) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertEqual(mark.read_text("utf-8") if mark.is_file() else "не запустился", "--no-browser --yes")
 
     def test_запись_ничего_не_спрашивает(self):
         """При входе в систему отвечать на вопросы установки некому,

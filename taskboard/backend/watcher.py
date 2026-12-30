@@ -288,6 +288,18 @@ class _Handler(FileSystemEventHandler):
         self._only = only
         self._root = root
 
+    def _inner(self, path: str) -> tuple[str, ...]:
+        """Части пути внутри наблюдаемой папки.
+
+        macOS называет в событии настоящий путь: без ссылок и с тем написанием,
+        которое хранит диск. С путём наблюдения он может не совпасть, но лежит в
+        той же папке, поэтому лишнее начало отбрасывается по числу частей.
+        """
+        try:
+            return Path(path).relative_to(self._root).parts
+        except ValueError:
+            return Path(path).parts[len(Path(self._root).resolve().parts) if self._root else 0:]
+
     def _hidden(self, path: str) -> bool:
         """Лежит ли файл в служебной папке наблюдаемого дерева.
 
@@ -296,11 +308,7 @@ class _Handler(FileSystemEventHandler):
         Считаем от корня наблюдения: сам проект вполне может лежать по пути
         со скрытой папкой, и объявлять его целиком служебным нельзя.
         """
-        try:
-            parts = Path(path).relative_to(self._root).parts
-        except ValueError:
-            parts = Path(path).parts
-        return any(part.startswith(".") for part in parts)
+        return any(part.startswith(".") for part in self._inner(path))
 
     def on_any_event(self, event) -> None:
         if event.is_directory:
