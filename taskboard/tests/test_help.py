@@ -36,7 +36,7 @@ class TestHelpSections(unittest.TestCase):
     def test_autonomy_follows_agentic(self) -> None:
         ids = [item['id'] for item in help_docs.list_sections()]
         self.assertIn('autonomy', ids, 'у автономного режима нет своего раздела')
-        self.assertEqual(ids.index('autonomy'), ids.index('agentic') + 1)
+        self.assertEqual(ids[ids.index('agentic') + 1:][:2], ['autonomy', 'autonomy-reference'])
 
     def test_section_content(self) -> None:
         section = help_docs.get_section('lifecycle')

@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 AGENTIC = ROOT / "templates" / "agentic"
 FINALIZE = AGENTIC / ".claude" / "skills" / "finalize-task" / "SKILL.md"
 RULES = AGENTIC / "rules_section.md"
-HELP = ROOT.parent / "docs" / "help" / "09-release.md"
+HELP = ROOT.parent / "docs" / "help" / "10-release.md"
 
 _RELEASE_BLOCK = re.compile(r"<!-- release -->(.*?)<!-- /release -->", re.S)
 
