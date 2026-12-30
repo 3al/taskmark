@@ -628,6 +628,8 @@ python3 tasks/set_status.py TASK-014 testing --agent "Модель" --assignee "
   вместо позиционного текста. Например, `py tasks/set_status.py dispatch question
   TASK-042 --text-file вопрос.md --request-id ID`. То же работает для `summary`,
   `result`, `message`, `reply` и `return`. В Windows PowerShell используй файл.
+  Запиши его инструментом правки файлов или `Set-Content -Encoding utf8`. Конвейер
+  вида `@'…'@ | py -` заменит русские буквы на «?», и команда откажет.
   В других оболочках `--text-file -` читает стандартный ввод. После отправки
   удали временный файл.
 - **Свежая сводка, продолжение и замечания.** В ведущем чате после сверки
