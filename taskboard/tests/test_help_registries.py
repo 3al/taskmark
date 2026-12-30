@@ -144,7 +144,7 @@ def degraded_fixes() -> dict[str, str]:
     return fixes
 
 
-# Код баннера → как строка названа в таблице `07-validation`. Несколько кодов
+# Код баннера → как строка названа в таблице `08-validation`. Несколько кодов
 # делят одну строку: справке всё равно, какой скрипт устарел
 BANNER_ROWS = {
     "no_create_script": "Нет `create_task.py`",
@@ -183,7 +183,7 @@ class BannerTableTest(unittest.TestCase):
     """Таблица жёлтого баннера знает каждый код и его кнопку."""
 
     def setUp(self) -> None:
-        text = section(help_text("07-validation.md"),
+        text = section(help_text("08-validation.md"),
                        "Жёлтый баннер — часть возможностей отключена")
         self.rows = table_rows(text)[1:]
         self.fixes = degraded_fixes()
@@ -192,7 +192,7 @@ class BannerTableTest(unittest.TestCase):
         self.assertTrue(self.fixes, "не удалось прочитать DEGRADED_FIX")
         self.assertEqual(set(BANNER_ROWS), set(self.fixes),
                          "карта BANNER_ROWS разошлась с DEGRADED_FIX: новый код "
-                         "впишите в карту и строкой в таблицу 07-validation")
+                         "впишите в карту и строкой в таблицу 08-validation")
 
     def test_every_env_code_has_a_fix(self) -> None:
         """Код, который рождает поставка, без кнопки на баннере повиснет строкой."""
@@ -208,10 +208,10 @@ class BannerTableTest(unittest.TestCase):
             with self.subTest(code=code):
                 rows = [r for r in self.rows if phrase in r[0]]
                 self.assertEqual(len(rows), 1,
-                                 f"07-validation: строка «{phrase}» не найдена "
+                                 f"08-validation: строка «{phrase}» не найдена "
                                  f"или не единственна")
-                self.assertEqual(rows[0][1], self.fixes.get(code),
-                                 f"07-validation: у «{phrase}» не та кнопка")
+                self.assertEqual(rows[0][1].strip("`"), self.fixes.get(code),
+                                 f"08-validation: у «{phrase}» не та кнопка")
 
 
 class SkillsTableTest(unittest.TestCase):
