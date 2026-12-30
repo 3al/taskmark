@@ -67,6 +67,24 @@ class EnvironmentPartsTest(unittest.TestCase):
                 path = self.root / ".codex" / "skills" / name / "SKILL.md"
                 self.assertEqual("dispatch transfer" in path.read_text(encoding="utf-8"), enabled)
 
+    def test_handoff_agreements_follow_autonomy_in_every_harness(self):
+        """Доверие человека переживает хэндофф одинаково, какая бы среда его ни читала."""
+        dirs = {"claude": ".claude", "codex": ".codex", "opencode": ".opencode"}
+        for enabled in (False, True):
+            self.cfg["autonomy_enabled"] = enabled
+            for name in ("write-handoff", "read-handoff"):
+                texts = set()
+                for harness, folder in dirs.items():
+                    with self.subTest(autonomy=enabled, skill=name, harness=harness):
+                        self.root = Path(self._tmp.name) / f"{enabled}-{name}-{harness}"
+                        self.tasks_dir = self.root / "tasks"
+                        self._deploy({key: key == harness for key in dirs})
+                        text = (self.root / folder / "skills" / name / "SKILL.md").read_text(
+                            encoding="utf-8")
+                        self.assertEqual("договорённости с человеком" in text.lower(), enabled)
+                        texts.add(text)
+                self.assertEqual(1, len(texts), f"{name}: текст зависит от среды")
+
     def test_deployed_rules_keep_check_artifacts_and_processes_separate(self) -> None:
         self.cfg["autonomy_enabled"] = True
         self._deploy({"codex": True})
