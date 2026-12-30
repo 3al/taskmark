@@ -63,8 +63,13 @@ class CodexActivityTest(Clock, unittest.TestCase):
             now = time.time() + self.shift
             self.assertAlmostEqual(now - view["started"], 9 * 60, delta=20)
             self.assertAlmostEqual(now - view["acted"], 4 * 60, delta=20)
-            self.assertEqual((view["command"], view["programs"], view["mark"]), ("команда без описания", None, None))
+            self.assertEqual((view["command"], view["programs"], view["mark"]), ("выполняет команду", None, None))
         self.assertNotIn("СЕКРЕТ", json.dumps(self.request_run("status"), ensure_ascii=False))
+
+    def test_tool_without_description(self):
+        self.item(type="mcpToolCall")
+        self.minutes(1)
+        self.assertEqual(api.api_task("TASK-042")["dispatch"]["activity"]["command"], "использует инструмент")
 
     def test_silent_turn_reports_once_and_again_only_when_silence_doubles(self):
         self.minutes(9)
@@ -274,9 +279,17 @@ class ClaudeActivityTest(Clock, unittest.TestCase):
         ended = self.stream(*begun, self.result("b"), {"type": "system", "subtype": "task_notification", "task_id": "t1"})
         self.assertEqual(ended.command, "")
 
+    def test_background_command_without_description(self):
+        started = {"type": "system", "subtype": "task_started", "task_id": "t1",
+                   "tool_use_id": "a", "description": "СЕКРЕТ"}
+        for calls in ([], [self.call("a", command="СЕКРЕТ"), self.result("a")]):
+            with self.subTest(origin=bool(calls)):
+                self.assertEqual(self.stream(*calls, started, self.call("b", "Yield")).text,
+                                 "выполняет фоновую команду")
+
     def test_command_without_description_is_not_quoted(self):
-        self.assertEqual(self.stream(self.call("a", command="СЕКРЕТ")).text, "команда без описания")
-        self.assertEqual(self.stream(self.call("a", "mcp__СЕКРЕТ__run")).text, "инструмент без описания")
+        self.assertEqual(self.stream(self.call("a", command="СЕКРЕТ")).text, "выполняет команду")
+        self.assertEqual(self.stream(self.call("a", "mcp__СЕКРЕТ__run")).text, "использует инструмент")
         self.assertEqual(self.stream(self.call("a", "Read", file_path="СЕКРЕТ")).text, "инструмент Read")
 
 

@@ -177,7 +177,7 @@ class CodexAgent:
         running = next((item for item in reversed(items) if item.get("status") == "inProgress"), None)
         text = ""
         if running:
-            text = "команда без описания" if running.get("type") == "commandExecution" else "инструмент без описания"
+            text = "выполняет команду" if running.get("type") == "commandExecution" else "использует инструмент"
         output = sum(len(item.get(key) or "") for item in items for key in ("aggregatedOutput", "text")
                      if isinstance(item.get(key) or "", str))
         action = json.dumps([[item.get("id"), item.get("status")] for item in items[-20:]] + [len(items)])
