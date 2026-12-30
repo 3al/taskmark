@@ -26,6 +26,9 @@ def _sample() -> Path:
     git("config", "user.name", "Taskmark tests")
     git("config", "user.email", "taskmark@example.invalid")
     git("config", "core.autocrlf", "false")
+    # Фоновое обслуживание Git меняло бы папку, пока её копируют или убирают
+    git("config", "maintenance.auto", "false")
+    git("config", "gc.auto", "0")
     (root / ".gitignore").write_text("/tasks/\n", encoding="utf-8")
     (root / "message.txt").write_text("исходный файл\n", encoding="utf-8")
     git("add", ".")

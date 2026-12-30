@@ -2465,8 +2465,8 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.git("commit", "-m", "Исключения проекта")
 
         def check(cwd):
-            # Подготовка и проверка этого проекта используют PowerShell и свой каталог вывода.
-            project_command = (
+            # Подготовка и проверка этого проекта используют оболочку системы и свой каталог вывода.
+            project_command = ["powershell.exe", "-NoProfile", "-Command", (
                 "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                 "$base = if ($env:TASKMARK_CHECK_DIR) { $env:TASKMARK_CHECK_DIR } else { $PWD.Path }; "
                 "$output = [IO.Directory]::CreateDirectory((Join-Path $base 'outbox')); "
@@ -2474,10 +2474,13 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
                 "[IO.File]::WriteAllText($asset, (Get-Content 'message.txt' -Raw)); "
                 "if (-not [IO.File]::ReadAllText($asset).Trim()) { exit 7 }; "
                 "Write-Output $output.FullName"
-            )
+            )] if os.name == "nt" else ["sh", "-c", (
+                'set -e; output="${TASKMARK_CHECK_DIR:-$PWD}/outbox"; mkdir -p "$output"; '
+                'cat message.txt > "$output/prepared.index"; test -s "$output/prepared.index" || exit 7; '
+                'printf "%s\\n" "$output"'
+            )]
             result = subprocess.run(
-                [sys.executable, str(STATUS_SCRIPT), "run-check", "--",
-                 "powershell.exe", "-NoProfile", "-Command", project_command],
+                [sys.executable, str(STATUS_SCRIPT), "run-check", "--", *project_command],
                 cwd=cwd, capture_output=True, encoding="utf-8", timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
+from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -66,25 +69,60 @@ def _seconds(text: str) -> float:
     return total + int(days or 0) * 86400
 
 
-def _posix(root: int) -> dict[int, tuple[float, float]]:
-    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,etime=,time="], capture_output=True,
-                             text=True, timeout=5, check=True).stdout
-    now, rows, children = time.time(), {}, {}
-    for line in listing.splitlines():
-        pid, parent, age, used = line.split()
-        rows[int(pid)] = (now - _seconds(age), _seconds(used))
-        children.setdefault(int(parent), []).append(int(pid))
+def _tree(root: int, rows: dict[int, tuple[int, float, float]]) -> dict[int, tuple[float, float]]:
+    """Потомки корня из списка всех процессов: родитель, запуск, время процессора.
+
+    Два замера сравнивают по номеру и времени запуска, поэтому оно должно быть
+    одинаковым в каждом замере, а не вычисленным от текущего момента.
+    """
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _, _) in rows.items():
+        children.setdefault(parent, []).append(pid)
     result, queue = {}, [root]
     while queue:
         for pid in children.get(queue.pop(), ()):
-            result[pid] = rows[pid]
+            result[pid] = rows[pid][1:]
             queue.append(pid)
     return result
+
+
+@lru_cache(maxsize=None)
+def _boot(proc: Path) -> float:
+    for line in (proc / "stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return float(line.split()[1])
+    raise ValueError("Нет времени загрузки системы")
+
+
+def _linux(root: int, proc: Path = Path("/proc"), tick: int = 0) -> dict[int, tuple[float, float]]:
+    """Счётчики ядра: `ps` в Linux округляет время процессора до секунды."""
+    boot, tick, rows = _boot(proc), tick or os.sysconf("SC_CLK_TCK"), {}
+    for folder in proc.glob("[0-9]*"):
+        try:
+            fields = (folder / "stat").read_text(errors="replace").rpartition(")")[2].split()
+        except OSError:
+            continue  # Процесс уже завершился.
+        rows[int(folder.name)] = (int(fields[1]), boot + int(fields[19]) / tick,
+                                  (int(fields[11]) + int(fields[12])) / tick)
+    return _tree(root, rows)
+
+
+def _ps(root: int) -> dict[int, tuple[float, float]]:
+    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart=,time="], capture_output=True,
+                             text=True, timeout=5, check=True, env={**os.environ, "LC_ALL": "C"}).stdout
+    rows = {}
+    for line in listing.splitlines():
+        pid, parent, *moment, used = line.split()
+        born = time.mktime(time.strptime(" ".join(moment), "%a %b %d %H:%M:%S %Y"))
+        rows[int(pid)] = (int(parent), born, _seconds(used))
+    return _tree(root, rows)
 
 
 def descendants(root: int) -> dict[int, tuple[float, float]] | None:
     """Потомки процесса: время запуска и потраченное время процессора. None — узнать не удалось."""
     try:
-        return _windows(root) if os.name == "nt" else _posix(root)
+        if os.name == "nt":
+            return _windows(root)
+        return _linux(root) if sys.platform.startswith("linux") else _ps(root)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None

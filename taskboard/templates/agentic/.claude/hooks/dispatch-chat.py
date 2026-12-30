@@ -24,6 +24,7 @@ MARKER = "[taskmark:{}]"
 WAIT_SECONDS = 24 * 60 * 60
 INBOX = "Входящие Taskmark для ведущего чата."
 STALE_SECONDS = 24 * 60 * 60
+CLOSING_SECONDS = 3  # Столько ждём закрытия процесса, который уже выдал итог.
 JOURNAL_TAIL = 512 * 1024  # Журнал бывает в десятки мегабайт, целиком он не читается.
 CONTINUE = (
     "Продолжи работу сейчас с места обрыва, реплики пользователя не жди. Сначала сверь состояние: часть шагов "
@@ -49,16 +50,24 @@ def return_unshown(chat: Path) -> None:
             os.replace(path, chat / "inbox" / path.name)
 
 
-def outdated(chat: Path, state: dict) -> str:
+def working(attempt: Path) -> bool:
+    return any(alive(read_json(attempt / name)) for name in ("holder.json", "child.json"))
+
+
+def outdated(chat: Path, state: dict, patience: float = 0) -> str:
     """Переписку продолжил фоновый ход, и это окно его не видит."""
-    since = state.get("opened", 0)
+    since, end = state.get("opened", 0), time.monotonic() + patience
     changed = False
     for attempt in chat.parent.glob("messages/*/[0-9]*"):
-        if any(alive(read_json(attempt / name)) for name in ("holder.json", "child.json")):
-            return "Агент сейчас работает в этой переписке в фоне. Дождитесь окончания, затем откройте её заново: "
+        while working(attempt):
+            if time.monotonic() > end or not (attempt / "finished.json").exists():
+                return "Агент сейчас работает в этой переписке в фоне. Дождитесь окончания, затем откройте её заново: "
+            time.sleep(.05)
         for name in ("launch.json", "exit.json"):
+            # Процесс закрывается позже, чем готова переписка. Время итога точнее времени выхода.
+            finished = read_json(attempt / "finished.json").get("at") if name == "exit.json" else None
             try:
-                changed |= (attempt / name).stat().st_mtime > since
+                changed |= (finished or (attempt / name).stat().st_mtime) > since
             except OSError:
                 pass
     return "Переписка продолжилась в фоне. Откройте её заново: " if changed else ""
@@ -173,7 +182,7 @@ def event(chat: Path, payload: dict) -> int:
                  **({"turn": state["turn"]} if same and state.get("turn") else {})}
         return_unshown(chat)
     elif name == "UserPromptSubmit":
-        problem = outdated(chat, state)
+        problem = outdated(chat, state, CLOSING_SECONDS)
         if problem:
             print(f"{problem}/resume {chat.parent.name}", file=sys.stderr, flush=True)
             return 2  # Ввод отменяется, текст виден человеку.

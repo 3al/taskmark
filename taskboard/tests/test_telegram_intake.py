@@ -826,8 +826,7 @@ class OriginTest(HandleTest):
         self.assertEqual(argv[argv.index("--origin") + 1], "telegram:-100")
 
     def test_шаблон_объявляет_поле(self):
-        head = (Path("D:/taskboard/taskboard/templates/tasks/_TEMPLATE.md")
-                .read_text(encoding="utf-8"))
+        head = (Path(__file__).resolve().parents[1] / "templates/tasks/_TEMPLATE.md").read_text(encoding="utf-8")
         self.assertIn("origin:", head, "шаблон задачи не объявляет происхождение")
 
 

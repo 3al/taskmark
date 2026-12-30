@@ -246,6 +246,18 @@ class ClaudeAgentTest(unittest.TestCase):
         self.assertEqual(self.claude.snapshot(self.address).state, "idle")
         self.assertEqual(self.send(answer.text, answer.id)[1].outcome, "accepted")
 
+    def test_window_opened_while_finished_work_exits_is_not_outdated(self):
+        """Ответ уже в переписке, а процесс ещё закрывается: окно открыли с полной перепиской."""
+        (self.home / "slow_exit").touch()
+        first, _ = self.send("Задай вопрос")
+        self.stage(first, "done")
+        self.hook("event", "SessionStart", source="resume")
+        self.hook("event", "UserPromptSubmit", prompt="сразу", prompt_id="p1")
+        self.hook("event", "Stop", prompt_id="p1")
+        self.finish()
+        self.hook("event", "UserPromptSubmit", prompt="позже", prompt_id="p2")
+        self.assertEqual(self.claude.snapshot(self.address).state, "working")
+
     def test_open_window_does_not_continue_an_outdated_conversation(self):
         first, _ = self.send("Задай вопрос")
         self.stage(first, "done")

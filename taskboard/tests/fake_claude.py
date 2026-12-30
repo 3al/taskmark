@@ -285,6 +285,8 @@ def main():
             say("ответ на опоздавшее")
             conclude(home, transcript, history, is_error=False, session_id=session, result="ответ на опоздавшее")
         time.sleep(.01)
+    if (home / "slow_exit").exists():
+        time.sleep(1)
 
 
 main()

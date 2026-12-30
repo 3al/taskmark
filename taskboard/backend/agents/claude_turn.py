@@ -7,10 +7,12 @@
 `ID.json` ждёт передачи, `ID.sent` отдано среде, `ID.back` не отдано.
 Ход только для чтения он останавливает, если среда оставила лишние инструменты.
 Незнакомый уровень рассуждений Claude Code молча заменяет своим, такой ход тоже останавливается.
+Время последнего итога лежит в `finished.json`: сам процесс закрывается позже, чем готова переписка.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -31,6 +33,15 @@ POLL = .05
 HANDOVER = re.compile(r"set_status\.py[\"']?\s+(?!run-check\b)")
 # Диспетчер мог прочитать карточку до сдачи. За это время он прочтёт её снова.
 QUIET = 3
+
+
+def moment(item: dict) -> float:
+    """Время записи события средой, а если она его не назвала — текущее."""
+    value = item.get("timestamp") or item.get("written_at")
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return time.time()
 
 
 class Turn:
@@ -103,6 +114,9 @@ class Turn:
         kind = item.get("type")
         if kind == "assistant":
             self.effort = None
+            (self.folder / "finished.json").unlink(missing_ok=True)  # Опоздавшее сообщение продолжило работу.
+        elif kind == "result":
+            write_json(self.folder / "finished.json", {"at": moment(item)})
         if self.tools is not None:
             self._check_tools(kind, item)
         elif kind == "result" and self.open:

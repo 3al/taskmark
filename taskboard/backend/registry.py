@@ -8,12 +8,29 @@ from pathlib import Path
 from backend.config import GLOBAL_DIR, PROJECTS_FILE
 
 
+def _real(tasks_dir: str) -> str:
+    """Настоящий путь папки задач.
+
+    Проект могли перенести и оставить на прежнем месте ссылку. Диспетчер, Git и
+    поиск по реестру сравнивают настоящие пути, путь через ссылку для них чужой.
+    """
+    path = Path(tasks_dir)
+    try:
+        return str(path.resolve()) if path.is_absolute() else tasks_dir
+    except (OSError, RuntimeError):  # Ссылка ведёт сама на себя или диск недоступен
+        return tasks_dir
+
+
 def _load() -> dict:
     """Прочитать реестр, при ошибке — пустая структура."""
     try:
-        return json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
     except Exception:
         return {"active": None, "projects": []}
+    for project in data.get("projects", []):
+        if project.get("tasks_dir"):
+            project["tasks_dir"] = _real(project["tasks_dir"])
+    return data
 
 
 def _save(data: dict) -> None:
