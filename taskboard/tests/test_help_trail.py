@@ -1,4 +1,4 @@
-"""Кнопка «назад» в окне помощи: история переходов между разделами (TASK-302).
+"""Кнопка «назад» в окне помощи: история переходов (TASK-302, TASK-512).
 
 Перешёл по ссылке в другой раздел — обратной дороги не было: прежний раздел
 приходилось искать в меню и заново прокручивать до места. История переходов —
@@ -66,10 +66,23 @@ class TrailRulesTest(unittest.TestCase):
         out = run_js("return visit([], { section: 'board', scroll: 50 }, 'board')")
         self.assertEqual(out, [])
 
+    def test_step_inside_section_is_kept(self) -> None:
+        """Ссылка на подраздел того же раздела — шаг, если переход назван внутренним."""
+        out = run_js("""
+            const from = { section: 'board', scroll: 50, title: 'Очередь' }
+            const t = visit([], from, 'board', { inside: true })
+            return back(t)
+        """)
+        self.assertEqual(out["place"], {"section": "board", "scroll": 50, "title": "Очередь"})
+        self.assertEqual(out["trail"], [])
+
     def test_no_current_section_is_not_a_step(self) -> None:
         """Окно ещё не загрузило раздел — возвращаться некуда."""
-        out = run_js("return visit([], { section: null, scroll: 0 }, 'board')")
-        self.assertEqual(out, [])
+        out = run_js("""
+            const from = { section: null, scroll: 0 }
+            return [visit([], from, 'board'), visit([], from, null, { inside: true })]
+        """)
+        self.assertEqual(out, [[], []])
 
     def test_empty_trail_gives_nothing(self) -> None:
         out = run_js("return back([])")
@@ -107,7 +120,7 @@ class ModalUsesTrailTest(unittest.TestCase):
         self.assertIn("trail.length > 0 &&", modal(), "стрелка видна без истории")
 
     def test_arrow_names_the_section(self) -> None:
-        self.assertIn("`Назад: ${", modal(), "подсказка не называет раздел")
+        self.assertIn("`Назад: ${", modal(), "подсказка не называет место возврата")
 
     def test_arrow_has_hover(self) -> None:
         src = modal()

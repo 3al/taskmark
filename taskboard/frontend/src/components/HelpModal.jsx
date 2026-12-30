@@ -18,6 +18,20 @@ function sectionOf(href) {
   return m ? m[1] : null
 }
 
+// Заголовок раздела, на который указывает якорь
+function headingOf(body, anchor) {
+  return [...body.querySelectorAll('h1, h2, h3, h4, h5, h6')]
+    .find((h) => slugify(h.textContent) === anchor)
+}
+
+// Подраздел, в котором стоит ссылка: ближайший заголовок перед ней. До первого
+// подзаголовка подраздела нет — место называется самим разделом
+function subsectionOf(body, link) {
+  return [...body.querySelectorAll('h2, h3, h4, h5, h6')]
+    .filter((h) => h.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING)
+    .at(-1)?.textContent
+}
+
 // Окно помощи: слева разделы, справа рендер markdown.
 // Текст не дублируется в коде — сервер отдаёт те же файлы docs/help,
 // на которые ссылается README, поэтому расходиться нечему.
@@ -79,8 +93,7 @@ export default function HelpModal({ section, onClose }) {
     if (!target || !doc || doc.id !== target.section || !bodyRef.current) return
     // Якорь не совпал ни с одним заголовком — раздел остаётся открытым сверху
     const el = target.anchor
-      ? [...bodyRef.current.querySelectorAll('h1, h2, h3, h4, h5, h6')]
-        .find((h) => slugify(h.textContent) === target.anchor)
+      ? headingOf(bodyRef.current, target.anchor)
       : hitTarget(bodyRef.current, target.line)
     el?.scrollIntoView({ block: el.tagName === 'MARK' ? 'center' : 'start' })
   }, [target, doc, rehypePlugins])
@@ -95,9 +108,14 @@ export default function HelpModal({ section, onClose }) {
   }, [doc, current])
 
   // Единственный путь перехода — ссылка в тексте, меню и найденное место:
-  // каждый переход в другой раздел запоминает, откуда ушли
-  const go = (section, place = null) => {
-    setTrail((t) => visit(t, { section: current, scroll: bodyRef.current?.scrollTop || 0 }, section))
+  // каждый переход в другой раздел запоминает, откуда ушли. `link` — нажатая
+  // ссылка: внутри раздела она тоже шаг, если её заголовок есть
+  const go = (section, place = null, link = null) => {
+    const body = bodyRef.current
+    const from = { section: current, scroll: body?.scrollTop || 0 }
+    const inside = !!link && section === current && !!place?.anchor && !!headingOf(body, place.anchor)
+    if (inside) from.title = subsectionOf(body, link)
+    setTrail((t) => visit(t, from, section, { inside }))
     restoreRef.current = null
     setTarget(place)
     setCurrent(section)
@@ -106,13 +124,17 @@ export default function HelpModal({ section, onClose }) {
   const goBack = () => {
     const { place, trail: rest } = back(trail)
     if (!place) return
-    restoreRef.current = place.scroll
+    // Раздел тот же и уже на экране — загрузки, после которой возвращается
+    // высота, не будет
+    if (place.section === current && doc?.id === current) bodyRef.current.scrollTop = place.scroll
+    else restoreRef.current = place.scroll
     setTarget(null)
     setTrail(rest)
     setCurrent(place.section)
   }
 
   const titleOf = (id) => items.find((i) => i.id === id)?.title || id
+  const last = trail[trail.length - 1]
 
   const pick = (group, hit) => go(group.key, { section: group.key, line: hit.line })
 
@@ -142,7 +164,7 @@ export default function HelpModal({ section, onClose }) {
               onClick={goBack}
               className="-ml-2 px-2 py-0.5 rounded-md text-lg leading-none text-zinc-400
                 hover:text-zinc-100 hover:bg-zinc-800 transition"
-              title={`Назад: ${titleOf(trail[trail.length - 1].section)}`}
+              title={`Назад: ${last.title || titleOf(last.section)}`}
             >
               ←
             </button>
@@ -215,7 +237,10 @@ export default function HelpModal({ section, onClose }) {
                     return (
                       <a
                         href={href}
-                        onClick={(e) => { e.preventDefault(); go(target, anchor ? { section: target, anchor } : null) }}
+                        onClick={(e) => {
+                          e.preventDefault()
+                          go(target, anchor ? { section: target, anchor } : null, e.currentTarget)
+                        }}
                         {...props}
                       >
                         {children}
