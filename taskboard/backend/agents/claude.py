@@ -212,15 +212,17 @@ def _moment(item: dict) -> float | None:
         return None
 
 
-def _described(tool: dict) -> str:
+def _described(tool: dict, *, background: bool = False) -> str:
     """Описание, данное исполнителем. Текст команды может содержать личные настройки."""
     given = (tool.get("input") or {}).get("description")
     if isinstance(given, str) and given.strip():
         return " ".join(given.split())[:200]
+    if background:
+        return "выполняет фоновую команду"
     name = tool.get("name") or ""
     if name in SHELLS:
-        return "команда без описания"
-    return "инструмент без описания" if not name or name.startswith("mcp__") else f"инструмент {name}"
+        return "выполняет команду"
+    return "использует инструмент" if not name or name.startswith("mcp__") else f"инструмент {name}"
 
 
 def _turn_activity(events: list[dict]) -> tuple[Activity, float | None]:
@@ -270,7 +272,7 @@ def _turn_activity(events: list[dict]) -> tuple[Activity, float | None]:
             # Между двумя ожиданиями одной команды исполнитель занят всё ею же.
             origin, begun = background[waited]
             command, since = waited, begun
-            text = _described(tools[origin][0]) if origin in tools else "фоновая команда без описания"
+            text = _described(tools[origin][0] if origin in tools else {}, background=True)
         elif current not in finished:
             command, text = current, _described(tool)
             # Работа вложенного агента видна по его действиям.
