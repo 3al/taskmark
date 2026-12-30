@@ -26,6 +26,7 @@ from backend.agents.codex import CodexAgent
 from backend.notes import append_note
 from backend.statuses import PRESETS
 from tests import script_copy
+from tests.check_command import run_check
 from tests.git_sample import repository
 
 
@@ -2465,27 +2466,23 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
         self.git("commit", "-m", "Исключения проекта")
 
         def check(cwd):
-            # Подготовка и проверка этого проекта используют оболочку системы и свой каталог вывода.
-            # Без командлетов: ради первого из них PowerShell перебирает все модули системы.
-            project_command = ["powershell.exe", "-NoProfile", "-Command", (
-                "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-                "$base = if ($env:TASKMARK_CHECK_DIR) { $env:TASKMARK_CHECK_DIR } else { $PWD.Path }; "
-                "$output = [IO.Directory]::CreateDirectory([IO.Path]::Combine($base, 'outbox')); "
-                "$asset = [IO.Path]::Combine($output.FullName, 'prepared.index'); "
-                "[IO.File]::WriteAllText($asset, [IO.File]::ReadAllText([IO.Path]::Combine($PWD.Path, 'message.txt'))); "
-                "if (-not [IO.File]::ReadAllText($asset).Trim()) { exit 7 }; "
-                "[Console]::WriteLine($output.FullName)"
-            )] if os.name == "nt" else ["sh", "-c", (
-                'set -e; output="${TASKMARK_CHECK_DIR:-$PWD}/outbox"; mkdir -p "$output"; '
-                'cat message.txt > "$output/prepared.index"; test -s "$output/prepared.index" || exit 7; '
-                'printf "%s\\n" "$output"'
-            )]
-            result = subprocess.run(
-                [sys.executable, str(STATUS_SCRIPT), "run-check", "--", *project_command],
-                cwd=cwd, capture_output=True, encoding="utf-8", timeout=30,
-            )
+            # Свой каталог вывода проекта. Каждый шаг виден в отчёте, если команда не успеет за срок.
+            project_command = """
+import os
+from pathlib import Path
+
+print("команда началась", flush=True)
+output = Path(os.environ.get("TASKMARK_CHECK_DIR") or Path.cwd()) / "outbox"
+output.mkdir()
+print("папка создана", flush=True)
+(output / "prepared.index").write_bytes(Path("message.txt").read_bytes())
+if not (output / "prepared.index").read_bytes().strip():
+    raise SystemExit(7)
+print(output, flush=True)
+"""
+            result = run_check(cwd, sys.executable, "-X", "utf8", "-c", project_command)
             self.assertEqual(result.returncode, 0, result.stderr)
-            output = Path(result.stdout.strip())
+            output = Path(result.stdout.strip().splitlines()[-1])
             self.assertEqual(output.name, "outbox")
             self.assertFalse(output.is_relative_to(cwd))
             self.assertFalse(output.exists())

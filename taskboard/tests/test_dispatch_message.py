@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from backend import dispatch, dispatch_overview
 from backend.agents import Rejected
 from backend.agents.codex import CodexAgent
-from tests import test_dispatch, test_dispatch_claude
+from tests import test_claude_agent, test_dispatch, test_dispatch_claude
 
 Base = test_dispatch.DispatchTest
 TEXT = 'Кнопку назови "Готово".\n\nВторая строка — без изменений.'
@@ -284,7 +284,7 @@ class ClaudeLeadMessageTest(unittest.TestCase):
                                      "--request-id", "m1")["message"]["delivery"], "доставлено")
         self.release()
         self.until(lambda run: any(row["kind"] == "agent" for row in run["dialogue"]))
-        turns = json.loads((self.fake / f"{run['session_id']}.json").read_text("utf-8"))
+        turns = test_claude_agent.read_history(self.fake / f"{run['session_id']}.json")
         self.assertEqual([len(turn["added"]) for turn in turns], [1])
         self.assertIn("не решение пользователя", turns[0]["added"][0])
 
