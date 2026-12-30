@@ -96,15 +96,23 @@ def has_user_input(thread: dict, message: str) -> bool:
     )
 
 
+_FULL_ACCESS = {"sandbox_mode": "danger-full-access", "default_permissions": ":danger-full-access"}
+_APPROVAL_KEYS = {"approval_policy", "approvals_reviewer", *_FULL_ACCESS}
+
+
 def codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def _settings(folder: Path) -> dict:
+    with (folder / "config.toml").open("rb") as stream:
+        return tomllib.load(stream)
 
 
 def trusted(root: Path) -> bool:
     """Запуск разрешён только в явно доверенной зарегистрированной папке."""
     try:
-        with (codex_home() / "config.toml").open("rb") as stream:
-            projects = tomllib.load(stream).get("projects", {})
+        projects = _settings(codex_home()).get("projects", {})
     except (OSError, ValueError):
         return False
     if not isinstance(projects, dict):
@@ -116,6 +124,40 @@ def trusted(root: Path) -> bool:
         if candidate.is_absolute() and candidate.resolve() == root:
             return True
     return False
+
+
+def automatic_approvals(root: Path) -> bool | None:
+    """Обходится ли Codex без ответов человека на запросы разрешений. None: по настройкам не понять.
+
+    Без явного выбора проверяющего терминал спрашивает человека, а настольное
+    приложение проверяет само, и по файлу их не различить.
+    """
+    try:
+        # Ключи команды запуска сильнее любых файлов.
+        if any(part.startswith("-") for part in config.launch_command("codex")[1:]):
+            return None
+        settings = _settings(codex_home())
+        # Выбор профиля в самом файле действует только в прежних версиях Codex.
+        profiles = settings.get("profiles")
+        profile = profiles.get(settings.get("profile")) if isinstance(profiles, dict) else None
+        if isinstance(profile, dict) and _APPROVAL_KEYS & profile.keys():
+            return None
+        if trusted(root):
+            try:
+                settings |= _settings(root / ".codex")
+            except FileNotFoundError:
+                pass
+    except (OSError, ValueError, TypeError):
+        return None
+    policy, reviewer = settings.get("approval_policy"), settings.get("approvals_reviewer")
+    if policy == "never":
+        return True
+    full = [settings[key] == value for key, value in _FULL_ACCESS.items() if key in settings]
+    if any(full):
+        return True if all(full) else None
+    if reviewer == "auto_review" and (policy in (None, "on-request") or isinstance(policy, dict)):
+        return True
+    return False if reviewer == "user" and policy in (None, "on-request") else None
 
 
 def _socket_path() -> Path:

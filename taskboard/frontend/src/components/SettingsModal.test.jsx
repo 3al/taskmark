@@ -87,6 +87,81 @@ test('автономность проекта выключена до выбор
   expect(JSON.parse(saved()[1].body).updates.autonomy_enabled).toBe(true)
 })
 
+const approvalConfig = (automatic, other = {}) => ({
+  autonomy_enabled: true, integration_branch: 'dev', harnesses: { claude: true, codex: true },
+  approval_checks: [{ harness: 'claude', name: 'Claude Code', automatic: true },
+                    { harness: 'codex', name: 'Codex', automatic }], ...other,
+})
+const waits = 'Codex будет ждать вашего разрешения на команды.'
+const mayWait = 'Codex может ждать вашего разрешения на команды.'
+
+test.each([[false, waits, 'text-amber-400'], [null, mayWait, 'text-zinc-400']])(
+  'строка о разрешениях при automatic=%s ведёт в справку', async (automatic, text, tone) => {
+    configValues = approvalConfig(automatic)
+    const onOpenHelp = vi.fn()
+    render(<SettingsModal onClose={() => {}} onOpenHelp={onOpenHelp} initialTab="agentic" />)
+    const line = await screen.findByText(text)
+    expect(line.className).toContain(tone)
+    expect(screen.queryByText(/Claude Code (будет|может) ждать/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Как сделать автономнее' }))
+    expect(onOpenHelp.mock.calls).toEqual([['autonomy#настройка-разрешений']])
+  })
+
+test('при автоматической проверке нет ни строки, ни места под неё', async () => {
+  configValues = approvalConfig(true)
+  render(<SettingsModal onClose={() => {}} onOpenHelp={() => {}} initialTab="agentic" />)
+  const mode = await screen.findByRole('checkbox', { name: /Автономный режим/ })
+  for (let i = 0; i < 2; i++) {
+    expect(screen.queryByText(/вашего разрешения на команды/)).toBeNull()
+    expect(screen.queryByText('Как сделать автономнее')).toBeNull()
+    fireEvent.click(mode)
+  }
+})
+
+test('строка о разрешениях следует за галочками до сохранения', async () => {
+  configValues = approvalConfig(false)
+  render(<SettingsModal onClose={() => {}} onOpenHelp={() => {}} initialTab="agentic" />)
+  const line = await screen.findByText(waits)
+  const link = () => screen.queryByRole('button', { name: 'Как сделать автономнее' })
+  const mode = screen.getByRole('checkbox', { name: /Автономный режим/ })
+  fireEvent.click(mode)
+  // Место строки остаётся за ней, поэтому настройки ниже не сдвигаются
+  expect(line.isConnected).toBe(true)
+  expect(line.className).toContain('invisible')
+  expect(link()).toBeNull()
+  fireEvent.click(mode)
+  expect(line.className).not.toContain('invisible')
+  expect(link()).toBeTruthy()
+  const codex = screen.getByRole('checkbox', { name: /^Codex/ })
+  fireEvent.click(codex)
+  expect(screen.queryByText(waits)).toBeNull()
+  fireEvent.click(codex)
+  expect(screen.getByText(waits)).toBeTruthy()
+})
+
+test('режим сохраняется при строке о разрешениях', async () => {
+  configValues = approvalConfig(false, { autonomy_enabled: false })
+  const onClose = vi.fn()
+  render(<SettingsModal onClose={onClose} onSaved={() => {}} initialTab="agentic" />)
+  fireEvent.click(await screen.findByRole('checkbox', { name: /Автономный режим/ }))
+  await screen.findByText('Настроена интеграционная ветка dev. Правки сначала будут попадать в нее.')
+  fireEvent.click(screen.getByRole('button', { name: 'Сохранить' }))
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  const saved = fetch.mock.calls.find(([url, options]) => url === '/api/config' && options?.method === 'POST')
+  const { updates } = JSON.parse(saved[1].body)
+  expect(updates.autonomy_enabled).toBe(true)
+  expect(updates).not.toHaveProperty('approval_checks')
+})
+
+test('у каждой среды своя строка, в том числе у новой', async () => {
+  configValues = approvalConfig(null, { harnesses: { claude: true, codex: true, next: true } })
+  configValues.approval_checks.push({ harness: 'next', name: 'Новая среда', automatic: false })
+  render(<SettingsModal onClose={() => {}} onOpenHelp={() => {}} initialTab="agentic" />)
+  expect(await screen.findByText(mayWait)).toBeTruthy()
+  expect(screen.getByText('Новая среда будет ждать вашего разрешения на команды.')).toBeTruthy()
+  expect(screen.getAllByText('Как сделать автономнее')).toHaveLength(2)
+})
+
 test('команды запуска сред показаны и сохраняются вместе с настройками', async () => {
   configValues = { ...configValues, autonomy_enabled: false, integration_branch: 'dev',
                    launch_commands: { codex: 'моя обёртка', claude: 'другая' } }
