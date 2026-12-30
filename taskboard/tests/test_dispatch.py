@@ -2466,14 +2466,15 @@ print(git(root, "hash-object", "--stdin", data="payload").stdout.strip())
 
         def check(cwd):
             # Подготовка и проверка этого проекта используют оболочку системы и свой каталог вывода.
+            # Без командлетов: ради первого из них PowerShell перебирает все модули системы.
             project_command = ["powershell.exe", "-NoProfile", "-Command", (
                 "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                 "$base = if ($env:TASKMARK_CHECK_DIR) { $env:TASKMARK_CHECK_DIR } else { $PWD.Path }; "
-                "$output = [IO.Directory]::CreateDirectory((Join-Path $base 'outbox')); "
-                "$asset = Join-Path $output.FullName 'prepared.index'; "
-                "[IO.File]::WriteAllText($asset, (Get-Content 'message.txt' -Raw)); "
+                "$output = [IO.Directory]::CreateDirectory([IO.Path]::Combine($base, 'outbox')); "
+                "$asset = [IO.Path]::Combine($output.FullName, 'prepared.index'); "
+                "[IO.File]::WriteAllText($asset, [IO.File]::ReadAllText([IO.Path]::Combine($PWD.Path, 'message.txt'))); "
                 "if (-not [IO.File]::ReadAllText($asset).Trim()) { exit 7 }; "
-                "Write-Output $output.FullName"
+                "[Console]::WriteLine($output.FullName)"
             )] if os.name == "nt" else ["sh", "-c", (
                 'set -e; output="${TASKMARK_CHECK_DIR:-$PWD}/outbox"; mkdir -p "$output"; '
                 'cat message.txt > "$output/prepared.index"; test -s "$output/prepared.index" || exit 7; '
