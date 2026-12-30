@@ -7,7 +7,7 @@
 
 - ждёт минуту тишины: ни одна рабочая копия не гоняет тесты и `dev` не меняется,
   поэтому несколько сдач подряд попадают в один прогон;
-- проверяет отдельную копию `dev` с низким приоритетом и половиной процессов;
+- проверяет отдельную копию `dev` с приоритетом ниже обычного и меньшим числом процессов;
 - уступает: пока идёт обычный прогон, новых тестов не начинает, потом продолжает;
 - записывает карту «тест → строки», по которой выбираются тесты для правок;
 - при провале отправляет ведущему событие с задачами, внесёнными с прошлого
@@ -35,7 +35,7 @@ from pathlib import Path
 from run_shared import Lock, shared_folder, tests_running
 
 QUIET = 60.0   # секунд без прогонов и новых сдач до начала
-JOBS = 4       # обычный прогон берёт 8, фоновому оставляем меньше
+JOBS = 6       # обычный прогон берёт 8, фоновому оставляем меньше
 FAILED, PASSED = "full_run_failed", "full_run_passed"
 TASK = re.compile(r"\bTASK-\d{3,}\b")
 
@@ -337,10 +337,10 @@ def start(root: Path, shared: Path, quiet: float) -> None:
         options = {"cwd": tempfile.gettempdir(), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": log,
                    "env": {**os.environ, "PYTHONIOENCODING": "utf-8"}}
         if os.name != "nt":
-            subprocess.Popen(command, start_new_session=True, preexec_fn=lambda: os.nice(15), **options)
+            subprocess.Popen(command, start_new_session=True, preexec_fn=lambda: os.nice(10), **options)
             return
         # Без окна, но со своей консолью: Git в тестах не мигает окнами. Приоритет наследуют все дочерние
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.IDLE_PRIORITY_CLASS
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         try:
             subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
         except PermissionError:
