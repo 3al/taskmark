@@ -17,6 +17,7 @@ import tempfile
 from threading import Thread
 import unittest
 
+from tests.check_command import run_check
 from tests.git_sample import repository
 
 SCRIPT = Path(__file__).resolve().parents[1] / "templates/tasks/set_status.py"
@@ -66,6 +67,12 @@ class RunCheckTest(unittest.TestCase):
 
     def runs(self) -> int:
         return len(self.trace.read_text()) if self.trace.exists() else 0
+
+    def test_expired_time_names_the_place_and_the_output(self) -> None:
+        with self.assertRaises(AssertionError) as caught:
+            run_check(self.root, sys.executable, "-c", "import time; print('step 1', flush=True); time.sleep(60)", timeout=8)
+        last = str(caught.exception).splitlines()[-1]
+        self.assertRegex(last, r"Срок 8 с истёк\. set_status\.py: строка \d+, \w+\. Команда вывела: step 1$")
 
     def test_same_code_is_not_checked_twice(self) -> None:
         self.check()

@@ -289,7 +289,7 @@ class ClaudeDispatchTest(unittest.TestCase):
             "CODEX_THREAD_ID": "", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": self.chat}))
 
     def lead_turns(self):
-        return json.loads((self.fake / f"{self.chat}.json").read_text("utf-8"))
+        return test_claude_agent.read_history(self.fake / f"{self.chat}.json")
 
     def delivery(self):
         with dispatch.store.connection() as db:

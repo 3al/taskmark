@@ -19,6 +19,17 @@ FAKE = Path(__file__).with_name("fake_claude.py")
 HOOK = Path(__file__).parents[1] / "templates/agentic/.claude/hooks/dispatch-chat.py"
 
 
+def read_history(file):
+    """Переписка, которую подставной Claude Code в этот момент может заменять: Windows тогда отказывает в чтении."""
+    for attempt in range(10):
+        try:
+            return json.loads(file.read_text("utf-8"))
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(.02)
+
+
 class ClaudeAgentTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -64,7 +75,18 @@ class ClaudeAgentTest(unittest.TestCase):
 
     def transcript(self):
         file = self.home / f"{self.address.session}.json"
-        return json.loads(file.read_text("utf-8")) if file.exists() else []
+        try:
+            return read_history(file)
+        except FileNotFoundError:
+            return []
+
+    def test_history_is_read_while_it_is_being_replaced(self):
+        file = self.home / f"{self.address.session}.json"
+        file.write_text('[{"text": "готово"}]', encoding="utf-8")
+        with patch.object(Path, "read_text", side_effect=[PermissionError, PermissionError, '[{"text": "готово"}]']):
+            self.assertEqual(self.transcript(), [{"text": "готово"}])
+        with patch.object(Path, "read_text", side_effect=PermissionError("нет прав")), self.assertRaises(PermissionError):
+            self.transcript()
 
     def hook(self, mode, event="", background=False, code=0, **payload):
         body = {"session_id": self.address.session, "hook_event_name": event, **payload}
