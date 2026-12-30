@@ -1,0 +1,51 @@
+# Проверки на трёх системах. Описание: tools/platform_checks.md
+name: Проверки
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Новый push отменяет проверки прежнего
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: ${{ matrix.system.name }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.system.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        system:
+          - { name: Windows, runner: windows-latest }
+          - { name: macOS, runner: macos-latest }
+          - { name: Linux, runner: ubuntu-latest }
+        # Минимальная версия Taskmark и та, на которой идёт разработка
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # тестам нужна история шаблонов
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: taskboard/frontend/package-lock.json
+      - name: Установить zsh
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Поставить зависимости тестов экранов
+        working-directory: taskboard/frontend
+        run: npm ci
+      - name: Запуск доски и тесты
+        run: python tools/platform_checks.py

@@ -1220,10 +1220,10 @@ class ClaudeDispatchTest(unittest.TestCase):
         self.task("TASK-042", "testing")
         self.until(lambda run: run["state"] == "ready")
 
-    def run_copied(self, command, home):
+    def run_copied(self, command, home, posix="sh"):
         """Вставить команду в терминал текущей системы из посторонней папки."""
         shell = (["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
-                 if os.name == "nt" else ["sh", "-c", command])
+                 if os.name == "nt" else [posix, "-c", command])
         subprocess.run(shell, cwd=home, check=True, capture_output=True, timeout=60)
         return json.loads((home / "вызов.json").read_text("utf-8"))
 
@@ -1236,6 +1236,13 @@ class ClaudeDispatchTest(unittest.TestCase):
         return card
 
     def test_copied_command_opens_chat_in_its_folder(self):
+        self.check_copied_command()
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("zsh"), "нет zsh, стандартной оболочки терминала macOS")
+    def test_copied_command_opens_chat_in_zsh(self):
+        self.check_copied_command("zsh")
+
+    def check_copied_command(self, *shell):
         chat = self.lead()
         self.script("start", "TASK-042", "Возьми")
         run = self.until(lambda run: run["session_id"])
@@ -1250,9 +1257,9 @@ class ClaudeDispatchTest(unittest.TestCase):
         card = self.cards()
         self.assertEqual(card["executor_open"]["terminal"], "PowerShell" if os.name == "nt" else "терминал")
         own = ["--мой", "два слова", "-a.b", "--resume"]
-        cwd, args = self.run_copied(card["executor_open"]["command"], home)
+        cwd, args = self.run_copied(card["executor_open"]["command"], home, *shell)
         self.assertEqual((Path(cwd).resolve(), args), (Path(run["cwd"]).resolve(), [*own, run["session_id"]]))
-        cwd, args = self.run_copied(card["lead_open"]["command"], home)
+        cwd, args = self.run_copied(card["lead_open"]["command"], home, *shell)
         self.assertEqual((Path(cwd).resolve(), args), (self.tasks.parent.resolve(), [*own, chat]))
         # Личная команда нужна только человеку: агентам и в их журналы она не попадает
         self.assertNotIn("обёртка", json.dumps(self.request_run("status"), ensure_ascii=False))

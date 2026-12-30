@@ -19,8 +19,8 @@
 - тест, собранный дважды: об этом прогон сообщает сразу и тесты не запускает;
 - прогон набора дольше бюджета.
 
-Фоновый прогон о долгом тесте и превышении бюджета только предупреждает: он идёт с
-низким приоритетом на занятой машине.
+Фоновый прогон и прогон с ключом `--warn-time` о долгом тесте и превышении бюджета
+только предупреждают: машина занята или медленнее той, под которую выбраны пределы.
 
 Причины провала повторяются в самом конце вывода.
 
@@ -528,12 +528,13 @@ def check(args, state: Run, root: Path, shared: Path | None) -> int:
     if args.result:
         args.result.write_text(json.dumps({
             "tests": len(state.times), "elapsed": round(elapsed), "late": late, "unstable": unstable, "over": over,
+            "skipped": state.skips,
             "failed": {name: gist(text) for name, text in reversed(state.failures)}}, ensure_ascii=False), encoding="utf-8")
-    if late and args.background:
+    if late and args.warn_time:
         print(f"\nПредупреждение: полный набор занял {elapsed:.0f} с, ориентир {args.budget:g} с.")
         late = False
     report(args, state, tests, over, late, elapsed)
-    return int(bool(state.failures or late or over and not args.background))
+    return int(bool(state.failures or late or over and not args.warn_time))
 
 
 def clean_commit(root: Path, background: bool) -> str | None:
@@ -615,7 +616,7 @@ def report(args, state: Run, tests: dict, over: list, late: bool, elapsed: float
         for reason, count in Counter(state.skips.values()).most_common():
             print(f"  {count:4}  {reason}")
     if over:
-        print(f"\n{'Предупреждение, долгие тесты' if args.background else 'ДОЛГИЕ ТЕСТЫ'}: {len(over)}, порог {args.slow:g} с")
+        print(f"\n{'Предупреждение, долгие тесты' if args.warn_time else 'ДОЛГИЕ ТЕСТЫ'}: {len(over)}, порог {args.slow:g} с")
         for name in over:
             print(f"  {state.times[name]:6.2f} с  {name}")
         print('  Удешевите подготовку. Если цена неустранима, пометьте тест: @slow("почему он дорог"),\n'
@@ -631,7 +632,7 @@ def report(args, state: Run, tests: dict, over: list, late: bool, elapsed: float
     if args.timings:
         args.timings.write_text(json.dumps(state.times, ensure_ascii=False, indent=1), encoding="utf-8")
     failed = len({name for name, _ in state.failures})
-    slow = [] if args.background else over
+    slow = [] if args.warn_time else over
     bad = state.failures or slow or late
     print(f"\n{'ПРОГОН ПРОВАЛЕН' if bad else 'ПРОГОН УСПЕШЕН'}: тестов {len(state.times)}, упало {failed}, "
           f"пропущено {len(state.skips)}, долгих {len(over)}. "
@@ -703,10 +704,13 @@ def main() -> int:
     parser.add_argument("--slow", type=float, default=SLOW, help="порог на один тест, секунды")
     parser.add_argument("--hang", type=float, default=HANG, help="срок обрыва зависшего теста, секунды")
     parser.add_argument("--budget", type=float, help=f"бюджет прогона, секунды (по правке {BUDGET:g}, полный набор {FULL_BUDGET:g})")
+    parser.add_argument("--warn-time", action="store_true",
+                        help="долгие тесты и превышение бюджета — предупреждение, а не провал")
     parser.add_argument("--slowest", type=int, default=0, help="показать столько самых долгих тестов")
     parser.add_argument("--timings", type=Path, help="записать время каждого теста в JSON")
     parser.add_argument("--top", type=Path, default=ROOT / "taskboard", help="папка с пакетом tests")
     args = parser.parse_args()
+    args.warn_time |= args.background
 
     if importlib.util.find_spec("fastapi") is None:
         python = project_python()
