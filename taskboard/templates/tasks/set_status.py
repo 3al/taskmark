@@ -1516,6 +1516,37 @@ def format_ids(ids) -> str:
     return ", ".join(ids) if ids else EMPTY
 
 
+LOST_LETTERS = (
+    "В тексте вместо букв знаки вопроса: их подставила оболочка, восстановить буквы нельзя. Ничего не записано. "
+    "Запишите текст заново в файл UTF-8, не передавая его через конвейер PowerShell, и повторите команду. "
+    "Если знаки вопроса нужны, возьмите их в обратные кавычки."
+)
+
+
+def _lost_letters(*texts: str | None) -> str:
+    """Причина отказа, если в одном из текстов буквы заменены знаками вопроса.
+
+    Windows PowerShell 5.1 передаёт текст программе в ASCII. Нелатинских букв после
+    этого не остаётся, поэтому даже одна такая буква означает, что текст цел.
+    Ложный отказ хуже пропуска: сомнительный текст принимается.
+    """
+    for text in texts:
+        if not text or any(char.isalpha() and not char.isascii() for char in text):
+            continue
+        prose = re.sub(r"```.*?```|`[^`\n]*`", " ", text, flags=re.DOTALL)
+        words = (word.strip("*_~#>|\"'()[]{}<>.,:;!") for word in prose.split())
+        # Одиночный «?» бывает и предлогом, и подстановкой в SQL — он ничего не доказывает.
+        lost = [len(word) for word in words if len(word) > 1 and set(word) == {"?"}]
+        if re.search(r"[A-Za-z0-9]", prose):
+            # Слова обычно разной длины, а повтор одинаковых «????» — заполнитель.
+            damaged = len(set(lost)) > 1 and max(lost) >= 4
+        else:
+            damaged = sum(lost) >= 4
+        if damaged:
+            return LOST_LETTERS
+    return ""
+
+
 def _one_line(text) -> str:
     """Причина паузы живёт одной строкой frontmatter — перенос её разорвал бы."""
     text = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -3357,6 +3388,8 @@ def handoff_write(tasks_dir: Path, draft: Path, agent: str = "",
     body = draft.read_text(encoding="utf-8-sig").strip()
     if not body:
         return {"ok": False, "error": "черновик пуст — передавать нечего"}
+    if refusal := _lost_letters(body):
+        return {"ok": False, "error": refusal}
 
     # Задачи сессии называет агент: какие из них он трогал, знает только он, а
     # рабочий статус этого не заменяет — в разговоре живут и уже сданные, и
@@ -3942,6 +3975,9 @@ def _dispatch(argv: list[str], *, quiet: bool = False) -> int:
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
+    if refusal := _lost_letters(args.text, args.context, args.constraints):
+        print(f"[ERROR] {refusal}", file=sys.stderr)
+        return 1
     standalone = False
     if args.operation == "start":
         route = _start_route(tasks_dir, args.task_id, args.harness)
@@ -3997,6 +4033,9 @@ def _dispatch_queue(argv: list[str]) -> int:
     parser.add_argument("--context", default="")
     parser.add_argument("--constraints", default="")
     payload = vars(parser.parse_args(argv))
+    if refusal := _lost_letters(payload["text"], payload["context"], payload["constraints"]):
+        print(f"[ERROR] {refusal}", file=sys.stderr)
+        return 1
     tasks_dir = payload.pop("tasks_dir").resolve()
     caller = _dispatch_caller()
     if not caller["session_id"]:
@@ -4421,6 +4460,10 @@ def main() -> None:
     if args.from_lead and (args.from_user or args.note is None and not args.confirm):
         parser.error("--from-lead подписывает --note или --confirm и не сочетается с --from-user")
     decided_by = LEAD_DECISION if args.from_lead else USER_DECISION if args.from_user else ""
+    # До любой записи: текст может прийти вместе со сменой статуса.
+    if refusal := _lost_letters(args.note, args.confirm and args.confirm[1], args.reason, args.manual, args.pause):
+        print(f"[ERROR] {refusal}", file=sys.stderr)
+        sys.exit(1)
 
     tasks_dir = Path(args.tasks_dir) if args.tasks_dir else Path(__file__).parent
 
