@@ -129,6 +129,19 @@ class AnchorsResolveTest(unittest.TestCase):
                 section = SECTION_FILE.match(file).group(1) if file else own
                 self._check(path.name, section, anchor.lower())
 
+    def test_readme_links(self) -> None:
+        readme = help_docs.DOCS_DIR.parent.parent / "README.md"
+        links = re.findall(r"\]\(docs/help/([^)#]+)(?:#([^)]+))?\)", readme.read_text(encoding="utf-8"))
+        self.assertTrue(links, "README не ссылается на справку")
+        for file, anchor in links:
+            self.assertTrue((help_docs.DOCS_DIR / file).is_file(), f"README: нет файла {file}")
+            if anchor:
+                self._check("README.md", SECTION_FILE.match(file).group(1), anchor.lower())
+
+    def test_permissions_anchor(self) -> None:
+        """На этот подраздел ведут подсказки о настройке сред: заголовок не переименовывать."""
+        self._check("подсказка о разрешениях", "autonomy", "настройка-разрешений")
+
     def test_ui_buttons(self) -> None:
         """Кнопки «подробнее» и баннеры: адрес вида `раздел#якорь` в исходниках."""
         # `|| '…'` — адрес по умолчанию, когда у кода баннера своего нет

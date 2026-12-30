@@ -17,7 +17,7 @@ FRONTEND = Path(__file__).resolve().parent.parent / 'frontend' / 'src'
 
 # Разделы, на которые ссылается UI: редактор пайплайна, баннеры структуры
 # и агентского окружения. Переименование файла без правки ссылок — регресс
-LINKED_SECTIONS = ('board', 'lifecycle', 'agentic', 'validation')
+LINKED_SECTIONS = ('board', 'lifecycle', 'agentic', 'autonomy', 'validation')
 
 
 class TestHelpSections(unittest.TestCase):
@@ -32,6 +32,11 @@ class TestHelpSections(unittest.TestCase):
         ids = {item['id'] for item in help_docs.list_sections()}
         for key in LINKED_SECTIONS:
             self.assertIn(key, ids, f'UI ссылается на несуществующий раздел: {key}')
+
+    def test_autonomy_follows_agentic(self) -> None:
+        ids = [item['id'] for item in help_docs.list_sections()]
+        self.assertIn('autonomy', ids, 'у автономного режима нет своего раздела')
+        self.assertEqual(ids.index('autonomy'), ids.index('agentic') + 1)
 
     def test_section_content(self) -> None:
         section = help_docs.get_section('lifecycle')
