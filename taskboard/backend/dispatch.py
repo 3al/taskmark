@@ -4583,6 +4583,8 @@ def _question_instructions(task_id: str) -> str:
     return (
         f"Новый вопрос или уточнение сохрани через `py tasks/set_status.py dispatch question {task_id} "
         '"текст" --request-id ID` с новым ID. Для многострочного текста используй --text-file. '
+        "В Windows PowerShell запиши файл инструментом правки или Set-Content -Encoding utf8: "
+        "конвейер в программу заменит русские буквы на «?». "
         "Одной обычной репликой выведи только Markdown из ответа команды дословно "
         "(в JSON это поле question_markdown). При повторе с тем же ID новой реплики нет. "
         f"При восстановлении сверь вопрос и доставку ответа через `dispatch status {task_id}`. "
