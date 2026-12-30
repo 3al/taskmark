@@ -43,7 +43,6 @@ py tools/release.py --history  # история выпусков: когда в�
 ```
 
 - `taskboard.py` сам создаёт `taskboard/.venv` и перезапускается под ним — вручную venv не создавай.
-- `-t taskboard` в команде тестов обязателен: модули импортируются как `backend.*` (не `taskboard.backend.*`), потому что лаунчер кладёт `taskboard/` в `sys.path`.
 - **Не** используй `uvicorn --reload`: на Windows в связке с watchdog/SSE он зависает при перезапуске, поэтому reload реализован своим супервизором (`taskboard.py:dev_supervisor`).
 - Тесты компонентов фронта — `*.test.jsx` рядом с компонентом (`src/`), Vitest + jsdom + Testing Library. Общий прогон запускает их через `test_frontend_components`; без `node` или `node_modules` они пропускаются с причиной. Подменяется только сеть (`fetch`) и то, чего нет в jsdom (`scrollIntoView`).
 - **Прогоняй тесты через `tools/run_tests.py`**, делить набор вручную не нужно. Перед
