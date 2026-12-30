@@ -157,6 +157,10 @@ class CodexAgent:
         return dispatch_codex.trusted(root)
 
     @staticmethod
+    def automatic_approvals(root: Path) -> bool | None:
+        return dispatch_codex.automatic_approvals(root)
+
+    @staticmethod
     def label(model: str | None, effort: str | None) -> str:
         return dispatch_codex.agent_label(model, effort)
 

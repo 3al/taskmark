@@ -210,6 +210,12 @@ def enabled(tasks_dir: Path) -> bool:
     return config.stored_project_config(tasks_dir).get(SETTING) is True
 
 
+def approval_checks(root: Path) -> list[dict]:
+    """Кто отвечает на запросы разрешений исполнителя: automatic False — человек, None — неизвестно."""
+    return [{"harness": harness, "name": HARNESS_NAMES[harness], "automatic": adapter.automatic_approvals(root)}
+            for harness, adapter in ADAPTERS.items()]
+
+
 def _review_status(pipeline: Pipeline) -> str | None:
     return "testing" if pipeline.has("testing") else pipeline.next_expected(pipeline.action("start"))
 

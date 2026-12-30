@@ -1077,6 +1077,20 @@ export default function SettingsModal({ onClose, onSaved, onOpenHelp, initialTab
                         onClick={() => goToBranch('release', 'integration-branch')}>Изменить</button>}
                     </div>
                   )}
+                  {/* Среда сама сообщает, ждёт ли она человека. У выключенного режима
+                      место строки сохраняется, чтобы настройки ниже не сдвигались */}
+                  {typeof enabled === 'boolean' && (config.approval_checks || [])
+                    .filter(({ harness, automatic }) => automatic !== true && config.harnesses?.[harness])
+                    .map(({ harness, name, automatic }) => (
+                      <div key={harness} aria-hidden={!enabled} className={`ml-6 mt-1 text-[11px] leading-4 ${
+                        automatic === false ? 'text-amber-400' : 'text-zinc-400'} ${enabled ? '' : 'invisible'}`}>
+                        {name} {automatic === false ? 'будет' : 'может'} ждать вашего разрешения на команды.{' '}
+                        {onOpenHelp && (
+                          <button className="text-sky-400 hover:underline"
+                            onClick={() => onOpenHelp('autonomy#настройка-разрешений')}>Как сделать автономнее</button>
+                        )}
+                      </div>
+                    ))}
                   {/* Волт — часть окружения, а не среда: спрашивается тем же
                       диалогом, но передумать можно только здесь */}
                   <label className="flex items-start gap-2 text-sm cursor-pointer select-none mt-5">

@@ -17,7 +17,7 @@ import tempfile
 from threading import Barrier
 from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException, Request
 
@@ -289,6 +289,84 @@ class DispatchTest(unittest.TestCase):
         api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
         self.assertEqual(api.api_get_config()["integration_branch"], "")
         self.assertEqual(api.api_get_config()["release_script"], "")
+
+    def approvals(self):
+        return {item["harness"]: item["automatic"] for item in api.api_get_config()["approval_checks"]}
+
+    def test_settings_tell_who_answers_codex_requests(self):
+        user = self.codex_home / "config.toml"
+        trust = user.read_text(encoding="utf-8")
+        project = self.tasks.parent / ".codex" / "config.toml"
+        project.parent.mkdir()
+        asks, checks = 'approvals_reviewer = "user"\n', 'approvals_reviewer = "auto_review"\n'
+        never, full = 'approval_policy = "never"\n', 'sandbox_mode = "danger-full-access"\n'
+        granular = 'approval_policy = { granular = { sandbox_approval = true } }\n'
+        for settings, own, expected in (
+            (asks, None, False),
+            ('approval_policy = "on-request"\n' + asks, None, False),
+            (checks, None, True),
+            (granular + checks, None, True),
+            (never + asks, None, True),
+            (full + asks, None, True),
+            ('default_permissions = ":danger-full-access"\n', None, True),
+            ("", None, None),
+            ('approval_policy = "on-request"\n', None, None),
+            (granular + asks, None, None),
+            ('approvals_reviewer = "новый"\n', None, None),
+            ("approvals_reviewer = \n", None, None),
+            # Настройки проекта сильнее пользовательских
+            (checks, asks, False),
+            (asks, checks, True),
+            (asks, "", False),
+            (checks, "не toml", None),
+            (full + asks, 'default_permissions = ":workspace"\n', None),
+            # Выбранный профиль понимают только прежние версии Codex
+            ('profile = "p"\n' + checks + "[profiles.p]\n" + asks, None, None),
+            ('profile = "p"\n' + checks + "[profiles.p]\nmodel = 'm'\n", None, True),
+        ):
+            with self.subTest(settings=settings, own=own):
+                user.write_text(settings + trust, encoding="utf-8")
+                project.unlink(missing_ok=True)
+                if own is not None:
+                    project.write_text(own, encoding="utf-8")
+                self.assertIs(self.approvals()["codex"], expected)
+                self.assertIs(self.approvals()["claude"], True)
+
+    def test_unreadable_codex_settings_are_unknown(self):
+        user = self.codex_home / "config.toml"
+        user.write_text('approvals_reviewer = "auto_review"\n', encoding="utf-8")
+        # Ключи команды запуска могут подменить любую настройку
+        config.save_global_config({"launch_commands": {"codex": "codex --profile работа"}})
+        self.assertIsNone(self.approvals()["codex"])
+        config.save_global_config({"launch_commands": {"codex": "обёртка"}})
+        self.assertIs(self.approvals()["codex"], True)
+        user.unlink()
+        self.assertIsNone(self.approvals()["codex"])
+        user.mkdir()
+        self.assertIsNone(self.approvals()["codex"])
+
+    def test_untrusted_project_settings_are_ignored(self):
+        (self.codex_home / "config.toml").write_text('approvals_reviewer = "user"\n', encoding="utf-8")
+        project = self.tasks.parent / ".codex" / "config.toml"
+        project.parent.mkdir()
+        project.write_text('approvals_reviewer = "auto_review"\n', encoding="utf-8")
+        self.assertIs(self.approvals()["codex"], False)
+
+    def test_autonomy_saved_while_codex_asks(self):
+        user = self.codex_home / "config.toml"
+        for settings in ('approvals_reviewer = "user"\n', "не toml"):
+            user.write_text(settings, encoding="utf-8")
+            api.api_save_config(api.ConfigIn(updates={"autonomy_enabled": False}))
+            self.enable()
+            self.assertTrue(api.api_get_config()["autonomy_enabled"])
+            self.assertEqual(user.read_text(encoding="utf-8"), settings)
+
+    def test_new_harness_reports_its_own_approvals(self):
+        adapter = Mock(automatic_approvals=Mock(return_value=False))
+        with patch.dict(dispatch.ADAPTERS, {"opencode": adapter}):
+            found = api.api_get_config()["approval_checks"]
+        self.assertIn({"harness": "opencode", "name": "OpenCode", "automatic": False}, found)
+        adapter.automatic_approvals.assert_called_once_with(self.tasks.parent)
 
     def test_autonomy_missing_branch(self):
         self.git("branch", "other")

@@ -573,6 +573,7 @@ def api_get_config() -> dict:
     tasks_dir = Path(proj["tasks_dir"])
     cfg = load_project_config(tasks_dir)
     cfg[dispatch.SETTING] = dispatch.enabled(tasks_dir)
+    cfg["approval_checks"] = dispatch.approval_checks(tasks_dir.parent)
     # Файл проекта не должен подставить в форму свою команду запуска
     cfg["launch_commands"] = load_global_config()["launch_commands"]
     cfg["card_limits"] = CARD_LIMITS
